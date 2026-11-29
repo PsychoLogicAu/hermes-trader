@@ -112,7 +112,8 @@ _SNAPSHOT_TYPES = {
     "allMids", "meta", "spotMeta",
     "metaAndAssetCtxs", "spotMetaAndAssetCtxs", "perpDexs",
 }
-_ACCOUNT_TYPES = {"clearinghouseState", "spotClearinghouseState", "userFills"}
+_ACCOUNT_TYPES = {"clearinghouseState", "spotClearinghouseState", "userFills",
+                  "openOrders"}  # exchange.py's only _http_post consumer (W2 seam)
 _ALLOWED_TYPES = _SNAPSHOT_TYPES | _ACCOUNT_TYPES | {"candleSnapshot"}
 
 
@@ -440,8 +441,11 @@ async def info(request: Request) -> JSONResponse:
         count = max(1, int(round((end - start) / ms)))
         # Blocking path (requests + bucket waits) OFF the event loop: one
         # upstream fetch must never pin the loop for every other consumer.
+        # fresh=True passthrough (W2): fast-exit read semantics — bypass the
+        # window READ, still upgrade-only write-back. HL's own payload never
+        # carries this key; it is a marketd-only extension.
         out = await run_in_threadpool(serve_candles, coin, interval, count,
-                                      consumer)
+                                      consumer, bool(payload.get("fresh")))
         return JSONResponse(out["bars"], headers={"X-Marketd-Source": out["source"]})
 
     ttl = (float(marketd_config()["snapshot_ttl_s"])

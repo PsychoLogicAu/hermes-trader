@@ -291,6 +291,37 @@ def test_account_cache_bounded_growth(client, env):
     assert len(md._ACCT_CACHE) <= md._CACHE_MAX + md._CACHE_MAX // 8
 
 
+def test_openOrders_whitelisted(client, env):
+    r = client.post("/info", json={"type": "openOrders", "user": "0xabc"})
+    assert r.status_code == 200
+
+
+def test_post_info_fresh_passthrough(client, env, monkeypatch):
+    # fast-exit semantics travel through the proxy: fresh=True must bypass
+    # the window READ on the server side (upgrade-only write-back stays).
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    seen = {}
+
+    def recorder(coin, interval, count, fresh=False):
+        seen["fresh"] = fresh
+        return []
+
+    monkeypatch.setattr(hl, "fetch_hl_candles", recorder)
+    now = int(time.time() * 1000)
+    r = client.post("/info", json={"type": "candleSnapshot", "fresh": True,
+                                   "req": {"coin": "BTC", "interval": "5m",
+                                           "startTime": now - 10 * MS5,
+                                           "endTime": now}})
+    assert r.status_code == 200
+    assert seen.get("fresh") is True
+    r2 = client.post("/info", json={"type": "candleSnapshot",
+                                    "req": {"coin": "BTC", "interval": "5m",
+                                            "startTime": now - 10 * MS5,
+                                            "endTime": now}})
+    assert r2.status_code == 200
+    assert seen.get("fresh") is False
+
+
 # ── snapshot single-flight: N consumers, one upstream call ──────────────
 
 def test_snapshot_single_flight(client, env):

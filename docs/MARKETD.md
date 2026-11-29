@@ -86,18 +86,29 @@ Budget-exhaustion contract mirrors today's: proxy returns **503** where
 `_http_post` would return `None`; the consumer's existing retry/backoff
 handles it unchanged.
 
-## 4. Consumer seam (one switch, default-off)
+## 4. Consumer seam (implemented W2; default-off)
 
-In `hl_client` (+ the two or three call sites that bypass it):
+In `hl_client._http_post` — the SINGLE choke point every /info call already
+shares (verified W2: candles, `fetch_all_mids`, universe ctx, hyperfeed
+account reads, and exchange.py's lone `openOrders` read all route through
+it). Residuals that stay direct: `_fetch_meta_sync` bootstrap (2×w20 per
+container start) and `ws_client` (own limits; out of scope).
 - `HERMES_HL_SOURCE=direct|proxy` (default **direct** = byte-identical
   today's fetch path; deploy ships it that way),
 - `HERMES_MARKETD_URL=http://marketd:8300` (port subject to llama-net survey
-  at build),
-- per-call **fallback to direct** on proxy error/timeout for `main` (the live
-  decision path never gains a hard dependency); variant is proxy-only by
-  construction (fallback pointless there — it has no keys and should skip the
-  cycle on proxy-down, which its staleness/data-gap gates already treat as
-  degraded).
+  at build), `HERMES_MARKETD_TIMEOUT_S=45`,
+- per-call **fallback to direct** on proxy transport error/timeout for `main`
+  (the live decision path never gains a hard dependency); but a proxy **503**
+  is treated as local budget exhaustion with NO direct fallback (marketd
+  just metered the shared per-IP budget dry — firing at HL directly is the
+  429 the meter exists to prevent); proxy 4xx drops the retry (contract bug).
+- Local bucket NOT consumed on proxy-served calls (marketd meters); consumed
+  normally on the fallback path. Pinned in `tests/test_hl_proxy_seam.py`.
+- marketd whitelist carries `openOrders` (exchange.py parity) and a
+  marketd-only `fresh` extension on candleSnapshot so fast-exit read
+  semantics survive the hop.
+- Variant will be proxy-only by construction (fallback pointless — no keys;
+  skip cycle on proxy-down, its staleness/data-gap gates treat it degraded).
 
 ## 5. Phases (each independently shippable, default-off until flipped)
 
