@@ -1,0 +1,410 @@
+"""marketd — fleet HL market-data proxy (W1; scope: docs/MARKETD.md, t_4745c540).
+
+One HL relationship per fleet: this process's HL_LIMITER token bucket becomes
+the ONLY candleSnapshot fetcher and the meter for all whitelisted /info
+calls, because HL limits 1200 weight/min PER EGRESS IP and sauna is one IP
+for every consumer. Consumers (main loop now, variant later, then dashboard
+and analysis scripts) call this over llama-net instead of each keeping a
+blind per-process bucket.
+
+Reuse by import, not by copy:
+  * hl_client.fetch_hl_candles — the rolling window cache (per coin+interval,
+    upgrade-only write-back, slice-without-TTL-extension) is the FLEET cache
+    here; forming candles ride it exactly as today.
+  * candlestore — read via get_store() (WAL; safe alongside a writer);
+    write posture (harvest inside fetch_hl_candles + backfill thread) is
+    gated by the agent-config candle_store block, and the double-writer
+    guard below refuses to boot two fleet fetchers/writers at once.
+
+Postures (marketd-config JSON at HERMES_MARKETD_CONFIG, hot ~5s):
+  fetch          candles may consume HL weight (default False = store-only,
+                 confirmed bars only — the P0 shadow posture)
+  writer_ack     must equal "p2" while candle_store.enabled is true in the
+                 agent-config this container points at (check_writer_guard)
+  snapshot_ttl_s shared-TTL for allMids/meta/ctx snapshot cache
+  account_ttl_s  dedup TTL for account reads (0 disables caching)
+
+NEVER in scope: /exchange, signing, keys. Read-only market data, bound to
+llama-net; consumers are LAN-trusted (same posture as the llama-net seats).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from collections import deque
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, Dict, List, Optional, Tuple
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+from hermes_trader.client import candlestore, hl_client
+from hermes_trader.client.rate_limit import HL_LIMITER, endpoint_weight
+
+logger = logging.getLogger("marketd")
+
+# ── posture config (hot ~5s, mirrors candlestore._cfg habits) ───────────
+
+_MD_DEFAULTS: Dict[str, Any] = {
+    "fetch": False,          # P0 default: never spend candle weight
+    "snapshot_ttl_s": 60.0,  # allMids/meta/ctx shared refresh
+    "account_ttl_s": 2.0,    # dedup only; 0 = passthrough
+    "writer_ack": None,      # must be "p2" while candle_store.enabled
+    "max_candle_bars": 5000,  # HL per-fetch cap guard
+}
+_MD_CACHE: Dict[str, Any] = {"at": 0.0, "val": None}
+
+
+def marketd_config() -> Dict[str, Any]:
+    """Hot posture file. Fail-OPEN to last-good (a typo must not take the
+    fleet's data plane down); defaults when the file is absent."""
+    now = time.time()
+    if _MD_CACHE["val"] is not None and now - _MD_CACHE["at"] < 5.0:
+        return _MD_CACHE["val"]
+    path = os.environ.get("HERMES_MARKETD_CONFIG", "/app/marketd-config.json")
+    try:
+        with open(path, "r") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            logger.warning("[marketd] config is not an object — using %s",
+                           "last-good" if _MD_CACHE["val"] else "defaults")
+            raw = _MD_CACHE["val"] or {}
+    except FileNotFoundError:
+        raw = {}
+    except (json.JSONDecodeError, OSError) as e:
+        logger.warning("[marketd] config unreadable (%s) — using %s", e,
+                       "last-good" if _MD_CACHE["val"] else "defaults")
+        raw = _MD_CACHE["val"] or {}
+    val = {**_MD_DEFAULTS, **raw}
+    _MD_CACHE.update(at=now, val=val)
+    return val
+
+
+def check_writer_guard(md_cfg: Dict[str, Any]) -> None:
+    """Double-writer pin (docs/MARKETD.md §5, t_4745c540).
+
+    If THIS container's agent-config has candle_store.enabled true, this
+    process would harvest + backfill into the shared store while the main
+    loop (which still has its own enabled block until the P2 cutover) also
+    fetches and harvests — two fleet fetchers on one egress IP = doubled
+    429s. Refuse to boot unless the operator explicitly acks the cutover.
+    """
+    if not candlestore.enabled():
+        return
+    ack = str(md_cfg.get("writer_ack") or "").strip().lower()
+    if ack != "p2":
+        raise RuntimeError(
+            "marketd refuses to start: candle_store.enabled is TRUE in this "
+            "container's agent-config, but marketd-config writer_ack != 'p2'. "
+            "That means the main loop is still the fleet fetcher/writer — "
+            "running both doubles HL 429s on one egress IP. Set writer_ack "
+            "to \"p2\" only at the P2 cutover (docs/MARKETD.md)."
+        )
+
+
+# ── whitelisted /info surface ───────────────────────────────────────────
+
+_SNAPSHOT_TYPES = {
+    "allMids", "meta", "spotMeta",
+    "metaAndAssetCtxs", "spotMetaAndAssetCtxs", "perpDexs",
+}
+_ACCOUNT_TYPES = {"clearinghouseState", "spotClearinghouseState", "userFills"}
+_ALLOWED_TYPES = _SNAPSHOT_TYPES | _ACCOUNT_TYPES | {"candleSnapshot"}
+
+
+# ── accounting / stats ──────────────────────────────────────────────────
+
+class _Stats:
+    """Observability, not billing: weights are recorded at dispatch; the
+    bucket itself stays the truth of what was consumed upstream."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.entries: deque = deque(maxlen=20000)
+        self.total_calls = 0
+        self.hits = 0
+        self.exhausted_503 = 0
+        self.upstream_errors = 0
+
+    def record(self, consumer: str, ptype: str, weight: int,
+               outcome: str) -> None:
+        with self._lock:
+            self.entries.append((time.time(), consumer, ptype, weight, outcome))
+            self.total_calls += 1
+            if outcome == "hit":
+                self.hits += 1
+            elif outcome == "exhausted":
+                self.exhausted_503 += 1
+            elif outcome == "upstream_error":
+                self.upstream_errors += 1
+
+    def reset(self) -> None:  # tests
+        with self._lock:
+            self.entries.clear()
+            self.total_calls = 0
+            self.hits = 0
+            self.exhausted_503 = 0
+            self.upstream_errors = 0
+
+    def snapshot(self, window_s: float = 60.0) -> Dict[str, Any]:
+        cutoff = time.time() - window_s
+        per_consumer: Dict[str, float] = {}
+        per_type: Dict[str, float] = {}
+        with self._lock:
+            live = [e for e in self.entries if e[0] >= cutoff]
+            totals = dict(
+                total_calls=self.total_calls, hits=self.hits,
+                exhausted_503=self.exhausted_503,
+                upstream_errors=self.upstream_errors)
+        for _t, consumer, ptype, weight, outcome in live:
+            if outcome == "hit":
+                continue
+            per_consumer[consumer] = per_consumer.get(consumer, 0.0) + weight
+            per_type[ptype] = per_type.get(ptype, 0.0) + weight
+        return {
+            "window_s": window_s,
+            "weight_per_consumer": per_consumer,
+            "weight_per_type": per_type,
+            "calls_in_window": len(live),
+            **totals,
+        }
+
+
+STATS = _Stats()
+
+
+# ── shared caches with single-flight ────────────────────────────────────
+
+_SNAP_CACHE: Dict[str, Tuple[float, Any]] = {}
+_ACCT_CACHE: Dict[str, Tuple[float, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+_FLIGHT: Dict[str, threading.Lock] = {}
+_FLIGHT_LOCK = threading.Lock()
+
+
+@contextmanager
+def _flight(key: str):
+    with _FLIGHT_LOCK:
+        lock = _FLIGHT.setdefault(key, threading.Lock())
+    with lock:
+        yield
+
+
+def _cache_key(payload: Dict[str, Any]) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _cached_info_post(payload: Dict[str, Any], consumer: str,
+                      ttl_s: float) -> Any:
+    """One upstream call per TTL window no matter how many consumers ask.
+    Preflights the bucket so a dry bucket answers 503 WITHOUT burning
+    _http_post's inner retry budget (which is what produced the chronic
+    'rate budget exhausted ... waited 30s' skips downstream)."""
+    ptype = str(payload.get("type") or "")
+    key = _cache_key(payload)
+    cache = _SNAP_CACHE if ptype in _SNAPSHOT_TYPES else _ACCT_CACHE
+    weight = endpoint_weight(ptype)
+
+    def _hit() -> Optional[Any]:
+        hit = cache.get(key)
+        if hit is not None and (time.time() - hit[0]) < ttl_s:
+            return hit[1]
+        return None
+
+    if ttl_s > 0:
+        with _CACHE_LOCK:
+            val = _hit()
+        if val is not None:
+            STATS.record(consumer, ptype, weight, "hit")
+            return val
+
+    with _flight(key):
+        if ttl_s > 0:
+            with _CACHE_LOCK:
+                val = _hit()
+            if val is not None:
+                STATS.record(consumer, ptype, weight, "hit")
+                return val
+        if HL_LIMITER.available() < weight:
+            STATS.record(consumer, ptype, weight, "exhausted")
+            raise HTTPException(
+                status_code=503,
+                detail=f"marketd rate budget preflight failed for {ptype}")
+        result = hl_client._http_post("/info", payload)
+        if result is None:
+            STATS.record(consumer, ptype, weight, "upstream_error")
+            raise HTTPException(
+                status_code=503,
+                detail=f"HL upstream failed for {ptype} (or bucket drained "
+                       "between preflight and post)")
+        with _CACHE_LOCK:
+            cache[key] = (time.time(), result)
+        STATS.record(consumer, ptype, weight, "fetch")
+        return result
+
+
+# ── candle serving ──────────────────────────────────────────────────────
+
+def _window_hit(coin: str, interval: str, count: int) -> bool:
+    """REPORTING-only peek at the reused hl_client window cache (decision
+    stays in fetch_hl_candles; this only labels the response source)."""
+    key = f"{coin}|{interval}"
+    ttl = hl_client._window_ttl(interval)
+    with hl_client._CANDLE_WINDOWS_LOCK:
+        hit = hl_client._CANDLE_WINDOWS.get(key)
+    if not hit:
+        return False
+    fetched_at, bars = hit
+    return (time.time() - fetched_at) < ttl and len(bars) >= count
+
+
+def _store_served(coin: str, interval: str, count: int) -> List[Dict[str, Any]]:
+    """Confirmed-only fallback (P0 posture). The forming candle is absent by
+    store design (upsert_bars guard) — callers see partial=false."""
+    ms = candlestore.MS_PER_INTERVAL.get(interval, 300_000)
+    end = int(time.time() * 1000)
+    rows = candlestore.series(coin, interval, t0_ms=end - ms * count)
+    return rows[-count:]
+
+
+def serve_candles(coin: str, interval: str, count: int,
+                  consumer: str, fresh: bool = False) -> Dict[str, Any]:
+    cfg = marketd_config()
+    if count < 1 or count > int(cfg["max_candle_bars"]):
+        raise HTTPException(status_code=400,
+                            detail=f"count out of range (1..{cfg['max_candle_bars']})")
+    if interval not in candlestore.MS_PER_INTERVAL:
+        raise HTTPException(status_code=400,
+                            detail=f"unknown interval {interval!r}")
+    if not bool(cfg.get("fetch", False)):
+        bars = _store_served(coin, interval, count)
+        STATS.record(consumer, "candleSnapshot", 0, "store_read")
+        return {"coin": coin, "interval": interval, "source": "store-confirmed",
+                "partial": False, "bars": bars}
+    source = "window" if (not fresh and _window_hit(coin, interval, count)) else "live"
+    if source == "live" and HL_LIMITER.available() < endpoint_weight("candleSnapshot"):
+        STATS.record(consumer, "candleSnapshot", endpoint_weight("candleSnapshot"),
+                     "exhausted")
+        raise HTTPException(status_code=503,
+                            detail="marketd rate budget preflight failed "
+                                   "for candleSnapshot")
+    candles = hl_client.fetch_hl_candles(coin, interval, count, fresh=fresh)
+    # Window reads cost the consumer ZERO fleet weight (the fetch was paid
+    # by whoever primed the window) — accounting must not double-count it.
+    STATS.record(consumer, "candleSnapshot",
+                 0 if source == "window" else endpoint_weight("candleSnapshot"),
+                 "window_hit" if source == "window" else "fetch")
+    bars = [c.model_dump() for c in candles]
+    return {"coin": coin, "interval": interval, "source": source,
+            "partial": source in ("live", "window"), "bars": bars}
+
+
+# ── app ─────────────────────────────────────────────────────────────────
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # Fail fast: the writer posture without the cutover ack must never boot.
+    check_writer_guard(marketd_config())
+    logger.info("[marketd] up: fetch=%s writer_posture=%s bucket_avail=%.0f "
+                "store=%s",
+                marketd_config().get("fetch"), candlestore.enabled(),
+                HL_LIMITER.available(), candlestore.store_dir())
+    yield
+
+
+app = FastAPI(title="marketd", docs_url=None, redoc_url=None,
+              lifespan=_lifespan)
+
+
+def _consumer_of(request: Request) -> str:
+    return (request.headers.get("X-Consumer") or "unknown").strip()[:64]
+
+
+@app.post("/info")
+async def info(request: Request) -> JSONResponse:
+    try:
+        payload = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="body must be JSON")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    ptype = str(payload.get("type") or "")
+    if ptype not in _ALLOWED_TYPES:
+        raise HTTPException(status_code=400,
+                            detail=f"type {ptype!r} not whitelisted "
+                                   f"(allowed: {sorted(_ALLOWED_TYPES)})")
+    consumer = _consumer_of(request)
+
+    if ptype == "candleSnapshot":
+        req = payload.get("req") or {}
+        coin, interval = str(req.get("coin") or ""), str(req.get("interval") or "")
+        start, end = req.get("startTime"), req.get("endTime")
+        if not coin or interval not in candlestore.MS_PER_INTERVAL \
+                or not isinstance(start, (int, float)) \
+                or not isinstance(end, (int, float)) or end <= start:
+            raise HTTPException(status_code=400,
+                                detail="req needs coin, interval, "
+                                       "startTime, endTime (end > start)")
+        ms = candlestore.MS_PER_INTERVAL[interval]
+        count = max(1, int(round((end - start) / ms)))
+        # Blocking path (requests + bucket waits) OFF the event loop: one
+        # upstream fetch must never pin the loop for every other consumer.
+        out = await run_in_threadpool(serve_candles, coin, interval, count,
+                                      consumer)
+        return JSONResponse(out["bars"], headers={"X-Marketd-Source": out["source"]})
+
+    ttl = (float(marketd_config()["snapshot_ttl_s"])
+           if ptype in _SNAPSHOT_TYPES else float(marketd_config()["account_ttl_s"]))
+    result = await run_in_threadpool(_cached_info_post, payload, consumer, ttl)
+    return JSONResponse(result)
+
+
+@app.get("/candles")
+def candles(request: Request, coin: str = Query(...), interval: str = "5m",
+            count: int = 100, fresh: int = 0) -> Dict[str, Any]:
+    return serve_candles(coin, interval, count, _consumer_of(request),
+                         fresh=bool(fresh))
+
+
+@app.get("/healthz")
+def healthz() -> Dict[str, Any]:
+    cfg = marketd_config()
+    sd = candlestore.store_dir()
+    return {
+        "ok": True,
+        "fetch": bool(cfg.get("fetch", False)),
+        "writer_posture": candlestore.enabled(),
+        "writer_ack_ok": True,  # we would not be up otherwise
+        "bucket_available": HL_LIMITER.available(),
+        "store_dir": sd,
+        "store_present": bool(sd) and os.path.isfile(
+            os.path.join(sd, candlestore.DB_NAME)),
+    }
+
+
+@app.get("/stats")
+def stats(window_s: float = 60.0) -> Dict[str, Any]:
+    snap = STATS.snapshot(window_s=window_s)
+    with hl_client._CANDLE_WINDOWS_LOCK:
+        snap["candle_windows"] = len(hl_client._CANDLE_WINDOWS)
+    with _CACHE_LOCK:
+        snap["snapshot_cache"] = len(_SNAP_CACHE)
+        snap["account_cache"] = len(_ACCT_CACHE)
+    return snap
+
+
+def main() -> None:
+    import uvicorn
+    port = int(os.environ.get("HERMES_MARKETD_PORT", "8300"))
+    # LAN trust boundary is the llama-net attachment itself (same posture
+    # as the llama-net LLM seats): bind all interfaces INSIDE that network.
+    uvicorn.run("hermes_trader.marketd:app", host="0.0.0.0", port=port,
+                reload=False)
+
+
+if __name__ == "__main__":
+    main()

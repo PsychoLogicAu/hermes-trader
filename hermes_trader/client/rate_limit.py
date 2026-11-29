@@ -50,6 +50,20 @@ class TokenBucket:
         self._last = time.monotonic()
         self._lock = threading.Lock()
 
+    def available(self) -> float:
+        """Tokens currently available (refill credited), WITHOUT consuming.
+        marketd preflights this so a dry bucket answers 503 immediately
+        instead of letting callers burn _http_post's retry budget against an
+        empty bucket (the chronic 'waited 30s' skips)."""
+        with self._lock:
+            now = time.monotonic()
+            self._tokens = min(
+                self._capacity,
+                self._tokens + (now - self._last) * self._refill,
+            )
+            self._last = now
+            return self._tokens
+
     def acquire(self, weight: int = 20, max_wait: float = 10.0) -> bool:
         """Block until `weight` tokens are available. Returns False if the
         wait would exceed `max_wait` (caller should back off / skip)."""

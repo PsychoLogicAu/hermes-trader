@@ -1,0 +1,310 @@
+"""marketd W1 pins (docs/MARKETD.md, t_4745c540).
+
+The failure class these tests exist to make un-shippable:
+  * two fleet fetchers/writers on one egress IP (double-writer guard)
+  * marketd spending HL weight while the fleet isn't cut over (P0 posture)
+  * persisting candleSnapshot's forming bar through the proxy
+  * per-consumer fan-out NOT deduping (the very reason marketd exists)
+  * a dry bucket burning _http_post's retry budget instead of answering 503
+
+No real HL is ever contacted: hl_client._http_post is faked at the seam
+every consumer path (fetch_hl_candles included) runs through.
+"""
+import json
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from hermes_trader import marketd as md
+from hermes_trader.agents import config_store
+from hermes_trader.client import candlestore as cs
+from hermes_trader.client import hl_client as hl
+from hermes_trader.client.rate_limit import TokenBucket
+
+MS5 = 300_000
+
+
+def _bars(n, interval_ms=MS5):
+    """n bars ending at the CURRENT (still-forming) bar of this interval."""
+    now_ms = int(time.time() * 1000)
+    last = (now_ms // interval_ms) * interval_ms
+    t0 = last - (n - 1) * interval_ms
+    return [
+        {"t": t0 + i * interval_ms, "o": "1", "h": "2", "l": "0.5",
+         "c": "1.5", "v": "10"}
+        for i in range(n)
+    ]
+
+
+def _form_t():
+    return (int(time.time() * 1000) // MS5) * MS5
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    agent_cfg = tmp_path / "agent-config.json"
+    agent_cfg.write_text(json.dumps({"candle_store": {"enabled": False}}))
+    md_cfg = tmp_path / "marketd-config.json"
+    md_cfg.write_text(json.dumps({}))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(agent_cfg))
+    monkeypatch.setenv("HERMES_CANDLESTORE_DIR", str(tmp_path / "cstore"))
+    monkeypatch.setenv("HERMES_MARKETD_CONFIG", str(md_cfg))
+
+    cs.reset_store()
+    hl._CANDLE_WINDOWS.clear()
+    md._SNAP_CACHE.clear()
+    md._ACCT_CACHE.clear()
+    md._FLIGHT.clear()
+    md._MD_CACHE.update(at=0.0, val=None)
+    md.STATS.reset()
+
+    calls = []
+
+    def fake_post(path, payload, timeout=5):
+        calls.append(payload)
+        t = payload.get("type")
+        if t == "candleSnapshot":
+            return _bars(100)
+        if t == "allMids":
+            return {"BTC": "100.0"}
+        if t == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "42"}}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    yield {"calls": calls, "agent_cfg": agent_cfg, "md_cfg": md_cfg}
+    cs.reset_store()
+    hl._CANDLE_WINDOWS.clear()
+
+
+@pytest.fixture()
+def client(env):
+    with TestClient(md.app) as c:
+        yield c
+
+
+def _set_md(env, cfg):
+    env["md_cfg"].write_text(json.dumps(cfg))
+    md._MD_CACHE.update(at=0.0, val=None)
+
+
+def _agent_store_enabled(env):
+    env["agent_cfg"].write_text(json.dumps({"candle_store": {"enabled": True}}))
+    cs.reset_store()  # also resets the hot _cfg cache
+
+
+# ── posture: default is P0 (no weight, store-confirmed only) ────────────
+
+def test_default_posture_never_spends_candle_weight(client, env):
+    st = cs.get_store()
+    assert st is not None
+    st.upsert_bars("BTC", "5m", _bars(10))  # last one forming: not stored
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 10},
+                   headers={"X-Consumer": "ops"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["source"] == "store-confirmed"
+    assert body["partial"] is False
+    assert len(body["bars"]) == 9          # confirmed only
+    # ZERO candleSnapshot calls: the P0 posture is weightless
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+# ── whitelist + wire format ─────────────────────────────────────────────
+
+def test_unknown_type_rejected_no_upstream(client, env):
+    r = client.post("/info", json={"type": "fronom"})
+    assert r.status_code == 400
+    assert env["calls"] == []
+
+
+def test_post_info_candle_count_derivation(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    _agent_store_enabled(env)
+    now = int(time.time() * 1000)
+    r = client.post("/info", json={"type": "candleSnapshot", "req": {
+        "coin": "BTC", "interval": "5m",
+        "startTime": now - 10 * MS5, "endTime": now}})
+    assert r.status_code == 200
+    bars = r.json()
+    assert len(bars) == 10
+    assert {"t", "o", "h", "l", "c", "v"} <= set(bars[0].keys())
+    assert r.headers["x-marketd-source"] == "live"
+
+
+# ── partials: served live, NEVER persisted ──────────────────────────────
+
+def test_forming_candle_served_but_never_persisted(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    _agent_store_enabled(env)
+    r = client.get("/candles", params={"coin": "ETH", "interval": "5m",
+                                       "count": 5})
+    body = r.json()
+    assert body["partial"] is True
+    assert len(body["bars"]) == 5
+    assert body["bars"][-1]["t"] == _form_t()          # forming served
+    stored = cs.series("ETH", "5m")                    # harvest ran...
+    assert len(stored) == 99                           # ...minus the forming bar
+    assert stored[-1]["t"] != _form_t()
+
+
+# ── dedupe: THE point of marketd ────────────────────────────────────────
+
+def test_window_dedupe_across_consumers(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    r1 = client.get("/candles", params={"coin": "SOL", "interval": "5m",
+                                        "count": 100},
+                    headers={"X-Consumer": "main"})
+    r2 = client.get("/candles", params={"coin": "SOL", "interval": "5m",
+                                        "count": 50},
+                    headers={"X-Consumer": "variant"})
+    assert r1.json()["source"] == "live"
+    assert r2.json()["source"] == "window"
+    assert len(r2.json()["bars"]) == 50
+    sol_fetches = [c for c in env["calls"] if c.get("type") == "candleSnapshot"
+                   and c["req"]["coin"] == "SOL"]
+    assert len(sol_fetches) == 1                       # one fetch, two consumers
+    stats = client.get("/stats").json()
+    # both consumers accounted; variant's read was a window hit (0 weight)
+    assert stats["weight_per_consumer"].get("main") == 20
+
+
+# ── snapshot single-flight: N consumers, one upstream call ──────────────
+
+def test_snapshot_single_flight(client, env):
+    state = {"calls": 0, "inflight": 0, "max_inflight": 0}
+    lock = threading.Lock()
+
+    def slow_post(path, payload, timeout=5):
+        with lock:
+            state["calls"] += 1
+            state["inflight"] += 1
+            state["max_inflight"] = max(state["max_inflight"], state["inflight"])
+        time.sleep(0.3)  # wide window: any second concurrent post would show
+        with lock:
+            state["inflight"] -= 1
+        return {"BTC": "100.0"}
+
+    hl_real = hl._http_post
+    hl._http_post = slow_post
+    try:
+        results, errs = [], []
+
+        def grab():
+            try:
+                results.append(client.post("/info", json={"type": "allMids"},
+                                           headers={"X-Consumer": "variant"}))
+            except Exception as e:      # pragma: no cover
+                errs.append(e)
+
+        ts = [threading.Thread(target=grab) for _ in range(5)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert not errs
+        assert all(r.status_code == 200 for r in results)
+    finally:
+        hl._http_post = hl_real
+    assert state["calls"] == 1           # N consumers, ONE upstream call
+    assert state["max_inflight"] == 1
+    stats = client.get("/stats").json()
+    assert stats["hits"] >= 4
+
+
+# ── exhaustion answers 503 WITHOUT burning the retry budget ─────────────
+
+def test_preflight_503_on_dry_bucket(client, env):
+    md.HL_LIMITER.available  # attribute exists (W1 additive on TokenBucket)
+    orig = md.HL_LIMITER.available
+    md.HL_LIMITER.available = lambda: 0.0
+    try:
+        r = client.post("/info", json={"type": "allMids"})
+        assert r.status_code == 503
+    finally:
+        md.HL_LIMITER.available = orig
+    assert not [c for c in env["calls"] if c.get("type") == "allMids"]
+    assert client.get("/stats").json()["exhausted_503"] >= 1
+
+
+def test_preflight_503_on_candle_path(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    orig = md.HL_LIMITER.available
+    md.HL_LIMITER.available = lambda: 0.0
+    try:
+        r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                           "count": 50})
+        assert r.status_code == 503
+    finally:
+        md.HL_LIMITER.available = orig
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_upstream_failure_503(client, env):
+    monkey_ok = client.post("/info", json={"type": "allMids"})
+    assert monkey_ok.status_code == 200
+    hl._http_post = lambda path, payload, timeout=5: None
+    md._SNAP_CACHE.clear()
+    r = client.post("/info", json={"type": "allMids"})
+    assert r.status_code == 503
+
+
+# ── double-writer guard (the un-shippable failure) ──────────────────────
+
+def test_writer_guard_blocks_two_fleet_writers(env):
+    # main still owns the store (enabled false here) -> marketd reader ok
+    md.check_writer_guard(md.marketd_config())
+    _agent_store_enabled(env)
+    with pytest.raises(RuntimeError):
+        md.check_writer_guard({"writer_ack": None})
+    with pytest.raises(RuntimeError):
+        md.check_writer_guard({"writer_ack": "yes"})
+    md.check_writer_guard({"writer_ack": "p2"})       # cutover ack passes
+
+
+def test_startup_guard_boots_when_disabled(client):
+    r = client.get("/healthz")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["fetch"] is False
+    assert body["writer_posture"] is False
+
+
+def test_startup_refuses_double_writer(env):
+    # wiring pin: the lifespan guard must actually gate boot, not just exist
+    _agent_store_enabled(env)
+    with pytest.raises(RuntimeError):
+        with TestClient(md.app):
+            pass  # pragma: no cover
+
+
+# ── per-consumer accounting ─────────────────────────────────────────────
+
+def test_stats_per_consumer_weight(client, env):
+    client.post("/info", json={"type": "allMids"},
+                headers={"X-Consumer": "main"})
+    client.post("/info", json={"type": "allMids"},
+                headers={"X-Consumer": "main"})   # ttl hit, not weight
+    client.post("/info", json={"type": "clearinghouseState", "user": "0xabc"},
+                headers={"X-Consumer": "variant"})
+    stats = client.get("/stats").json()
+    w = stats["weight_per_consumer"]
+    assert w.get("main") == 2        # allMids w2, once (second was a hit)
+    assert w.get("variant") == 2     # clearinghouseState w2
+    assert stats["hits"] >= 1
+
+
+# ── TokenBucket.available() (additive, no consumption) ──────────────────
+
+def test_available_does_not_consume():
+    b = TokenBucket(capacity=100, refill_per_sec=0)
+    assert b.available() == 100
+    assert b.acquire(20, max_wait=0) is True
+    assert b.available() == 80
+    assert b.acquire(20, max_wait=0) is True
+    assert b.available() == 60
