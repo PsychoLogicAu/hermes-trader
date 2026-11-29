@@ -59,17 +59,28 @@ public port; no auth (LAN-trust, same as llama-net seats).
 
 ## 3. API surface
 
-- `POST /info` — whitelisted passthrough (`type` in: candleSnapshot, allMids,
+- `POST /info` — whitelisted (`type` in: candleSnapshot, allMids,
   metaAndAssetCtxs, spotMetaAndAssetCtxs, meta, spotMeta, clearinghouseState,
   spotClearinghouseState, userFills, perpDexs). Weight is assessed
   server-side by the proxy's bucket; unknown types → 400. Non-candle types
-  answered from shared-TTL cache when fresh.
-- `GET /candles?coin=&interval=&count=&include_partial=1` — window-cache +
-  store fallback; serves the same list shape `fetch_hl_candles` returns.
+  answered from shared-TTL cache when fresh. NOT raw passthrough (audit
+  2026-11-30): candle bars come back as model-dumped **floats**, and
+  store-served bars carry float32 rounding — W2 consumer parsing MUST not
+  assume HL's string fields.
+- `GET /candles?coin=&interval=&count=&fresh=1` — window-cache + store
+  fallback (`fresh` bypasses the read-side window like `fetch_hl_candles`).
+  Returns an OBJECT `{coin,interval,source,partial,bars}`; POST /info
+  candleSnapshot returns the bare bars list with `X-Marketd-Source` header.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
-  per-endpoint weight/min, bucket tokens, 429s, cache hit rate, store size,
-  staleness per interval.
-- `GET /healthz` — bucket state + store open + newest confirmed bar age.
+  per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
+  cache hit/window_hit/store_read tallies.
+- `GET /healthz` — bucket state + postures + store presence. Both /stats and
+  /healthz are event-loop routes + upstream inflight is semaphore-bounded
+  (`HERMES_MARKETD_MAX_INFLIGHT`, default 4) so they stay answering under a
+  stalled HL (audit I4).
+- 503s emit a throttled greppable WARNING (`[marketd] 503 <type> ...`, max
+  one line / 60s + suppressed count) — W3 backlog: 429 counters, store size,
+  per-interval staleness, newest confirmed bar age, fairness enforcement.
 
 Budget-exhaustion contract mirrors today's: proxy returns **503** where
 `_http_post` would return `None`; the consumer's existing retry/backoff

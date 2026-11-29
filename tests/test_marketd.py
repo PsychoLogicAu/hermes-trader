@@ -58,6 +58,7 @@ def env(tmp_path, monkeypatch):
     md._ACCT_CACHE.clear()
     md._FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
+    md._LOG503_STATE.update(at=0.0, suppressed=0)
     md.STATS.reset()
 
     calls = []
@@ -171,6 +172,123 @@ def test_window_dedupe_across_consumers(client, env):
     stats = client.get("/stats").json()
     # both consumers accounted; variant's read was a window hit (0 weight)
     assert stats["weight_per_consumer"].get("main") == 20
+    assert "variant" not in stats["weight_per_consumer"]   # zero rows suppressed
+    assert stats["window_hits"] >= 1 and stats["store_reads"] == 0
+
+
+# ── audit follow-up pins (2026-11-30 independent review) ────────────────
+
+def test_posture_fetch_requires_real_true(client, env):
+    # {"fetch": "false"} must NOT enable weight-spend (bool("false") is True)
+    for bad in ("false", "true", 1, 0, "yes"):
+        _set_md(env, {"fetch": bad})
+        r = client.get("/candles", params={"coin": "DOGE", "interval": "5m",
+                                           "count": 5})
+        assert r.status_code == 200
+        assert r.json()["source"] == "store-confirmed", bad
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_candle_single_flight_same_key(client, env):
+    # THE fan-out pattern marketd exists to kill: N concurrent consumers on
+    # a cold window must cost ONE candleSnapshot, not N×w20.
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    state = {"calls": 0, "inflight": 0, "max": 0}
+    lock = threading.Lock()
+
+    def counted_post(path, payload, timeout=5):
+        with lock:
+            state["calls"] += 1
+            state["inflight"] += 1
+            state["max"] = max(state["max"], state["inflight"])
+        time.sleep(0.4)
+        with lock:
+            state["inflight"] -= 1
+        return _bars(100)
+
+    hl_real = hl._http_post
+    hl._http_post = counted_post
+    try:
+        res = []
+        ts = [threading.Thread(
+            target=lambda: res.append(client.get(
+                "/candles", params={"coin": "XRP", "interval": "5m",
+                                    "count": 100})))
+            for _ in range(5)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    finally:
+        hl._http_post = hl_real
+    assert state["calls"] == 1
+    assert state["max"] == 1
+    assert all(r.status_code == 200 for r in res)
+    assert all(r.json()["source"] in ("live", "window") for r in res)
+
+
+def test_upstream_bounded_healthz_alive_under_stall(client, env, monkeypatch):
+    # stalled HL must not occupy the whole threadpool: inflight upstream is
+    # capped and event-loop routes (/healthz) keep answering (audit I4).
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    monkeypatch.setattr(md, "_UPSTREAM_SEM", threading.Semaphore(2))
+    state = {"inflight": 0, "max": 0}
+    lock = threading.Lock()
+
+    def stall_post(path, payload, timeout=5):
+        with lock:
+            state["inflight"] += 1
+            state["max"] = max(state["max"], state["inflight"])
+        time.sleep(0.6)
+        with lock:
+            state["inflight"] -= 1
+        return _bars(20)
+
+    hl_real = hl._http_post
+    hl._http_post = stall_post
+    try:
+        # distinct coins: window keys differ, so ONLY the semaphore bounds them
+        ts = [threading.Thread(
+            target=lambda c=c: client.get("/candles", params={
+                "coin": f"COIN{c}", "interval": "5m", "count": 10}))
+            for c in range(6)]
+        for t in ts:
+            t.start()
+        time.sleep(0.1)
+        t0 = time.time()
+        hz = client.get("/healthz")
+        latency = time.time() - t0
+        for t in ts:
+            t.join()
+    finally:
+        hl._http_post = hl_real
+    assert state["max"] <= 2                       # semaphore held
+    assert hz.status_code == 200
+    assert latency < 0.5                           # healthz never starved
+
+
+def test_503_emits_greppable_throttled_log(client, env, caplog):
+    import logging
+    orig = md.HL_LIMITER.available
+    md.HL_LIMITER.available = lambda: 0.0
+    try:
+        with caplog.at_level(logging.WARNING, logger="marketd"):
+            for _ in range(5):
+                assert client.post("/info", json={"type": "allMids"}).status_code == 503
+    finally:
+        md.HL_LIMITER.available = orig
+    lines = [r for r in caplog.records
+             if "[marketd] 503" in r.getMessage()]
+    assert len(lines) == 1                         # greppable, NOT per-call spam
+    assert "allMids" in lines[0].getMessage()
+
+
+def test_account_cache_bounded_growth(client, env):
+    for i in range(600):
+        client.post("/info", json={"type": "clearinghouseState",
+                                   "user": f"0x{i:04d}"})
+    assert len(md._ACCT_CACHE) <= md._CACHE_MAX + md._CACHE_MAX // 8
 
 
 # ── snapshot single-flight: N consumers, one upstream call ──────────────

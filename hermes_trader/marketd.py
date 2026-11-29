@@ -126,7 +126,9 @@ class _Stats:
         self._lock = threading.Lock()
         self.entries: deque = deque(maxlen=20000)
         self.total_calls = 0
-        self.hits = 0
+        self.hits = 0            # snapshot/account cache hits
+        self.window_hits = 0     # candle window-cache reads (zero weight)
+        self.store_reads = 0     # store-confirmed serves (zero weight)
         self.exhausted_503 = 0
         self.upstream_errors = 0
 
@@ -137,6 +139,10 @@ class _Stats:
             self.total_calls += 1
             if outcome == "hit":
                 self.hits += 1
+            elif outcome == "window_hit":
+                self.window_hits += 1
+            elif outcome == "store_read":
+                self.store_reads += 1
             elif outcome == "exhausted":
                 self.exhausted_503 += 1
             elif outcome == "upstream_error":
@@ -147,6 +153,8 @@ class _Stats:
             self.entries.clear()
             self.total_calls = 0
             self.hits = 0
+            self.window_hits = 0
+            self.store_reads = 0
             self.exhausted_503 = 0
             self.upstream_errors = 0
 
@@ -158,10 +166,13 @@ class _Stats:
             live = [e for e in self.entries if e[0] >= cutoff]
             totals = dict(
                 total_calls=self.total_calls, hits=self.hits,
+                window_hits=self.window_hits, store_reads=self.store_reads,
                 exhausted_503=self.exhausted_503,
                 upstream_errors=self.upstream_errors)
         for _t, consumer, ptype, weight, outcome in live:
-            if outcome == "hit":
+            # hits and zero-weight reads must not appear as weight rows
+            # (audit minor: 0-weight entries created misleading consumer rows)
+            if weight <= 0 or outcome == "hit":
                 continue
             per_consumer[consumer] = per_consumer.get(consumer, 0.0) + weight
             per_type[ptype] = per_type.get(ptype, 0.0) + weight
@@ -177,13 +188,54 @@ class _Stats:
 STATS = _Stats()
 
 
+# ── upstream concurrency bound (audit 2026-11-30, I4 starvation) ───────
+# A stalled HL must not occupy the whole anyio threadpool: inflight upstream
+# calls are capped so /healthz, /stats and other keys keep responding.
+# (Full async httpx client is the real fix; this is the P0-safe bound.)
+UPSTREAM_MAX_INFLIGHT = int(os.environ.get("HERMES_MARKETD_MAX_INFLIGHT", "4"))
+_UPSTREAM_SEM = threading.Semaphore(UPSTREAM_MAX_INFLIGHT)
+
+
+# ── 503 observability: greppable, throttled (audit: storms were invisible) ──
+
+_LOG503_STATE = {"at": 0.0, "suppressed": 0}
+
+
+def _log_503(consumer: str, ptype: str, reason: str) -> None:
+    """One greppable WARNING per 60s naming what is being refused, plus the
+    suppressed count — a 503 storm at scan scale stays visible without
+    becoming scan-scale log spam."""
+    now = time.time()
+    st = _LOG503_STATE
+    if now - st["at"] >= 60.0:
+        extra = (f" (+{st['suppressed']} suppressed since last line)"
+                 if st["suppressed"] else "")
+        logger.warning("[marketd] 503 %s reason=%s consumer=%s%s",
+                       ptype, reason, consumer, extra)
+        st.update(at=now, suppressed=0)
+    else:
+        st["suppressed"] += 1
+
+
 # ── shared caches with single-flight ────────────────────────────────────
 
 _SNAP_CACHE: Dict[str, Tuple[float, Any]] = {}
 _ACCT_CACHE: Dict[str, Tuple[float, Any]] = {}
+_CACHE_MAX = 512
 _CACHE_LOCK = threading.Lock()
 _FLIGHT: Dict[str, threading.Lock] = {}
 _FLIGHT_LOCK = threading.Lock()
+
+
+def _cache_put(cache: Dict[str, Tuple[float, Any]], key: str,
+               val: Any) -> None:
+    """Bounded cache (audit minor: unbounded growth): over the cap, evict
+    the oldest sixth by fetched-at. Callers hold _CACHE_LOCK."""
+    cache[key] = (time.time(), val)
+    if len(cache) > _CACHE_MAX:
+        oldest = sorted(cache.items(), key=lambda kv: kv[1][0])[:_CACHE_MAX // 8]
+        for k, _v in oldest:
+            del cache[k]
 
 
 @contextmanager
@@ -231,18 +283,21 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
                 return val
         if HL_LIMITER.available() < weight:
             STATS.record(consumer, ptype, weight, "exhausted")
+            _log_503(consumer, ptype, "preflight")
             raise HTTPException(
                 status_code=503,
                 detail=f"marketd rate budget preflight failed for {ptype}")
-        result = hl_client._http_post("/info", payload)
+        with _UPSTREAM_SEM:
+            result = hl_client._http_post("/info", payload)
         if result is None:
             STATS.record(consumer, ptype, weight, "upstream_error")
+            _log_503(consumer, ptype, "upstream")
             raise HTTPException(
                 status_code=503,
                 detail=f"HL upstream failed for {ptype} (or bucket drained "
                        "between preflight and post)")
         with _CACHE_LOCK:
-            cache[key] = (time.time(), result)
+            _cache_put(cache, key, result)
         STATS.record(consumer, ptype, weight, "fetch")
         return result
 
@@ -271,6 +326,16 @@ def _store_served(coin: str, interval: str, count: int) -> List[Dict[str, Any]]:
     return rows[-count:]
 
 
+# ── posture: strict booleans ────────────────────────────────────────────
+
+def _fetch_on(cfg: Dict[str, Any]) -> bool:
+    """STRICT posture parse (audit 2026-11-30, I1): only a real JSON true
+    enables weight-spend. bool("false") == True would let an operator typo
+    ({"fetch": "false"}) turn the fleet meter ON — wrong fail-direction for
+    an instrument whose whole purpose is metering weight."""
+    return cfg.get("fetch") is True
+
+
 def serve_candles(coin: str, interval: str, count: int,
                   consumer: str, fresh: bool = False) -> Dict[str, Any]:
     cfg = marketd_config()
@@ -280,23 +345,45 @@ def serve_candles(coin: str, interval: str, count: int,
     if interval not in candlestore.MS_PER_INTERVAL:
         raise HTTPException(status_code=400,
                             detail=f"unknown interval {interval!r}")
-    if not bool(cfg.get("fetch", False)):
+    if not _fetch_on(cfg):
         bars = _store_served(coin, interval, count)
         STATS.record(consumer, "candleSnapshot", 0, "store_read")
         return {"coin": coin, "interval": interval, "source": "store-confirmed",
                 "partial": False, "bars": bars}
-    source = "window" if (not fresh and _window_hit(coin, interval, count)) else "live"
-    if source == "live" and HL_LIMITER.available() < endpoint_weight("candleSnapshot"):
-        STATS.record(consumer, "candleSnapshot", endpoint_weight("candleSnapshot"),
-                     "exhausted")
-        raise HTTPException(status_code=503,
-                            detail="marketd rate budget preflight failed "
-                                   "for candleSnapshot")
-    candles = hl_client.fetch_hl_candles(coin, interval, count, fresh=fresh)
+    candles = None
+    w = endpoint_weight("candleSnapshot")
+    key = f"{coin}|{interval}"
+    # Candle single-flight (audit follow-up): N consumers asking the SAME
+    # window while it is cold = ONE candleSnapshot. Without this the exact
+    # fan-out pattern marketd exists to kill costs N×w20. The double-check
+    # inside the lock also collapses the report-vs-decision race: whoever
+    # queues behind the flight lock sees the primed window.
+    if not fresh and _window_hit(coin, interval, count):
+        source = "window"
+    else:
+        with _flight(key):
+            if not fresh and _window_hit(coin, interval, count):
+                source = "window"
+            else:
+                if HL_LIMITER.available() < w:
+                    STATS.record(consumer, "candleSnapshot", w, "exhausted")
+                    _log_503(consumer, "candleSnapshot", "preflight")
+                    raise HTTPException(
+                        status_code=503,
+                        detail="marketd rate budget preflight failed "
+                               "for candleSnapshot")
+                with _UPSTREAM_SEM:
+                    candles = hl_client.fetch_hl_candles(coin, interval, count,
+                                                         fresh=fresh)
+                source = "live"
+    if candles is None:
+        # window path: reads the shared hl_client window cache (zero weight;
+        # the fetch that primed it was charged to whoever ran it)
+        candles = hl_client.fetch_hl_candles(coin, interval, count, fresh=False)
     # Window reads cost the consumer ZERO fleet weight (the fetch was paid
     # by whoever primed the window) — accounting must not double-count it.
     STATS.record(consumer, "candleSnapshot",
-                 0 if source == "window" else endpoint_weight("candleSnapshot"),
+                 0 if source == "window" else w,
                  "window_hit" if source == "window" else "fetch")
     bars = [c.model_dump() for c in candles]
     return {"coin": coin, "interval": interval, "source": source,
@@ -371,15 +458,18 @@ def candles(request: Request, coin: str = Query(...), interval: str = "5m",
 
 
 @app.get("/healthz")
-def healthz() -> Dict[str, Any]:
+async def healthz() -> Dict[str, Any]:
+    # async ON PURPOSE: event-loop routes stay responsive when the sync
+    # threadpool is saturated by stalled upstreams (audit I4).
     cfg = marketd_config()
     sd = candlestore.store_dir()
     return {
         "ok": True,
-        "fetch": bool(cfg.get("fetch", False)),
+        "fetch": _fetch_on(cfg),
         "writer_posture": candlestore.enabled(),
         "writer_ack_ok": True,  # we would not be up otherwise
         "bucket_available": HL_LIMITER.available(),
+        "upstream_max_inflight": UPSTREAM_MAX_INFLIGHT,
         "store_dir": sd,
         "store_present": bool(sd) and os.path.isfile(
             os.path.join(sd, candlestore.DB_NAME)),
@@ -387,7 +477,7 @@ def healthz() -> Dict[str, Any]:
 
 
 @app.get("/stats")
-def stats(window_s: float = 60.0) -> Dict[str, Any]:
+async def stats(window_s: float = 60.0) -> Dict[str, Any]:
     snap = STATS.snapshot(window_s=window_s)
     with hl_client._CANDLE_WINDOWS_LOCK:
         snap["candle_windows"] = len(hl_client._CANDLE_WINDOWS)
@@ -399,6 +489,10 @@ def stats(window_s: float = 60.0) -> Dict[str, Any]:
 
 def main() -> None:
     import uvicorn
+    # The proxy must never block 30s waiting on a dry bucket (the main
+    # loop's chronic "waited 30s" pattern); the bucket truth stays shared,
+    # only this process's patience is capped. Deploy sets it in compose too.
+    os.environ.setdefault("HERMES_HL_RATE_MAX_WAIT_S", "5")
     port = int(os.environ.get("HERMES_MARKETD_PORT", "8300"))
     # LAN trust boundary is the llama-net attachment itself (same posture
     # as the llama-net LLM seats): bind all interfaces INSIDE that network.
