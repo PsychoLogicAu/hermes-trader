@@ -3,5 +3,6 @@
   "snapshot_ttl_s": 60,
   "account_ttl_s": 2,
   "writer_ack": null,
-  "max_candle_bars": 5000
+  "max_candle_bars": 5000,
+  "candle_store": { "enabled": false }
 }
