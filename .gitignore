@@ -36,7 +36,6 @@ yarn-error.log*
 .env
 .env.old
 .env.local.old
-.env.shadow
 
 # vercel
 .vercel
@@ -123,7 +122,6 @@ log.txt
 
 # Hermes trader logs (datestamped, rotated, unlimited)
 trader-logs/
-trader-logs-shadow/
 
 # Archived pre-cutoff logs + config/env backups (counterfactuals use the
 # current state from 2026-09-09 11:30 UTC onwards; nothing bridges the gap)
@@ -131,14 +129,11 @@ archive/
 
 # Duel A/B log (bind-mounted, runtime JSONL)
 duel-logs/
-duel-logs-shadow/
 
 # Desktop-voice / dv runtime logs
 dv-logs/
-dv-logs-shadow/
 
 # Shadow-stack agent state (memory/DSL/positions; /data bind, EBUSY rule)
-agent-state-shadow/
 
 # Persistent candle cache (SQLite store harvested by the bot)
 candlestore/

@@ -1,9 +1,7 @@
 # Local state / secrets — must never end up in the image.
 .env
 .env.local
-.env.shadow
 .agent-config.json
-.agent-config.shadow.json
 marketd-config.json
 .agent-memory.json
 .dsl-state.json
@@ -24,10 +22,6 @@ hf-cache/
 # agent working data — 8+ GB of gauntlet archives must never enter the image)
 scratch/
 trader-logs/
-trader-logs-shadow/
-duel-logs-shadow/
-dv-logs-shadow/
-agent-state-shadow/
 
 # Git / editor / OS
 .git/
