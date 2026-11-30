@@ -280,7 +280,16 @@ def _wait_for_tokens(weight: int) -> bool:
     end-to-end budget (seam timeout) assumes legs of at most 30s.
     _WAITERS is a SOFT cap: flight-lock followers are uncounted and the
     GIL-implicit += can drift a few — pool headroom (anyio ~40 vs cap 32
-    + async control routes) absorbs that by design."""
+    + async control routes) absorbs that by design.
+
+    ROUND-4 BLOCKER (hold arithmetic): the preflight here waits ONCE
+    (bounded, waiter-capped); the internal hl_client retry chain inside
+    the upstream calls is invoked with budget_wait=0.0 (see serve_candles
+    / _historical_candles) so a dry-at-acquire token fails fast on the
+    0.3/0.6s backoff instead of stacking 3 more env-sized 30s parks.
+    Without that split the candle chain could hold ~135s per request —
+    past the consumer seam timeout, which converts to a METERS LEAK
+    (direct fallback) and parks the threadpool."""
     raw = os.environ.get("HERMES_HL_RATE_MAX_WAIT_S", "30")
     try:
         max_wait = float(raw)
@@ -468,8 +477,14 @@ def serve_candles(coin: str, interval: str, count: int,
                             detail="marketd rate budget preflight failed "
                                    "for candleSnapshot")
                 with _UPSTREAM_SEM:
+                    # budget_wait=0 (round-4 BLOCKER): preflight already
+                    # waited (bounded, waiter-capped). The internal retry
+                    # chain must NOT stack more env-sized 30s parks —
+                    # that arithmetic put the worst-case hold past the
+                    # consumer seam timeout (= meter leak via fallback).
                     candles = hl_client.fetch_hl_candles(coin, interval, count,
-                                                         fresh=fresh)
+                                                         fresh=fresh,
+                                                         budget_wait=0.0)
                 source = "live"
     if candles is None:
         # window path: reads the shared hl_client window cache (zero weight;
@@ -531,7 +546,17 @@ def _historical_candles(payload: dict, consumer: str) -> list:
                             detail="marketd rate budget preflight failed "
                                    "for candleSnapshot(hist)")
     with _UPSTREAM_SEM:
-        bars = hl_client._http_post("/info", payload)
+        bars = None
+        # Preflight waited ONCE; internal acquire is instant (deploy
+        # posture: HERMES_HL_RATE_MAX_WAIT_S=0 in this process). A token
+        # stolen between available() and acquire() fails fast — retry the
+        # cheap way (bounded, sub-second), never a second 30s park.
+        for attempt in range(3):
+            bars = hl_client._http_post("/info", payload, budget_wait=0.0)
+            if isinstance(bars, list):
+                break
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
     if not isinstance(bars, list):
         STATS.record(consumer, "candleSnapshot", w, "upstream_error")
         _log_503(consumer, "candleSnapshot", "upstream")
@@ -635,9 +660,12 @@ async def stats(window_s: float = 60.0) -> Dict[str, Any]:
 def main() -> None:
     import uvicorn
     # Round-4 correction: the P0-era "never block 30s" posture became the
-    # P2 incident (fast-refusal starved scan reads on saturated days). The
-    # internal acquire legs are now CLAMPED to 30s in _wait_for_tokens
-    # regardless; compose sets the value explicitly. Deploy posture: 30.
+    # P2 incident (fast-refusal starved scan reads on saturated days).
+    # One knob: HERMES_HL_RATE_MAX_WAIT_S = the PREFLIGHT patience
+    # (clamped [0,30] in _wait_for_tokens, hot-read). The INTERNAL
+    # acquire patience is no longer env-driven on marketd's upstream
+    # paths — call sites pass budget_wait=0.0 (round-4 BLOCKER: stacked
+    # env parks put the worst-case hold past the seam timeout).
     os.environ.setdefault("HERMES_HL_RATE_MAX_WAIT_S", "30")
     port = int(os.environ.get("HERMES_MARKETD_PORT", "8300"))
     # LAN trust boundary is the llama-net attachment itself (same posture

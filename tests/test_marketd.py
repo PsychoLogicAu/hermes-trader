@@ -63,8 +63,9 @@ def env(tmp_path, monkeypatch):
 
     calls = []
 
-    def fake_post(path, payload, timeout=5):
+    def fake_post(path, payload, timeout=5, **kw):
         calls.append(payload)
+        payload["_kw"] = kw  # pins (budget_wait contract) inspect this
         t = payload.get("type")
         if t == "candleSnapshot":
             return _bars(100)
@@ -197,7 +198,7 @@ def test_candle_single_flight_same_key(client, env):
     state = {"calls": 0, "inflight": 0, "max": 0}
     lock = threading.Lock()
 
-    def counted_post(path, payload, timeout=5):
+    def counted_post(path, payload, timeout=5, **kw):
         with lock:
             state["calls"] += 1
             state["inflight"] += 1
@@ -236,7 +237,7 @@ def test_upstream_bounded_healthz_alive_under_stall(client, env, monkeypatch):
     state = {"inflight": 0, "max": 0}
     lock = threading.Lock()
 
-    def stall_post(path, payload, timeout=5):
+    def stall_post(path, payload, timeout=5, **kw):
         with lock:
             state["inflight"] += 1
             state["max"] = max(state["max"], state["inflight"])
@@ -303,8 +304,9 @@ def test_post_info_fresh_passthrough(client, env, monkeypatch):
     _set_md(env, {"fetch": True, "writer_ack": "p2"})
     seen = {}
 
-    def recorder(coin, interval, count, fresh=False):
+    def recorder(coin, interval, count, fresh=False, budget_wait=None):
         seen["fresh"] = fresh
+        seen["budget_wait"] = budget_wait
         return []
 
     monkeypatch.setattr(hl, "fetch_hl_candles", recorder)
@@ -419,7 +421,7 @@ def test_snapshot_single_flight(client, env):
     state = {"calls": 0, "inflight": 0, "max_inflight": 0}
     lock = threading.Lock()
 
-    def slow_post(path, payload, timeout=5):
+    def slow_post(path, payload, timeout=5, **kw):
         with lock:
             state["calls"] += 1
             state["inflight"] += 1
@@ -551,6 +553,19 @@ def test_direct_parity_candle_post_refill(client, env, monkeypatch):
     assert any(c.get("type") == "candleSnapshot" for c in env["calls"])
 
 
+def test_upstream_fetch_budget_wait_zero(client, env):
+    """ROUND-4 BLOCKER contract: marketd's candle upstream fetch must carry
+    budget_wait=0.0 — the preflight wait is the ONLY patience in the chain.
+    Stacked env-sized acquire parks (3 retries x 30s) put the worst-case
+    hold past the consumer seam timeout = meters leak via direct fallback."""
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    r = client.get("/candles", params={"coin": "BWDIX", "interval": "5m",
+                                       "count": 10})
+    assert r.status_code == 200, r.text
+    kw = [c["_kw"] for c in env["calls"] if c.get("type") == "candleSnapshot"]
+    assert kw and all(k.get("budget_wait") == 0.0 for k in kw)
+
+
 def test_historical_window_passthrough(client, env):
     """ROUND-4 storm generator: HISTORICAL candleSnapshot windows (backfill)
     must pass through to HL EXACTLY — the store/window cache are latest-N and
@@ -568,6 +583,7 @@ def test_historical_window_passthrough(client, env):
     sent = [c for c in env["calls"] if c.get("type") == "candleSnapshot"][-1]
     assert sent["req"]["startTime"] == 1700000000000   # exact window forwarded
     assert sent["req"]["endTime"] == 1700000600000
+    assert sent["_kw"].get("budget_wait") == 0.0       # instant internal acquire
     assert isinstance(r.json(), list) and len(r.json()) >= 1
     stats = md.STATS.snapshot()
     assert stats["weight_per_type"].get("candleSnapshot") == 20.0

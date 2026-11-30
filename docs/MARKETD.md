@@ -59,14 +59,21 @@ public port; no auth (LAN-trust, same as llama-net seats).
 
 ## 3. API surface
 
-- `POST /info` — whitelisted (`type` in: candleSnapshot, allMids,
-  metaAndAssetCtxs, spotMetaAndAssetCtxs, meta, spotMeta, clearinghouseState,
-  spotClearinghouseState, userFills, perpDexs). Weight is assessed
+- `POST /info` — whitelisted (14 types: allMids, candleSnapshot, clearinghouseState,
+  fundingHistory, l2Book, meta, metaAndAssetCtxs, openOrders, perpDexs,
+  spotClearinghouseState, spotMeta, spotMetaAndAssetCtxs, userFills,
+  userNonFundingLedgerUpdates). Weight is assessed
   server-side by the proxy's bucket; unknown types → 400. Non-candle types
   answered from shared-TTL cache when fresh. NOT raw passthrough (audit
   2026-11-30): candle bars come back as model-dumped **floats**, and
   store-served bars carry float32 rounding — W2 consumer parsing MUST not
   assume HL's string fields.
+  **Historical candleSnapshot windows** (`endTime < now − 2×interval`, i.e.
+  backfill) are EXACT-payload passthrough (`X-Marketd-Source: passthrough`) —
+  metered, waited, posture-gated — because the store/window cache are
+  latest-N and can never fill a historical gap (round-4: serving latest-N for
+  a historical request made backfill plans unfillable = the sustained
+  exhausted-503 storm measured 2026-11-30).
 - `GET /candles?coin=&interval=&count=&fresh=1` — window-cache + store
   fallback (`fresh` bypasses the read-side window like `fetch_hl_candles`).
   Returns an OBJECT `{coin,interval,source,partial,bars}`; POST /info
@@ -84,7 +91,12 @@ public port; no auth (LAN-trust, same as llama-net seats).
 
 Budget-exhaustion contract mirrors today's: proxy returns **503** where
 `_http_post` would return `None`; the consumer's existing retry/backoff
-handles it unchanged.
+handles it unchanged. Exhaustion is now WAIT-then-refuse (round-4 parity):
+every upstream path polls the bucket up to `HERMES_HL_RATE_MAX_WAIT_S`
+(default 30, hot-read, CLAMPED to [0,30], waiter-capped at 32 fail-fast)
+before 503 — direct mode's chronic 30s waits at 0 data-gaps WAS the
+tolerance being reproduced; fast-refusal silently converted chronic skip
+into scan data-gaps (P2 incident, 2026-11-30).
 
 ## 4. Consumer seam (implemented W2; default-off)
 
@@ -95,8 +107,10 @@ it). Residuals that stay direct: `_fetch_meta_sync` bootstrap (2×w20 per
 container start) and `ws_client` (own limits; out of scope).
 - `HERMES_HL_SOURCE=direct|proxy` (default **direct** = byte-identical
   today's fetch path; deploy ships it that way),
-- `HERMES_MARKETD_URL=http://marketd:8300` (port subject to llama-net survey
-  at build), `HERMES_MARKETD_TIMEOUT_S=45`,
+- `HERMES_MARKETD_URL=http://marketd:8300` (live on llama-net since P2),
+  `HERMES_MARKETD_TIMEOUT_S` default 45 — **compose sets 60** (round-4:
+  default sat BELOW marketd's worst-case internal hold; a seam timeout is a
+  meters leak via direct fallback),
 - per-call **fallback to direct** on proxy transport error/timeout for `main`
   (the live decision path never gains a hard dependency); but a proxy **503**
   is treated as local budget exhaustion with NO direct fallback (marketd
@@ -121,10 +135,17 @@ container start) and `ws_client` (own limits; out of scope).
   proxy-served series vs direct series over sampled cycles (shape, TTL,
   partial handling). Gate to cutover: zero decision-relevant diffs +
   measured weight delta on `/stats`.
-- **P2 — main cutover (owner-approved).** Main flips
-  `HERMES_HL_SOURCE=proxy` for candles + mids/ctx; marketd becomes
-  sole writer (harvest/backfill move behind its config), in-process bucket
-  stays as fallback meter. Rollback = env flip + restart (~15s, no code).
+- **P2 — main cutover. EXECUTED live 2026-11-30 02:51 UTC** (PRs #175/#176,
+  main @ `5be70a1b`). Main flips `HERMES_HL_SOURCE=proxy` +
+  `HERMES_MARKETD_TIMEOUT_S=60` (round-4 sizing; default 45 < marketd's
+  worst-case internal hold → meter leak). DEVIATION from the original plan,
+  deliberate: marketd stays a candlestore READER (`writer_ack` null) — main
+  remains sole writer; harvest/backfill did NOT move behind marketd's config.
+  Same-day incident + fix: fast-refusal on the candle preflight starved scan
+  reads (18–39 data-gaps/scan vs 0 baseline); fixed by wait-parity on ALL
+  upstream paths + historical-window passthrough (`fix/marketd-wait-parity`,
+  round-4 audit `deleg_9ebef7eb`). Rollback = hot-edit `fetch:false`
+  (P0 posture) or env flip + one recreate (~15s, no rebuild of code).
   Expected win: dedupe of the known ~9-10-fetches-for-4-series pattern
   (`hl_client.py:170-181`) across consumers + no more blind cross-process
   draw.

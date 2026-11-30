@@ -126,7 +126,8 @@ def _get_session() -> "requests.Session":
     return _session
 
 
-def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5) -> Any:
+def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
+               budget_wait: float | None = None) -> Any:
     """Direct HTTP POST over the shared keep-alive connection pool.
 
     Acquires a rate-limit token first (HL: ~1200 weight/min). On budget
@@ -143,7 +144,10 @@ def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5) -> Any:
             return result
         # not handled => marketd unreachable => fall through to legacy path
     weight = _endpoint_weight(payload.get("type"))
-    max_wait = float(os.environ.get("HERMES_HL_RATE_MAX_WAIT_S", "30"))
+    if budget_wait is None:
+        max_wait = float(os.environ.get("HERMES_HL_RATE_MAX_WAIT_S", "30"))
+    else:
+        max_wait = float(budget_wait)
     if not _HL_LIMITER.acquire(weight, max_wait=max_wait):
         logger.warning(
             f"[hl] rate budget exhausted for {payload.get('type') or 'unknown'} "
@@ -312,6 +316,7 @@ def fetch_hl_candles(
     interval: str = "5m",
     count: int = 100,
     fresh: bool = False,
+    budget_wait: float | None = None,
 ) -> List[Candle]:
     """Fetch candles via HTTP (rolling-window cached per coin+interval).
 
@@ -360,12 +365,16 @@ def fetch_hl_candles(
     # "insufficient history" and emitted stop/tp = 0.0 (which the whale override
     # could then force-execute stopless). So retry a transient failure a few
     # times with backoff before giving up; a genuine empty list returns at once.
-    raw = _http_post("/info", payload)
+    # byte-identical default path (round-2 parity doctrine): the kwarg is
+    # ONLY added when a caller opted in (marketd passes 0.0) — every legacy
+    # _http_post stand-in keeps its exact signature contract.
+    _bw: Dict[str, Any] = {} if budget_wait is None else {"budget_wait": budget_wait}
+    raw = _http_post("/info", payload, **_bw)
     attempts = 0
     while not isinstance(raw, list) and attempts < 3:
         attempts += 1
         time.sleep(0.3 * attempts)
-        raw = _http_post("/info", payload)
+        raw = _http_post("/info", payload, **_bw)
     if not isinstance(raw, list):
         # Persisted across retries. Do NOT cache failures/empties — caching a bad
         # read would blank the coin for the whole TTL. Let the next call retry.
