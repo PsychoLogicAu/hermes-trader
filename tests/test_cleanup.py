@@ -1905,6 +1905,22 @@ def test_http_session_is_singleton():
     assert adapter._pool_maxsize >= 16
 
 
+def test_http_seam_adapter_sized_but_not_retried():
+    """marketd seam rides http:// — it must get the SIZED pool (the sized
+    adapter was originally mounted for https:// only, so the seam fell back to
+    urllib3's default 10-connection pool: "Connection pool is full, discarding
+    connection: marketd. Connection pool size: 10", 2,135 lines on 2026-11-30)
+    AND must NOT inherit the https adapter's status_forcelist=[503] retries:
+    marketd exhaustion 503s are handled by the seam's own 3-retry loop;
+    urllib3-level retries would triple marketd hits per consumer attempt."""
+    import hermes_trader.client.hl_client as h
+    import requests.adapters
+    a = h._get_session().get_adapter("http://marketd:8300")
+    assert isinstance(a, requests.adapters.HTTPAdapter)
+    assert a._pool_maxsize >= 16
+    assert getattr(a.max_retries, "total", 0) == 0
+
+
 # ── Perf: dashboard TTL cache ────────────────────────────────────────────
 def test_ttl_cache_serves_within_ttl_and_refreshes_after():
     import hermes_trader.dashboard as d

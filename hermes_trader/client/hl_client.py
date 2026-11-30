@@ -122,6 +122,18 @@ def _get_session() -> "requests.Session":
                     ),
                 )
                 s.mount("https://", adapter)
+                # The marketd seam rides http:// (2026-11-30): without this
+                # mount the seam fell to urllib3's DEFAULT adapter (10-conn
+                # pool, "Connection pool is full, discarding connection:
+                # marketd"). Sized pools here, but max_retries=0 ON PURPOSE:
+                # status_forcelist=[503] retries belong to direct HL traffic;
+                # marketd exhaustion 503s are the seam's own 3-retry loop's
+                # business — urllib3-level retries would triple marketd hits.
+                s.mount("http://", requests.adapters.HTTPAdapter(
+                    pool_connections=16,
+                    pool_maxsize=32,
+                    max_retries=0,
+                ))
                 _session = s
     return _session
 
