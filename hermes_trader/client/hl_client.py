@@ -182,6 +182,26 @@ def _hl_source() -> str:
 _CONSUMER_OK_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
+_LOG503_STATE = {"at": 0.0, "suppressed": 0}
+
+
+def _log_503_capped(ptype: str) -> None:
+    """Consumer-side mirror of marketd's _log_503 (owner-spotted spam,
+    2026-11-30): a 503 storm is per-call, per-thread — at scan scale that
+    is thousands of INFO lines/hour while the bucket is dry. One line per
+    60s carrying the suppressed count keeps the signal greppable."""
+    now = time.time()
+    st = _LOG503_STATE
+    if now - st["at"] >= 60.0:
+        extra = (f" (+{st['suppressed']} suppressed since last line)"
+                 if st["suppressed"] else "")
+        logger.info(f"[hl] marketd budget/upstream 503 for {ptype} — "
+                    f"treated as local exhaustion (no direct fallback){extra}")
+        st.update(at=now, suppressed=0)
+    else:
+        st["suppressed"] += 1
+
+
 def _consumer_name() -> str:
     """audit-3: X-Consumer must survive operator error. A value with
     newline/control chars makes requests raise InvalidHeader BEFORE the
@@ -215,8 +235,7 @@ def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
                        f"for {ptype}")
         return False, None
     if resp.status_code == 503:
-        logger.info(f"[hl] marketd budget/upstream 503 for {ptype} — "
-                    "treated as local exhaustion (no direct fallback)")
+        _log_503_capped(ptype)
         return True, None
     try:
         resp.raise_for_status()
