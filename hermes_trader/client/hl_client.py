@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -131,7 +132,16 @@ def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5) -> Any:
     Acquires a rate-limit token first (HL: ~1200 weight/min). On budget
     exhaustion, returns None so the caller's existing retry/backoff handles it
     rather than firing into a 429.
+
+    W2 consumer seam (docs/MARKETD.md §4): with HERMES_HL_SOURCE=proxy,
+    /info calls route through marketd — the fleet's single HL relationship.
+    Default (direct) leaves this function byte-identical to its pre-seam form.
     """
+    if path == "/info" and _hl_source() == "proxy":
+        handled, result = _proxy_info_post(payload)
+        if handled:
+            return result
+        # not handled => marketd unreachable => fall through to legacy path
     weight = _endpoint_weight(payload.get("type"))
     max_wait = float(os.environ.get("HERMES_HL_RATE_MAX_WAIT_S", "30"))
     if not _HL_LIMITER.acquire(weight, max_wait=max_wait):
@@ -147,6 +157,74 @@ def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5) -> Any:
     except Exception as e:
         logger.error(f"[hl] HTTP POST {path} failed: {e}")
         return None
+
+
+# ── W2 consumer seam: fleet proxy source (docs/MARKETD.md, t_4745c540) ──
+# HERMES_HL_SOURCE=direct|proxy (per-process env, read per call),
+# HERMES_MARKETD_URL (e.g. http://marketd:8300), HERMES_MARKETD_TIMEOUT_S=45.
+# Contract:
+#   * ONLY /info is ever proxied; signing and /exchange live in
+#     client/exchange.py and never touch this path.
+#   * transport failure (refused/timeout/down) => fall back to the legacy
+#     direct path: the live decision loop NEVER gains a hard dependency on
+#     marketd (P2 rollback posture).
+#   * proxy 503 => answer None exactly like local budget exhaustion; NO
+#     direct fallback — marketd just metered the shared per-IP budget dry,
+#     firing at HL directly is the 429 this meter exists to prevent.
+#   * proxy 4xx => None (contract bug; retrying at HL would double-spend).
+#   * the local bucket is NOT consumed for proxy-served calls (marketd's
+#     bucket meters them); it IS consumed on the fallback path.
+
+def _hl_source() -> str:
+    return (os.environ.get("HERMES_HL_SOURCE") or "direct").strip().lower()
+
+
+_CONSUMER_OK_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _consumer_name() -> str:
+    """audit-3: X-Consumer must survive operator error. A value with
+    newline/control chars makes requests raise InvalidHeader BEFORE the
+    socket (no wire injection) but that exception reads like 'marketd
+    unreachable' and silently bypasses the fleet meter (direct fallback).
+    Validate instead: invalid -> attribute as 'main' + loud ERROR."""
+    raw = os.environ.get("HERMES_MARKETD_CONSUMER") or "main"
+    if _CONSUMER_OK_RE.fullmatch(raw):
+        return raw
+    logger.error("[hl] HERMES_MARKETD_CONSUMER=%r invalid "
+                 "(allowed: alnum . _ -, max 64) — attributing as 'main'",
+                 raw[:40])
+    return "main"
+
+
+def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
+    """Returns (handled, result). handled=False => caller falls back direct."""
+    url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
+    ptype = payload.get("type") or "unknown"
+    if not url:
+        logger.warning("[hl] HERMES_HL_SOURCE=proxy but HERMES_MARKETD_URL "
+                       "unset — direct fallback (staged config error)")
+        return False, None
+    ptimeout = float(os.environ.get("HERMES_MARKETD_TIMEOUT_S", "45"))
+    try:
+        resp = _get_session().post(f"{url}/info", json=payload,
+                                   headers={"X-Consumer": _consumer_name()},
+                                   timeout=ptimeout)
+    except Exception as e:
+        logger.warning(f"[hl] marketd unreachable ({e}) — direct fallback "
+                       f"for {ptype}")
+        return False, None
+    if resp.status_code == 503:
+        logger.info(f"[hl] marketd budget/upstream 503 for {ptype} — "
+                    "treated as local exhaustion (no direct fallback)")
+        return True, None
+    try:
+        resp.raise_for_status()
+        return True, resp.json()
+    except Exception as e:
+        logger.error(f"[hl] marketd contract error for {ptype}: {e} — "
+                     "dropping this retry (no direct retry)")
+        return True, None
 
 
 # ── Public API ────────────────────────────────────────────────────────

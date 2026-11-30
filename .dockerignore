@@ -2,6 +2,7 @@
 .env
 .env.local
 .agent-config.json
+marketd-config.json
 .agent-memory.json
 .dsl-state.json
 *.pid

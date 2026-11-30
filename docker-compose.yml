@@ -240,6 +240,52 @@ services:
               count: all
               capabilities: [gpu]
 
+  # marketd — fleet Hyperliquid /info data plane (docs/MARKETD.md, board
+  # t_4745c540). P0 SHADOW posture (2026-11-30): no consumers point at it
+  # yet; it serves GET /candles from the SHARED ./candlestore dir that the
+  # main service keeps warm (zero HL weight) and everything that SPENDS
+  # weight (fetch) is off in marketd-config.json. By construction it never
+  # touches /exchange and never holds keys — deliberately NO env_file
+  # (.env.local stays main-only). Boot guard refuses the store-writer role
+  # while main owns it (writer_ack must be "p2" before any writer flip).
+  marketd:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hermes-trader-marketd:local
+    container_name: marketd
+    command: ["python", "-m", "hermes_trader.marketd"]
+    environment:
+      - HERMES_MARKETD_CONFIG=/app/marketd-config.json
+      # The candlestore posture block lives in the SAME file (candle_store
+      # sub-key): P0 sets enabled:false => marketd is a store READER only.
+      - HERMES_AGENT_CONFIG_FILE=/app/marketd-config.json
+      - HERMES_CANDLESTORE_DIR=/app/candlestore
+      - HERMES_MARKETD_PORT=8300
+      - HERMES_MARKETD_MAX_INFLIGHT=4
+      - HERMES_HL_RATE_MAX_WAIT_S=5
+    volumes:
+      - ./marketd-config.json:/app/marketd-config.json:ro
+      # Same host dir the main service mounts (main = sole writer; :rw is
+      # still required on the reader side for SQLite WAL sidecar access).
+      - ./candlestore:/app/candlestore:rw
+    ports:
+      - "127.0.0.1:8300:8300"  # host-local for analysis scripts only
+    networks:
+      - llama-net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8300/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
 networks:
   llama-net:
     external: true

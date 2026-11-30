@@ -55,6 +55,21 @@ if [ ! -f ".agent-config.json" ]; then
   exit 1
 fi
 
+# --- Pre-flight: marketd-config.json bind SOURCE must be a regular file ---
+# Same empty-dir trap as .agent-config.json (t_693367d7): docker would
+# auto-create a missing bind source as a root-owned dir and marketd would
+# then boot on DEFAULTS silently (its loader swallows JSON errors).
+# Unlike agent-config, the shipped example IS the inert P0 posture, so
+# seeding when absent is safe; a present-but-broken path is refused.
+if [ ! -e marketd-config.json ]; then
+  cp marketd-config.example.json marketd-config.json
+  echo "[build] seeded marketd-config.json from example (P0 posture: fetch off, reader-only)"
+fi
+if [ ! -f marketd-config.json ]; then
+  echo "[build] PRE-FLIGHT FAILED: marketd-config.json is $(stat -c '%F %U' marketd-config.json 2>/dev/null || echo 'MISSING') — expected regular file." >&2
+  exit 1
+fi
+
 # Pre-create the duel log file so the container's append writes never race a
 # fresh-inode creation (same rationale as the directory pre-flight above).
 touch duel-logs/hermes-trader-duel.jsonl

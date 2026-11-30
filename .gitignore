@@ -98,6 +98,7 @@ DISTRIBUTE.md
 .agent-config.json
 .agent-config.rocket.json
 .agent-config.shadow.json
+marketd-config.json
 .agent-memory.json
 .dsl-state.json
 .positions-snapshot.json

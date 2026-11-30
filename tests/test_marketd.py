@@ -1,0 +1,553 @@
+"""marketd W1 pins (docs/MARKETD.md, t_4745c540).
+
+The failure class these tests exist to make un-shippable:
+  * two fleet fetchers/writers on one egress IP (double-writer guard)
+  * marketd spending HL weight while the fleet isn't cut over (P0 posture)
+  * persisting candleSnapshot's forming bar through the proxy
+  * per-consumer fan-out NOT deduping (the very reason marketd exists)
+  * a dry bucket burning _http_post's retry budget instead of answering 503
+
+No real HL is ever contacted: hl_client._http_post is faked at the seam
+every consumer path (fetch_hl_candles included) runs through.
+"""
+import json
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from hermes_trader import marketd as md
+from hermes_trader.agents import config_store
+from hermes_trader.client import candlestore as cs
+from hermes_trader.client import hl_client as hl
+from hermes_trader.client.rate_limit import TokenBucket
+
+MS5 = 300_000
+
+
+def _bars(n, interval_ms=MS5):
+    """n bars ending at the CURRENT (still-forming) bar of this interval."""
+    now_ms = int(time.time() * 1000)
+    last = (now_ms // interval_ms) * interval_ms
+    t0 = last - (n - 1) * interval_ms
+    return [
+        {"t": t0 + i * interval_ms, "o": "1", "h": "2", "l": "0.5",
+         "c": "1.5", "v": "10"}
+        for i in range(n)
+    ]
+
+
+def _form_t():
+    return (int(time.time() * 1000) // MS5) * MS5
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    agent_cfg = tmp_path / "agent-config.json"
+    agent_cfg.write_text(json.dumps({"candle_store": {"enabled": False}}))
+    md_cfg = tmp_path / "marketd-config.json"
+    md_cfg.write_text(json.dumps({}))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(agent_cfg))
+    monkeypatch.setenv("HERMES_CANDLESTORE_DIR", str(tmp_path / "cstore"))
+    monkeypatch.setenv("HERMES_MARKETD_CONFIG", str(md_cfg))
+
+    cs.reset_store()
+    hl._CANDLE_WINDOWS.clear()
+    md._SNAP_CACHE.clear()
+    md._ACCT_CACHE.clear()
+    md._FLIGHT.clear()
+    md._MD_CACHE.update(at=0.0, val=None)
+    md._LOG503_STATE.update(at=0.0, suppressed=0)
+    md.STATS.reset()
+
+    calls = []
+
+    def fake_post(path, payload, timeout=5):
+        calls.append(payload)
+        t = payload.get("type")
+        if t == "candleSnapshot":
+            return _bars(100)
+        if t == "allMids":
+            return {"BTC": "100.0"}
+        if t == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "42"}}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    yield {"calls": calls, "agent_cfg": agent_cfg, "md_cfg": md_cfg}
+    cs.reset_store()
+    hl._CANDLE_WINDOWS.clear()
+
+
+@pytest.fixture()
+def client(env):
+    with TestClient(md.app) as c:
+        yield c
+
+
+def _set_md(env, cfg):
+    env["md_cfg"].write_text(json.dumps(cfg))
+    md._MD_CACHE.update(at=0.0, val=None)
+
+
+def _agent_store_enabled(env):
+    env["agent_cfg"].write_text(json.dumps({"candle_store": {"enabled": True}}))
+    cs.reset_store()  # also resets the hot _cfg cache
+
+
+# ── posture: default is P0 (no weight, store-confirmed only) ────────────
+
+def test_default_posture_never_spends_candle_weight(client, env):
+    st = cs.get_store()
+    assert st is not None
+    st.upsert_bars("BTC", "5m", _bars(10))  # last one forming: not stored
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 10},
+                   headers={"X-Consumer": "ops"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["source"] == "store-confirmed"
+    assert body["partial"] is False
+    assert len(body["bars"]) == 9          # confirmed only
+    # ZERO candleSnapshot calls: the P0 posture is weightless
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+# ── whitelist + wire format ─────────────────────────────────────────────
+
+def test_unknown_type_rejected_no_upstream(client, env):
+    r = client.post("/info", json={"type": "fronom"})
+    assert r.status_code == 400
+    assert env["calls"] == []
+
+
+def test_post_info_candle_count_derivation(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    _agent_store_enabled(env)
+    now = int(time.time() * 1000)
+    r = client.post("/info", json={"type": "candleSnapshot", "req": {
+        "coin": "BTC", "interval": "5m",
+        "startTime": now - 10 * MS5, "endTime": now}})
+    assert r.status_code == 200
+    bars = r.json()
+    assert len(bars) == 10
+    assert {"t", "o", "h", "l", "c", "v"} <= set(bars[0].keys())
+    assert r.headers["x-marketd-source"] == "live"
+
+
+# ── partials: served live, NEVER persisted ──────────────────────────────
+
+def test_forming_candle_served_but_never_persisted(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    _agent_store_enabled(env)
+    r = client.get("/candles", params={"coin": "ETH", "interval": "5m",
+                                       "count": 5})
+    body = r.json()
+    assert body["partial"] is True
+    assert len(body["bars"]) == 5
+    assert body["bars"][-1]["t"] == _form_t()          # forming served
+    stored = cs.series("ETH", "5m")                    # harvest ran...
+    assert len(stored) == 99                           # ...minus the forming bar
+    assert stored[-1]["t"] != _form_t()
+
+
+# ── dedupe: THE point of marketd ────────────────────────────────────────
+
+def test_window_dedupe_across_consumers(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    r1 = client.get("/candles", params={"coin": "SOL", "interval": "5m",
+                                        "count": 100},
+                    headers={"X-Consumer": "main"})
+    r2 = client.get("/candles", params={"coin": "SOL", "interval": "5m",
+                                        "count": 50},
+                    headers={"X-Consumer": "variant"})
+    assert r1.json()["source"] == "live"
+    assert r2.json()["source"] == "window"
+    assert len(r2.json()["bars"]) == 50
+    sol_fetches = [c for c in env["calls"] if c.get("type") == "candleSnapshot"
+                   and c["req"]["coin"] == "SOL"]
+    assert len(sol_fetches) == 1                       # one fetch, two consumers
+    stats = client.get("/stats").json()
+    # both consumers accounted; variant's read was a window hit (0 weight)
+    assert stats["weight_per_consumer"].get("main") == 20
+    assert "variant" not in stats["weight_per_consumer"]   # zero rows suppressed
+    assert stats["window_hits"] >= 1 and stats["store_reads"] == 0
+
+
+# ── audit follow-up pins (2026-11-30 independent review) ────────────────
+
+def test_posture_fetch_requires_real_true(client, env):
+    # {"fetch": "false"} must NOT enable weight-spend (bool("false") is True)
+    for bad in ("false", "true", 1, 0, "yes"):
+        _set_md(env, {"fetch": bad})
+        r = client.get("/candles", params={"coin": "DOGE", "interval": "5m",
+                                           "count": 5})
+        assert r.status_code == 200
+        assert r.json()["source"] == "store-confirmed", bad
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_candle_single_flight_same_key(client, env):
+    # THE fan-out pattern marketd exists to kill: N concurrent consumers on
+    # a cold window must cost ONE candleSnapshot, not N×w20.
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    state = {"calls": 0, "inflight": 0, "max": 0}
+    lock = threading.Lock()
+
+    def counted_post(path, payload, timeout=5):
+        with lock:
+            state["calls"] += 1
+            state["inflight"] += 1
+            state["max"] = max(state["max"], state["inflight"])
+        time.sleep(0.4)
+        with lock:
+            state["inflight"] -= 1
+        return _bars(100)
+
+    hl_real = hl._http_post
+    hl._http_post = counted_post
+    try:
+        res = []
+        ts = [threading.Thread(
+            target=lambda: res.append(client.get(
+                "/candles", params={"coin": "XRP", "interval": "5m",
+                                    "count": 100})))
+            for _ in range(5)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+    finally:
+        hl._http_post = hl_real
+    assert state["calls"] == 1
+    assert state["max"] == 1
+    assert all(r.status_code == 200 for r in res)
+    assert all(r.json()["source"] in ("live", "window") for r in res)
+
+
+def test_upstream_bounded_healthz_alive_under_stall(client, env, monkeypatch):
+    # stalled HL must not occupy the whole threadpool: inflight upstream is
+    # capped and event-loop routes (/healthz) keep answering (audit I4).
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    monkeypatch.setattr(md, "_UPSTREAM_SEM", threading.Semaphore(2))
+    state = {"inflight": 0, "max": 0}
+    lock = threading.Lock()
+
+    def stall_post(path, payload, timeout=5):
+        with lock:
+            state["inflight"] += 1
+            state["max"] = max(state["max"], state["inflight"])
+        time.sleep(0.6)
+        with lock:
+            state["inflight"] -= 1
+        return _bars(20)
+
+    hl_real = hl._http_post
+    hl._http_post = stall_post
+    try:
+        # distinct coins: window keys differ, so ONLY the semaphore bounds them
+        ts = [threading.Thread(
+            target=lambda c=c: client.get("/candles", params={
+                "coin": f"COIN{c}", "interval": "5m", "count": 10}))
+            for c in range(6)]
+        for t in ts:
+            t.start()
+        time.sleep(0.1)
+        t0 = time.time()
+        hz = client.get("/healthz")
+        latency = time.time() - t0
+        for t in ts:
+            t.join()
+    finally:
+        hl._http_post = hl_real
+    assert state["max"] <= 2                       # semaphore held
+    assert hz.status_code == 200
+    assert latency < 0.5                           # healthz never starved
+
+
+def test_503_emits_greppable_throttled_log(client, env, caplog):
+    import logging
+    orig = md.HL_LIMITER.available
+    md.HL_LIMITER.available = lambda: 0.0
+    try:
+        with caplog.at_level(logging.WARNING, logger="marketd"):
+            for _ in range(5):
+                assert client.post("/info", json={"type": "allMids"}).status_code == 503
+    finally:
+        md.HL_LIMITER.available = orig
+    lines = [r for r in caplog.records
+             if "[marketd] 503" in r.getMessage()]
+    assert len(lines) == 1                         # greppable, NOT per-call spam
+    assert "allMids" in lines[0].getMessage()
+
+
+def test_account_cache_bounded_growth(client, env):
+    for i in range(600):
+        client.post("/info", json={"type": "clearinghouseState",
+                                   "user": f"0x{i:04d}"})
+    assert len(md._ACCT_CACHE) <= md._CACHE_MAX + md._CACHE_MAX // 8
+
+
+def test_openOrders_whitelisted(client, env):
+    _set_md(env, {"fetch": True})   # meter path; posture gate pinned separately
+    r = client.post("/info", json={"type": "openOrders", "user": "0xabc"})
+    assert r.status_code == 200
+
+
+def test_post_info_fresh_passthrough(client, env, monkeypatch):
+    # fast-exit semantics travel through the proxy: fresh=True must bypass
+    # the window READ on the server side (upgrade-only write-back stays).
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    seen = {}
+
+    def recorder(coin, interval, count, fresh=False):
+        seen["fresh"] = fresh
+        return []
+
+    monkeypatch.setattr(hl, "fetch_hl_candles", recorder)
+    now = int(time.time() * 1000)
+    r = client.post("/info", json={"type": "candleSnapshot", "fresh": True,
+                                   "req": {"coin": "BTC", "interval": "5m",
+                                           "startTime": now - 10 * MS5,
+                                           "endTime": now}})
+    assert r.status_code == 200
+    assert seen.get("fresh") is True
+    r2 = client.post("/info", json={"type": "candleSnapshot",
+                                    "req": {"coin": "BTC", "interval": "5m",
+                                            "startTime": now - 10 * MS5,
+                                            "endTime": now}})
+    assert r2.status_code == 200
+    assert seen.get("fresh") is False
+
+
+# ── audit-2 (2026-11-30) follow-up pins ─────────────────────────────────
+
+def test_audit2_live_http_post_types_whitelisted(client, env):
+    # F1: these three are LIVE _http_post("/info") callers (fundingHistory ->
+    # funding facts in every seat prompt; userNonFundingLedgerUpdates -> PnL
+    # contributions; dashboard book l2Book). Unwhitelisted they 400 -> None
+    # under source=proxy = silent data degradation at P2. (fetch:true: at
+    # fetch:false the audit-3 posture gate 503s them weight-free instead.)
+    _set_md(env, {"fetch": True})
+    now = int(time.time() * 1000)
+    for payload in (
+        {"type": "fundingHistory", "coin": "BTC",
+         "startTime": now - 3_600_000, "endTime": now},
+        {"type": "userNonFundingLedgerUpdates", "user": "0xabc",
+         "startTime": now - 86_400_000, "endTime": now},
+        {"type": "l2Book", "coin": "BTC"},
+    ):
+        r = client.post("/info", json=payload)
+        assert r.status_code == 200, (payload["type"], r.status_code, r.text)
+
+
+def test_audit2_writer_role_hot_rearm_refused(client, env):
+    # F3: boot guard is startup-only but the candlestore posture is HOT.
+    # Flipping candle_store.enabled:true on a RUNNING process without the
+    # ack must make serving refuse loudly (500), not continue silently —
+    # same semantics as the boot RuntimeError.
+    _agent_store_enabled(env)                       # hot flip, no ack
+    _set_md(env, {"fetch": False})                  # writer_ack stays null
+    r = client.get("/candles?coin=BTC&interval=5m&count=5")
+    assert r.status_code == 500, r.text
+    now = int(time.time() * 1000)
+    r = client.post("/info", json={"type": "candleSnapshot",
+                                   "req": {"coin": "BTC", "interval": "5m",
+                                           "startTime": now - 10 * MS5,
+                                           "endTime": now}})
+    assert r.status_code == 500, r.text
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})   # acked -> serves
+    r = client.get("/candles?coin=BTC&interval=5m&count=5")
+    assert r.status_code == 200
+
+
+# ── audit-3 (2026-11-30) posture-gate / bounds pins ────────────────────
+
+def test_audit3_p0_posture_gates_every_info_type(client, env):
+    # audit-3 F2: fetch:false must be WEIGHT-INERT for every /info type.
+    # Pre-fix, snapshot/account paths spent real HL weight at P0 posture
+    # (probe matrix: allMids -2, metaAndAssetCtxs -20, fundingHistory -20).
+    # Now: fresh cache is empty, so every spend-path must 503 with ZERO
+    # upstream calls; the store-confirmed candle path stays served.
+    now_ms = int(time.time() * 1000)
+    avail_before = md.HL_LIMITER.available()
+    for ptype in ("allMids", "metaAndAssetCtxs", "clearinghouseState",
+                  "fundingHistory", "l2Book"):
+        r = client.post("/info", json={"type": ptype, "coin": "BTC",
+                                       "user": "0xabc"})
+        assert r.status_code == 503, (ptype, r.status_code, r.text)
+    assert env["calls"] == [], f"upstream spent at P0: {env['calls']}"
+    assert md.HL_LIMITER.available() > avail_before - 0.01  # nothing deducted
+    now = now_ms
+    r = client.post("/info", json={"type": "candleSnapshot",
+                                   "req": {"coin": "BTC", "interval": "5m",
+                                           "startTime": now - 10 * MS5,
+                                           "endTime": now}})
+    assert r.status_code == 200   # store path, zero weight, unaffected
+
+
+def test_audit3_flight_dict_bounded(client, env):
+    # audit-3 F4: payload-keyed flights (fundingHistory endTime=now) are
+    # unique per call — _FLIGHT must not grow unboundedly.
+    _set_md(env, {"fetch": True})
+    for i in range(1300):
+        md._cached_info_post({"type": "clearinghouseState",
+                              "user": f"0x{i:05d}"}, "t", 2.0)
+    assert len(md._FLIGHT) <= md._FLIGHT_MAX + 8, len(md._FLIGHT)
+
+
+def test_audit3_healthz_writer_ack_dynamic(client, env):
+    # audit-3 F6: writer_ack_ok must reflect the LIVE posture, not the
+    # successful boot — after a hot-arm flip it must read false.
+    _agent_store_enabled(env)                    # hot flip, no ack
+    r = client.get("/healthz")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["writer_posture"] is True
+    assert body["writer_ack_ok"] is False
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})
+    assert client.get("/healthz").json()["writer_ack_ok"] is True
+
+
+# ── snapshot single-flight: N consumers, one upstream call ──────────────
+
+def test_snapshot_single_flight(client, env):
+    _set_md(env, {"fetch": True})
+    state = {"calls": 0, "inflight": 0, "max_inflight": 0}
+    lock = threading.Lock()
+
+    def slow_post(path, payload, timeout=5):
+        with lock:
+            state["calls"] += 1
+            state["inflight"] += 1
+            state["max_inflight"] = max(state["max_inflight"], state["inflight"])
+        time.sleep(0.3)  # wide window: any second concurrent post would show
+        with lock:
+            state["inflight"] -= 1
+        return {"BTC": "100.0"}
+
+    hl_real = hl._http_post
+    hl._http_post = slow_post
+    try:
+        results, errs = [], []
+
+        def grab():
+            try:
+                results.append(client.post("/info", json={"type": "allMids"},
+                                           headers={"X-Consumer": "variant"}))
+            except Exception as e:      # pragma: no cover
+                errs.append(e)
+
+        ts = [threading.Thread(target=grab) for _ in range(5)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert not errs
+        assert all(r.status_code == 200 for r in results)
+    finally:
+        hl._http_post = hl_real
+    assert state["calls"] == 1           # N consumers, ONE upstream call
+    assert state["max_inflight"] == 1
+    stats = client.get("/stats").json()
+    assert stats["hits"] >= 4
+
+
+# ── exhaustion answers 503 WITHOUT burning the retry budget ─────────────
+
+def test_preflight_503_on_dry_bucket(client, env):
+    _set_md(env, {"fetch": True})
+    md.HL_LIMITER.available  # attribute exists (W1 additive on TokenBucket)
+    orig = md.HL_LIMITER.available
+    md.HL_LIMITER.available = lambda: 0.0
+    try:
+        r = client.post("/info", json={"type": "allMids"})
+        assert r.status_code == 503
+    finally:
+        md.HL_LIMITER.available = orig
+    assert not [c for c in env["calls"] if c.get("type") == "allMids"]
+    assert client.get("/stats").json()["exhausted_503"] >= 1
+
+
+def test_preflight_503_on_candle_path(client, env):
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    orig = md.HL_LIMITER.available
+    md.HL_LIMITER.available = lambda: 0.0
+    try:
+        r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                           "count": 50})
+        assert r.status_code == 503
+    finally:
+        md.HL_LIMITER.available = orig
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_upstream_failure_503(client, env):
+    _set_md(env, {"fetch": True})
+    monkey_ok = client.post("/info", json={"type": "allMids"})
+    assert monkey_ok.status_code == 200
+    hl._http_post = lambda path, payload, timeout=5: None
+    md._SNAP_CACHE.clear()
+    r = client.post("/info", json={"type": "allMids"})
+    assert r.status_code == 503
+
+
+# ── double-writer guard (the un-shippable failure) ──────────────────────
+
+def test_writer_guard_blocks_two_fleet_writers(env):
+    # main still owns the store (enabled false here) -> marketd reader ok
+    md.check_writer_guard(md.marketd_config())
+    _agent_store_enabled(env)
+    with pytest.raises(RuntimeError):
+        md.check_writer_guard({"writer_ack": None})
+    with pytest.raises(RuntimeError):
+        md.check_writer_guard({"writer_ack": "yes"})
+    md.check_writer_guard({"writer_ack": "p2"})       # cutover ack passes
+
+
+def test_startup_guard_boots_when_disabled(client):
+    r = client.get("/healthz")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["fetch"] is False
+    assert body["writer_posture"] is False
+
+
+def test_startup_refuses_double_writer(env):
+    # wiring pin: the lifespan guard must actually gate boot, not just exist
+    _agent_store_enabled(env)
+    with pytest.raises(RuntimeError):
+        with TestClient(md.app):
+            pass  # pragma: no cover
+
+
+# ── per-consumer accounting ─────────────────────────────────────────────
+
+def test_stats_per_consumer_weight(client, env):
+    _set_md(env, {"fetch": True})
+    client.post("/info", json={"type": "allMids"},
+                headers={"X-Consumer": "main"})
+    client.post("/info", json={"type": "allMids"},
+                headers={"X-Consumer": "main"})   # ttl hit, not weight
+    client.post("/info", json={"type": "clearinghouseState", "user": "0xabc"},
+                headers={"X-Consumer": "variant"})
+    stats = client.get("/stats").json()
+    w = stats["weight_per_consumer"]
+    assert w.get("main") == 2        # allMids w2, once (second was a hit)
+    assert w.get("variant") == 2     # clearinghouseState w2
+    assert stats["hits"] >= 1
+
+
+# ── TokenBucket.available() (additive, no consumption) ──────────────────
+
+def test_available_does_not_consume():
+    b = TokenBucket(capacity=100, refill_per_sec=0)
+    assert b.available() == 100
+    assert b.acquire(20, max_wait=0) is True
+    assert b.available() == 80
+    assert b.acquire(20, max_wait=0) is True
+    assert b.available() == 60

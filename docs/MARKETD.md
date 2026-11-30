@@ -1,0 +1,175 @@
+# marketd — fleet HL market-data proxy (scoped, PROPOSED)
+
+Branch: `feat/marketd` · cut 2026-11-30 · board `t_4745c540` (M card) · owner decision trail: `t_29ed57ad`
+
+Owner rulings baked into this scope (2026-11-30):
+- **Both bots deploy on sauna** (the ".16 gets its own budget" idea is dead —
+  .16 shares the internet connection; and it was hypothetical anyway).
+- GPU seat is **not** a constraint (owner graph <50% util; scan wall =
+  rate-budget + network waits). One seat (`:13305`), same model, shared.
+- Proxy owns the persistent store and caches **partials** (owner's design steer).
+
+## 1. Why
+
+Hyperliquid meters **1,200 aggregated REST weight/minute per egress IP**
+(docs; mirrored in `client/rate_limit.py`). sauna is one egress IP for the
+whole fleet, and today every consumer meters itself blind:
+
+- the live loop's `HL_LIMITER` is **per-process** (`rate_limit.py:77-82`
+  admits the per-process vs per-IP mismatch) and self-capped at exactly
+  1200/min — chronically exhausted (`[hl] rate budget exhausted` baseline:
+  9,474 skips on 2026-10-22 alone);
+- the dashboard/server process draws from the same IP pool unaccounted;
+- agent analysis runs (replays, backtests, board scans) draw unaccounted too.
+
+The planned autonomous variant bot (t_29ed57ad) must be a **proxy consumer by
+construction**: a second full fetcher on one egress IP doubles the 429s the
+live bot already eats. Centralizing fetch also gives fleet-wide fairness and
+one honest rate counter.
+
+## 2. What marketd is
+
+One small FastAPI service (stack already in the image: fastapi/uvicorn —
+**zero new deps**) running as its own compose service on sauna:
+
+- **The fleet's only candleSnapshot fetcher.** Owns one `TokenBucket`
+  (reuse `rate_limit.TokenBucket` + `endpoint_weight`).
+- **Sole writer of `candles.db`** at the cutover phase: `harvest` + the paced
+  backfill thread (`candlestore.start_backfill_thread`) move from
+  `trading_loop` into marketd. Until then marketd runs posture-off on writes
+  (see phases).
+- **Partial cache**: forming candles served from RAM, never persisted. The
+  confirmed-bar guard already lives in `candlestore.upsert_bars`; marketd
+  applies the same "last row is forming" rule on the serve side so live
+  consumers keep today's exact `fetch_hl_candles` semantics (series WITH
+  forming bar), while replays read confirmed-only off the store.
+- **Window cache with today's semantics**: per (coin, interval), longest
+  series kept, slices served for shorter counts without extending TTL,
+  refetch = max(requested, stored) at same weight-20, per-interval TTLs
+  (`hl_client._WINDOW_TTL_S`). This is the same logic already proven
+  in-process; it just moves behind HTTP.
+- **Cheap snapshot serving**: `allMids` (w2) and `metaAndAssetCtxs` (w20)
+  served from a ~60s shared refresh — the scan pre-filter stops paying
+  weight-20 per process.
+
+Out of scope forever: **`/exchange`, signing, keys.** marketd is read-only
+market data; order placement + account auth stay in each consumer process
+(`client/exchange.py` env keys unchanged). Bind to `llama-net` only; no
+public port; no auth (LAN-trust, same as llama-net seats).
+
+## 3. API surface
+
+- `POST /info` — whitelisted (`type` in: candleSnapshot, allMids,
+  metaAndAssetCtxs, spotMetaAndAssetCtxs, meta, spotMeta, clearinghouseState,
+  spotClearinghouseState, userFills, perpDexs). Weight is assessed
+  server-side by the proxy's bucket; unknown types → 400. Non-candle types
+  answered from shared-TTL cache when fresh. NOT raw passthrough (audit
+  2026-11-30): candle bars come back as model-dumped **floats**, and
+  store-served bars carry float32 rounding — W2 consumer parsing MUST not
+  assume HL's string fields.
+- `GET /candles?coin=&interval=&count=&fresh=1` — window-cache + store
+  fallback (`fresh` bypasses the read-side window like `fetch_hl_candles`).
+  Returns an OBJECT `{coin,interval,source,partial,bars}`; POST /info
+  candleSnapshot returns the bare bars list with `X-Marketd-Source` header.
+- `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
+  per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
+  cache hit/window_hit/store_read tallies.
+- `GET /healthz` — bucket state + postures + store presence. Both /stats and
+  /healthz are event-loop routes + upstream inflight is semaphore-bounded
+  (`HERMES_MARKETD_MAX_INFLIGHT`, default 4) so they stay answering under a
+  stalled HL (audit I4).
+- 503s emit a throttled greppable WARNING (`[marketd] 503 <type> ...`, max
+  one line / 60s + suppressed count) — W3 backlog: 429 counters, store size,
+  per-interval staleness, newest confirmed bar age, fairness enforcement.
+
+Budget-exhaustion contract mirrors today's: proxy returns **503** where
+`_http_post` would return `None`; the consumer's existing retry/backoff
+handles it unchanged.
+
+## 4. Consumer seam (implemented W2; default-off)
+
+In `hl_client._http_post` — the SINGLE choke point every /info call already
+shares (verified W2: candles, `fetch_all_mids`, universe ctx, hyperfeed
+account reads, and exchange.py's lone `openOrders` read all route through
+it). Residuals that stay direct: `_fetch_meta_sync` bootstrap (2×w20 per
+container start) and `ws_client` (own limits; out of scope).
+- `HERMES_HL_SOURCE=direct|proxy` (default **direct** = byte-identical
+  today's fetch path; deploy ships it that way),
+- `HERMES_MARKETD_URL=http://marketd:8300` (port subject to llama-net survey
+  at build), `HERMES_MARKETD_TIMEOUT_S=45`,
+- per-call **fallback to direct** on proxy transport error/timeout for `main`
+  (the live decision path never gains a hard dependency); but a proxy **503**
+  is treated as local budget exhaustion with NO direct fallback (marketd
+  just metered the shared per-IP budget dry — firing at HL directly is the
+  429 the meter exists to prevent); proxy 4xx drops the retry (contract bug).
+- Local bucket NOT consumed on proxy-served calls (marketd meters); consumed
+  normally on the fallback path. Pinned in `tests/test_hl_proxy_seam.py`.
+- marketd whitelist carries `openOrders` (exchange.py parity) and a
+  marketd-only `fresh` extension on candleSnapshot so fast-exit read
+  semantics survive the hop.
+- Variant will be proxy-only by construction (fallback pointless — no keys;
+  skip cycle on proxy-down, its staleness/data-gap gates treat it degraded).
+
+## 5. Phases (each independently shippable, default-off until flipped)
+
+- **P0 — shadow accrual.** marketd service up, backfill/harvest posture OFF
+  (zero weight except its own `/stats`-visible probes), serving
+  `GET /candles` from the WAL store read-only. Nothing live consumes it.
+  Verifies process hygiene: healthz, stats, WAL reader co-existence with
+  main-as-writer.
+- **P1 — equivalence proof.** On an analysis/replay path, compare
+  proxy-served series vs direct series over sampled cycles (shape, TTL,
+  partial handling). Gate to cutover: zero decision-relevant diffs +
+  measured weight delta on `/stats`.
+- **P2 — main cutover (owner-approved).** Main flips
+  `HERMES_HL_SOURCE=proxy` for candles + mids/ctx; marketd becomes
+  sole writer (harvest/backfill move behind its config), in-process bucket
+  stays as fallback meter. Rollback = env flip + restart (~15s, no code).
+  Expected win: dedupe of the known ~9-10-fetches-for-4-series pattern
+  (`hl_client.py:170-181`) across consumers + no more blind cross-process
+  draw.
+- **P3 — variant on.** Variant compose service (separate card, t_29ed57ad):
+  its own config/state/ledger mounts, no key in env (structurally
+  paper-only, `executor.py:2076`), `HERMES_HL_SOURCE=proxy`,
+  `candle_store` harvest/backfill OFF.
+
+## 6. Config
+
+marketd reads its own small config (`/app/marketd-config.json`, hot ~5s like
+`candle_store._cfg`) — knobs mirror existing names so ops muscle memory
+holds: `bucket_capacity` / `refill_per_sec`, `ttl_s` per interval,
+`snapshot_ttl_s` (mids/ctx), `candle_store.backfill_interval_min`,
+`backfill_max_weight_per_min`, `max_store_mb`. The live bot's
+`candle_store.enabled` block stops owning harvest/backfill once P2 flips —
+until then the **main's posture wins** and marketd's writer stays off.
+
+## 7. Testing (repo culture: pinned, and suite on the merged tree)
+
+- unit: whitelist + weight assessment, 503-on-exhaustion contract, partial
+  served-but-never-persisted, window-cache slice/TTL semantics parity vs
+  `hl_client` (table-driven), cache refresh single-flight (N consumers, one
+  fetch).
+- integration: two fake consumers + one fake HL — assert fetch dedupe and
+  per-consumer accounting; WAL reader alongside main-as-writer (P0 shape).
+- seam tests: `HERMES_HL_SOURCE=direct` path byte-identical (pin),
+  fallback-to-direct on proxy 503/timeout, proxy path returns same types.
+- deploy gate per skill: suite run against the **merged** main tree before
+  image build; current baseline 2,543 passed / 2 skipped — treat any failure
+  as new.
+
+## 8. Work packages
+
+- **W1** marketd service (`hermes_trader/marketd.py` + config) + unit tests.
+- **W2** consumer seam in `hl_client` (+ `exchange`/`universe` info calls if
+  they bypass it) + seam pins. Default-off.
+- **W3** compose service (`marketd`, llama-net, `./candlestore` mount
+  dir-preflight in `scripts/build.sh` — remember the t_693367d7 empty-dir
+  trap) + P0 shadow deploy.
+- **W4** P1 equivalence harness (scratch script, later `scripts/analysis/`)
+  + cutover report with numbers.
+
+## 9. Explicitly out of scope (this branch)
+
+Variant bot lifecycle (t_29ed57ad), dashboard migration onto marketd,
+retiring in-process buckets for analysis scripts, WS realtime feed, and any
+write to main's guarded `.agent-config.json` (config-repo flow unchanged).
