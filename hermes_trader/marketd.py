@@ -263,6 +263,30 @@ def _cache_key(payload: Dict[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
+_WAITERS = {"n": 0}
+_WAITERS_MAX = 32  # uvicorn anyio pool is ~40; healthz/stats are async-safe
+
+
+def _wait_for_tokens(weight: int) -> bool:
+    """Wait for bucket refill instead of fast-refusing (direct-mode parity).
+    Hot-reads HERMES_HL_RATE_MAX_WAIT_S so operators can tune without a
+    restart. Beyond the waiter cap we fail fast — queued-behind-a-storm is
+    the round-1 starvation class, kept out deliberately."""
+    max_wait = float(os.environ.get("HERMES_HL_RATE_MAX_WAIT_S", "30"))
+    if max_wait <= 0 or _WAITERS["n"] >= _WAITERS_MAX:
+        return False
+    _WAITERS["n"] += 1
+    try:
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            if HL_LIMITER.available() >= weight:
+                return True
+        return False
+    finally:
+        _WAITERS["n"] -= 1
+
+
 def _cached_info_post(payload: Dict[str, Any], consumer: str,
                       ttl_s: float) -> Any:
     """One upstream call per TTL window no matter how many consumers ask.
@@ -307,11 +331,22 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
         if HL_LIMITER.available() < weight:
-            STATS.record(consumer, ptype, weight, "exhausted")
-            _log_503(consumer, ptype, "preflight")
-            raise HTTPException(
-                status_code=503,
-                detail=f"marketd rate budget preflight failed for {ptype}")
+            # DIRECT PARITY (2026-11-30, P2 finding): the original preflight
+            # refused INSTANTLY when the bucket looked dry — but on
+            # 10-22-class demand days the bucket hovers near zero all day and
+            # direct mode absorbed that via _http_post's up-to-30s waits
+            # (chronic 'rate budget exhausted' skips ~197/h, scans stayed
+            # 0-gap). Fast-refusal at the proxy silently shifted the cost
+            # onto scan reads (37 gaps/scan). Wait for refill up to
+            # HERMES_HL_RATE_MAX_WAIT_S, refuse only after the wait; waiter
+            # count is capped so the uvicorn thread pool can't starve
+            # (round-1 lesson).
+            if not _wait_for_tokens(weight):
+                STATS.record(consumer, ptype, weight, "exhausted")
+                _log_503(consumer, ptype, "preflight")
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"marketd rate budget preflight failed for {ptype}")
         with _UPSTREAM_SEM:
             result = hl_client._http_post("/info", payload)
         if result is None:

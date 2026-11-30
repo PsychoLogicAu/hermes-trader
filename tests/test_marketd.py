@@ -458,8 +458,9 @@ def test_snapshot_single_flight(client, env):
 
 # ── exhaustion answers 503 WITHOUT burning the retry budget ─────────────
 
-def test_preflight_503_on_dry_bucket(client, env):
+def test_preflight_503_on_dry_bucket(client, env, monkeypatch):
     _set_md(env, {"fetch": True})
+    monkeypatch.setenv("HERMES_HL_RATE_MAX_WAIT_S", "0.1")  # hot-read
     md.HL_LIMITER.available  # attribute exists (W1 additive on TokenBucket)
     orig = md.HL_LIMITER.available
     md.HL_LIMITER.available = lambda: 0.0
@@ -484,6 +485,41 @@ def test_preflight_503_on_candle_path(client, env):
         md.HL_LIMITER.available = orig
     assert not [c for c in env["calls"]
                 if c.get("type") == "candleSnapshot"]
+
+
+def test_direct_parity_wait_serves_on_refill(client, env, monkeypatch):
+    # P2 finding (2026-11-30): bucket hovering near zero is NORMAL on busy
+    # days; direct mode waited for refill and scans stayed 0-gap. marketd's
+    # instant preflight-refusal broke that. Now: dry at first check, tokens
+    # arrive 0.5s into the wait -> the request must WAIT and succeed, not
+    # 503. (Contract for the truly-never-refilled case stays pinned in
+    # test_preflight_503_on_dry_bucket.)
+    _set_md(env, {"fetch": True})
+    monkeypatch.setenv("HERMES_HL_RATE_MAX_WAIT_S", "5")
+    state = {"n": 0}
+
+    def flaky():
+        state["n"] += 1
+        return 0.0 if state["n"] == 1 else 600.0
+
+    monkeypatch.setattr(md.HL_LIMITER, "available", flaky)
+    r = client.post("/info", json={"type": "allMids"})
+    assert r.status_code == 200, r.text
+    assert state["n"] >= 2          # waited, then re-checked
+
+
+def test_waiter_cap_fails_fast(client, env, monkeypatch):
+    # Round-1 starvation class kept out deliberately: a flood of waiting
+    # requests must NOT all park on threads — beyond _WAITERS_MAX they
+    # fail fast exactly like the old preflight did.
+    _set_md(env, {"fetch": True})
+    monkeypatch.setenv("HERMES_HL_RATE_MAX_WAIT_S", "30")
+    monkeypatch.setattr(md, "_WAITERS", {"n": md._WAITERS_MAX})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 0.0)
+    t0 = time.time()
+    r = client.post("/info", json={"type": "allMids"})
+    assert r.status_code == 503
+    assert time.time() - t0 < 1.0  # no 30s park beyond the cap
 
 
 def test_upstream_failure_503(client, env):
