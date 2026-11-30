@@ -189,7 +189,8 @@ def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
     ptimeout = float(os.environ.get("HERMES_MARKETD_TIMEOUT_S", "45"))
     try:
         resp = _get_session().post(f"{url}/info", json=payload,
-                                   headers={"X-Consumer": "main"},
+                                   headers={"X-Consumer": os.environ.get(
+                                       "HERMES_MARKETD_CONSUMER", "main")},
                                    timeout=ptimeout)
     except Exception as e:
         logger.warning(f"[hl] marketd unreachable ({e}) — direct fallback "

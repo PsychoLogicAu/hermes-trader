@@ -322,6 +322,45 @@ def test_post_info_fresh_passthrough(client, env, monkeypatch):
     assert seen.get("fresh") is False
 
 
+# ── audit-2 (2026-11-30) follow-up pins ─────────────────────────────────
+
+def test_audit2_live_http_post_types_whitelisted(client, env):
+    # F1: these three are LIVE _http_post("/info") callers (fundingHistory ->
+    # funding facts in every seat prompt; userNonFundingLedgerUpdates -> PnL
+    # contributions; l2Book -> dashboard book). Unwhitelisted they 400 -> None
+    # under source=proxy = silent data degradation at P2.
+    now = int(time.time() * 1000)
+    for payload in (
+        {"type": "fundingHistory", "coin": "BTC",
+         "startTime": now - 3_600_000, "endTime": now},
+        {"type": "userNonFundingLedgerUpdates", "user": "0xabc",
+         "startTime": now - 86_400_000, "endTime": now},
+        {"type": "l2Book", "coin": "BTC"},
+    ):
+        r = client.post("/info", json=payload)
+        assert r.status_code == 200, (payload["type"], r.status_code, r.text)
+
+
+def test_audit2_writer_role_hot_rearm_refused(client, env):
+    # F3: boot guard is startup-only but the candlestore posture is HOT.
+    # Flipping candle_store.enabled:true on a RUNNING process without the
+    # ack must make serving refuse loudly (500), not continue silently —
+    # same semantics as the boot RuntimeError.
+    _agent_store_enabled(env)                       # hot flip, no ack
+    _set_md(env, {"fetch": False})                  # writer_ack stays null
+    r = client.get("/candles?coin=BTC&interval=5m&count=5")
+    assert r.status_code == 500, r.text
+    now = int(time.time() * 1000)
+    r = client.post("/info", json={"type": "candleSnapshot",
+                                   "req": {"coin": "BTC", "interval": "5m",
+                                           "startTime": now - 10 * MS5,
+                                           "endTime": now}})
+    assert r.status_code == 500, r.text
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})   # acked -> serves
+    r = client.get("/candles?coin=BTC&interval=5m&count=5")
+    assert r.status_code == 200
+
+
 # ── snapshot single-flight: N consumers, one upstream call ──────────────
 
 def test_snapshot_single_flight(client, env):

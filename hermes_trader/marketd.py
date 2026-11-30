@@ -113,7 +113,12 @@ _SNAPSHOT_TYPES = {
     "metaAndAssetCtxs", "spotMetaAndAssetCtxs", "perpDexs",
 }
 _ACCOUNT_TYPES = {"clearinghouseState", "spotClearinghouseState", "userFills",
-                  "openOrders"}  # exchange.py's only _http_post consumer (W2 seam)
+                  "openOrders",   # exchange.py's only _http_post consumer (W2 seam)
+                  # audit-2 F1 (2026-11-30): live _http_post types that would
+                  # 400->None under source=proxy and silently degrade data —
+                  # funding facts in seat prompts (hl_client:692/research.py),
+                  # PnL contributions (hl_client:539), dashboard book (server.py:467)
+                  "fundingHistory", "userNonFundingLedgerUpdates", "l2Book"}
 _ALLOWED_TYPES = _SNAPSHOT_TYPES | _ACCOUNT_TYPES | {"candleSnapshot"}
 
 
@@ -346,6 +351,20 @@ def serve_candles(coin: str, interval: str, count: int,
     if interval not in candlestore.MS_PER_INTERVAL:
         raise HTTPException(status_code=400,
                             detail=f"unknown interval {interval!r}")
+    # audit-2 F3: the boot writer-guard is startup-only while the candlestore
+    # posture is HOT (~5s). Re-assert identical semantics on every serving
+    # call: if this process's live posture claims the store-writer role
+    # (candle_store.enabled true) without the ack, refuse loudly. marketd
+    # carries no harvest/backfill call today; this pins the single-writer
+    # rule at the join point any future write path would hit.
+    if (candlestore.enabled()
+            and str(cfg.get("writer_ack") or "").strip().lower() != "p2"):
+        logger.error("[marketd] candle_store writer posture armed without "
+                     "writer_ack='p2' — refusing to serve (boot-guard "
+                     "semantics, hot re-assert)")
+        raise HTTPException(
+            status_code=500,
+            detail="writer role armed without writer_ack (single-writer rule)")
     if not _fetch_on(cfg):
         bars = _store_served(coin, interval, count)
         STATS.record(consumer, "candleSnapshot", 0, "store_read")

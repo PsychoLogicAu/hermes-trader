@@ -151,6 +151,17 @@ def test_candles_parse_proxy_wire(seam, monkeypatch):
     assert len(out) == 1 and out[0].o == 1.5
 
 
+def test_consumer_attribution_env_override(seam, monkeypatch):
+    # audit-2 F4: attribution must distinguish processes — the variant will
+    # set HERMES_MARKETD_CONSUMER=variant; default stays 'main'.
+    monkeypatch.setenv("HERMES_HL_SOURCE", "proxy")
+    monkeypatch.setenv("HERMES_MARKETD_URL", PROXY)
+    monkeypatch.setenv("HERMES_MARKETD_CONSUMER", "variant")
+    seam.script = [FakeResp(200, {})]
+    hl._http_post("/info", {"type": "allMids"})
+    assert seam.calls[0]["headers"]["X-Consumer"] == "variant"
+
+
 def test_source_case_and_whitespace_tolerant(seam, monkeypatch):
     monkeypatch.setenv("HERMES_HL_SOURCE", " PROXY ")
     monkeypatch.setenv("HERMES_MARKETD_URL", PROXY + "/")
