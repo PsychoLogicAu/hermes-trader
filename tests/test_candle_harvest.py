@@ -35,7 +35,7 @@ def env(tmp_path, monkeypatch):
     clock = {"now": 1_700_000_500.0}  # fixed wall clock for snapshots
     monkeypatch.setattr(hl_client.time, "time", lambda: clock["now"])
 
-    def fake_post(path, payload, timeout=5):
+    def fake_post(path, payload, timeout=5, **kw):
         req = payload["req"]
         n = (req["endTime"] - req["startTime"]) // STEP
         return _raw_bars_ending_now(n, req["endTime"])

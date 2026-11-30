@@ -204,15 +204,17 @@ _UPSTREAM_SEM = threading.Semaphore(UPSTREAM_MAX_INFLIGHT)
 
 # ── 503 observability: greppable, throttled (audit: storms were invisible) ──
 
-_LOG503_STATE = {"at": 0.0, "suppressed": 0}
+_LOG503_STATE: Dict[str, Dict[str, float]] = {}
 
 
 def _log_503(consumer: str, ptype: str, reason: str) -> None:
-    """One greppable WARNING per 60s naming what is being refused, plus the
-    suppressed count — a 503 storm at scan scale stays visible without
-    becoming scan-scale log spam."""
+    """One greppable WARNING per 60s PER PTYPE naming what is being refused,
+    plus the suppressed count — a 503 storm at scan scale stays visible
+    without becoming scan-scale log spam. Per-ptype slots (round-4 minor):
+    a single global slot hid which endpoint was being refused when several
+    ptypes storm at once."""
     now = time.time()
-    st = _LOG503_STATE
+    st = _LOG503_STATE.setdefault(ptype, {"at": 0.0, "suppressed": 0})
     if now - st["at"] >= 60.0:
         extra = (f" (+{st['suppressed']} suppressed since last line)"
                  if st["suppressed"] else "")
@@ -263,6 +265,55 @@ def _cache_key(payload: Dict[str, Any]) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
+_WAITERS = {"n": 0}
+_WAITERS_MAX = 32  # uvicorn anyio pool is ~40; healthz/stats are async-safe
+
+
+def _wait_for_tokens(weight: int) -> bool:
+    """Wait for bucket refill instead of fast-refusing (direct-mode parity).
+    Hot-reads HERMES_HL_RATE_MAX_WAIT_S so operators can tune without a
+    restart. Beyond the waiter count we fail fast — queued-behind-a-storm is
+    the round-1 starvation class, kept out deliberately.
+
+    Guards (round-4 F3/F4): malformed env NEVER raises into the route (500 =
+    invisible in /stats + contract-error at the seam); mirror the
+    _consumer_name idiom. max_wait is CLAMPED to [0, 30] — an operator
+    typo of '3600' must not turn 32 pollers into hour-long holds; the
+    end-to-end budget (seam timeout) assumes legs of at most 30s.
+    _WAITERS is a SOFT cap: flight-lock followers are uncounted and the
+    GIL-implicit += can drift a few — pool headroom (anyio ~40 vs cap 32
+    + async control routes) absorbs that by design.
+
+    ROUND-4 BLOCKER (hold arithmetic): the preflight here waits ONCE
+    (bounded, waiter-capped); the internal hl_client retry chain inside
+    the upstream calls is invoked with budget_wait=0.0 (see serve_candles
+    / _historical_candles) so a dry-at-acquire token fails fast on the
+    0.3/0.6s backoff instead of stacking 3 more env-sized 30s parks.
+    Without that split the candle chain could hold ~135s per request —
+    past the consumer seam timeout, which converts to a METERS LEAK
+    (direct fallback) and parks the threadpool."""
+    raw = os.environ.get("HERMES_HL_RATE_MAX_WAIT_S", "30")
+    try:
+        max_wait = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("[marketd] HERMES_HL_RATE_MAX_WAIT_S=%r not numeric "
+                       "— using default 30s", str(raw)[:40])
+        max_wait = 30.0
+    max_wait = max(0.0, min(max_wait, 30.0))
+    if max_wait <= 0 or _WAITERS["n"] >= _WAITERS_MAX:
+        return False
+    _WAITERS["n"] += 1
+    try:
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            time.sleep(0.5)
+            if HL_LIMITER.available() >= weight:
+                return True
+        return False
+    finally:
+        _WAITERS["n"] -= 1
+
+
 def _cached_info_post(payload: Dict[str, Any], consumer: str,
                       ttl_s: float) -> Any:
     """One upstream call per TTL window no matter how many consumers ask.
@@ -307,11 +358,22 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
         if HL_LIMITER.available() < weight:
-            STATS.record(consumer, ptype, weight, "exhausted")
-            _log_503(consumer, ptype, "preflight")
-            raise HTTPException(
-                status_code=503,
-                detail=f"marketd rate budget preflight failed for {ptype}")
+            # DIRECT PARITY (2026-11-30, P2 finding): the original preflight
+            # refused INSTANTLY when the bucket looked dry — but on
+            # 10-22-class demand days the bucket hovers near zero all day and
+            # direct mode absorbed that via _http_post's up-to-30s waits
+            # (chronic 'rate budget exhausted' skips ~197/h, scans stayed
+            # 0-gap). Fast-refusal at the proxy silently shifted the cost
+            # onto scan reads (37 gaps/scan). Wait for refill up to
+            # HERMES_HL_RATE_MAX_WAIT_S, refuse only after the wait; waiter
+            # count is capped so the uvicorn thread pool can't starve
+            # (round-1 lesson).
+            if not _wait_for_tokens(weight):
+                STATS.record(consumer, ptype, weight, "exhausted")
+                _log_503(consumer, ptype, "preflight")
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"marketd rate budget preflight failed for {ptype}")
         with _UPSTREAM_SEM:
             result = hl_client._http_post("/info", payload)
         if result is None:
@@ -405,15 +467,26 @@ def serve_candles(coin: str, interval: str, count: int,
                 source = "window"
             else:
                 if HL_LIMITER.available() < w:
-                    STATS.record(consumer, "candleSnapshot", w, "exhausted")
-                    _log_503(consumer, "candleSnapshot", "preflight")
-                    raise HTTPException(
-                        status_code=503,
-                        detail="marketd rate budget preflight failed "
-                               "for candleSnapshot")
+                    # F1 (round-4 audit, BLOCKER): this was the INCIDENT path
+                    # — scan candleSnapshot POSTs land here, NOT in
+                    # _cached_info_post — and it fast-refused while the
+                    # snapshot fix waited. Same direct-parity wait now.
+                    if not _wait_for_tokens(w):
+                        STATS.record(consumer, "candleSnapshot", w, "exhausted")
+                        _log_503(consumer, "candleSnapshot", "preflight")
+                        raise HTTPException(
+                            status_code=503,
+                            detail="marketd rate budget preflight failed "
+                                   "for candleSnapshot")
                 with _UPSTREAM_SEM:
+                    # budget_wait=0 (round-4 BLOCKER): preflight already
+                    # waited (bounded, waiter-capped). The internal retry
+                    # chain must NOT stack more env-sized 30s parks —
+                    # that arithmetic put the worst-case hold past the
+                    # consumer seam timeout (= meter leak via fallback).
                     candles = hl_client.fetch_hl_candles(coin, interval, count,
-                                                         fresh=fresh)
+                                                         fresh=fresh,
+                                                         budget_wait=0.0)
                 source = "live"
     if candles is None:
         # window path: reads the shared hl_client window cache (zero weight;
@@ -450,6 +523,51 @@ def _consumer_of(request: Request) -> str:
     return (request.headers.get("X-Consumer") or "unknown").strip()[:64]
 
 
+def _historical_candles(payload: dict, consumer: str) -> list:
+    """Historical candleSnapshot windows: exact pass-through to HL (metered +
+    waited). The store/window cache cannot serve these — see route comment."""
+    if hl_client._hl_source() != "direct":
+        # marketd consuming its own proxy = self-recursion. compose never
+        # sets HERMES_HL_SOURCE for marketd; this fails LOUD if that changes.
+        raise HTTPException(
+            status_code=503,
+            detail="marketd misconfigured: HERMES_HL_SOURCE set on marketd "
+                   "itself (self-proxy loop refused)")
+    cfg = marketd_config()
+    if not _fetch_on(cfg):
+        _log_503(consumer, "candleSnapshot", "posture(fetch:false)")
+        raise HTTPException(
+            status_code=503,
+            detail=f"marketd posture fetch:false — candleSnapshot(hist) would "
+                   f"spend upstream weight")
+    w = endpoint_weight("candleSnapshot")
+    if HL_LIMITER.available() < w and not _wait_for_tokens(w):
+        STATS.record(consumer, "candleSnapshot", w, "exhausted")
+        _log_503(consumer, "candleSnapshot", "preflight")
+        raise HTTPException(status_code=503,
+                            detail="marketd rate budget preflight failed "
+                                   "for candleSnapshot(hist)")
+    with _UPSTREAM_SEM:
+        bars = None
+        # Preflight waited ONCE; internal acquire is instant (deploy
+        # posture: HERMES_HL_RATE_MAX_WAIT_S=0 in this process). A token
+        # stolen between available() and acquire() fails fast — retry the
+        # cheap way (bounded, sub-second), never a second 30s park.
+        for attempt in range(3):
+            bars = hl_client._http_post("/info", payload, budget_wait=0.0)
+            if isinstance(bars, list):
+                break
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+    if not isinstance(bars, list):
+        STATS.record(consumer, "candleSnapshot", w, "upstream_error")
+        _log_503(consumer, "candleSnapshot", "upstream")
+        raise HTTPException(status_code=503,
+                            detail="upstream candleSnapshot(hist) failed")
+    STATS.record(consumer, "candleSnapshot", w, "passthrough")
+    return bars
+
+
 @app.post("/info")
 async def info(request: Request) -> JSONResponse:
     try:
@@ -476,6 +594,16 @@ async def info(request: Request) -> JSONResponse:
                                 detail="req needs coin, interval, "
                                        "startTime, endTime (end > start)")
         ms = candlestore.MS_PER_INTERVAL[interval]
+        # ROUND-4 OPERATIONAL-GAP (storm generator): the store/window cache are
+        # LATEST-N only (harvest + hl_client._CANDLE_WINDOWS). Backfill asks
+        # HISTORICAL windows; serving it latest-N means the gap never fills
+        # (plans=1162 deferred forever = the sustained saturated-storm source
+        # measured 2026-11-30). Historical windows pass through to HL with the
+        # EXACT payload — metered + waited like everything else, store
+        # untouched (immutable bars; caching them is a later refinement).
+        if end < int(time.time() * 1000) - 2 * ms:
+            out = await run_in_threadpool(_historical_candles, payload, consumer)
+            return JSONResponse(out, headers={"X-Marketd-Source": "passthrough"})
         count = max(1, int(round((end - start) / ms)))
         # Blocking path (requests + bucket waits) OFF the event loop: one
         # upstream fetch must never pin the loop for every other consumer.
@@ -533,10 +661,14 @@ async def stats(window_s: float = 60.0) -> Dict[str, Any]:
 
 def main() -> None:
     import uvicorn
-    # The proxy must never block 30s waiting on a dry bucket (the main
-    # loop's chronic "waited 30s" pattern); the bucket truth stays shared,
-    # only this process's patience is capped. Deploy sets it in compose too.
-    os.environ.setdefault("HERMES_HL_RATE_MAX_WAIT_S", "5")
+    # Round-4 correction: the P0-era "never block 30s" posture became the
+    # P2 incident (fast-refusal starved scan reads on saturated days).
+    # One knob: HERMES_HL_RATE_MAX_WAIT_S = the PREFLIGHT patience
+    # (clamped [0,30] in _wait_for_tokens, hot-read). The INTERNAL
+    # acquire patience is no longer env-driven on marketd's upstream
+    # paths — call sites pass budget_wait=0.0 (round-4 BLOCKER: stacked
+    # env parks put the worst-case hold past the seam timeout).
+    os.environ.setdefault("HERMES_HL_RATE_MAX_WAIT_S", "30")
     port = int(os.environ.get("HERMES_MARKETD_PORT", "8300"))
     # LAN trust boundary is the llama-net attachment itself (same posture
     # as the llama-net LLM seats): bind all interfaces INSIDE that network.

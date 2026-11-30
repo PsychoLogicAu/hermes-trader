@@ -1256,7 +1256,7 @@ def test_fetch_account_state_aggregates_hip3_dexes(monkeypatch):
     concatenates positions, and prefixes bare HIP-3 coins with the dex name."""
     from hermes_trader.client import hl_client
 
-    def _fake_http_post(path, payload):
+    def _fake_http_post(path, payload, timeout=5, **kw):
         kind = payload.get("type")
         if kind == "clearinghouseState" and "dex" not in payload:
             return {
@@ -1320,7 +1320,7 @@ def test_fetch_account_state_reports_failed_dexes(monkeypatch):
     hard killswitch."""
     from hermes_trader.client import hl_client
 
-    def _fake_http_post(path, payload):
+    def _fake_http_post(path, payload, timeout=5, **kw):
         kind = payload.get("type")
         if kind == "clearinghouseState" and "dex" not in payload:
             return {
@@ -1353,7 +1353,7 @@ def test_fetch_account_state_failed_dexes_empty_when_all_respond(monkeypatch):
     """Clean fan-out -> failed_dexes is an empty set (heartbeat stays clean)."""
     from hermes_trader.client import hl_client
 
-    def _fake_http_post(path, payload):
+    def _fake_http_post(path, payload, timeout=5, **kw):
         kind = payload.get("type")
         if kind == "clearinghouseState" and "dex" not in payload:
             return {"marginSummary": {"accountValue": "100", "totalNtlPos": "0", "totalMarginUsed": "0"},
@@ -1377,7 +1377,7 @@ def test_fetch_account_state_main_only_default(monkeypatch):
     free-margin calculations don't bleed in idle HIP-3 USDC."""
     from hermes_trader.client import hl_client
 
-    def _fake_http_post(path, payload):
+    def _fake_http_post(path, payload, timeout=5, **kw):
         if payload.get("type") == "clearinghouseState":
             assert "dex" not in payload  # must NOT query HIP-3 dexes
             return {
@@ -2868,7 +2868,7 @@ def test_discovery_get_trader_state_win_rate_is_percentage(monkeypatch):
                           "unrealizedPnl": "100", "leverage": {"value": "5"}}},
         ],
     }}
-    def fake_post(path, body):
+    def fake_post(path, body, timeout=5, **kw):
         if body["type"] == "clearinghouseState":
             return calls["clearinghouse"]
         if body["type"] == "userFills":
