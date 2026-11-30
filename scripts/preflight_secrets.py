@@ -12,10 +12,16 @@ to every emitted line as defense in depth):
   1. required secrets present + non-empty: HYPERLIQUID_PRIVATE_KEY,
      HYPERLIQUID_WALLET_ADDRESS, LLM_API_KEY, HL_ACCOUNT_NAME — a BLOCK
      finding each. HF_TOKEN is OPTIONAL: a WARN finding, not blocking.
+     SHADOW glue (see below): in mode SHADOW, the KEYLESS absences
+     (HYPERLIQUID_PRIVATE_KEY, HL_ACCOUNT_NAME) downgrade to WARN — and
+     PRESENCE of HYPERLIQUID_PRIVATE_KEY flips to a BLOCK: the shadow stack
+     must never carry a signing key.
   2. containment boundary: if HYPERLIQUID_WALLET_ADDRESS and
      HYPERLIQUID_MASTER_ADDRESS are BOTH present and EQUAL (case-
      insensitive), the signer IS the master wallet (can withdraw) — BLOCK.
      Distinct → pass. Only one present → pass (single-agent setup).
+     SHADOW glue: in mode SHADOW the equal throwaway pair is the DESIGN
+     (fence 3) and downgrades to WARN — no key exists to sign with.
   3. .env.local mode: any group/other bit set (mode & 0o077) → WARN
      (defense in depth; the container may get creds another way).
      File absent → WARN (not blocking).
@@ -30,18 +36,34 @@ to every emitted line as defense in depth):
      display name in README/DEPLOY.md would false-positive. Values shorter
      than MIN_SECRET_SCAN_LEN are skipped (a short placeholder would
      false-positive on source). Not a git repo (and allow_no_repo) → skip.
+     SHADOW glue: the WALLET-address scan is skipped in mode SHADOW — the
+     throwaway address is committed in the tracked docker-compose.yml by
+     design (fence 3). Every other scan (LLM key!) still blocks.
+  6. SHADOW STACK MODE (this checkout's overlay, t_0070017c design pivot):
+     _is_shadow_mode() proves the stack's mode from ITS OWN agent config —
+     HERMES_AGENT_CONFIG_FILE (compose sets it explicitly) else the repo-
+     root .agent-config.json, the same source config_store binds. A missing/
+     unparseable config fails CLOSED to LIVE semantics: a shadow boot that
+     cannot prove mode:SHADOW simply dies. LIVE semantics are unchanged in
+     every check (pinned byte-identically in tests/test_preflight_secrets.py
+     section 8).
 
 Checks 4-5 are safe in a gitless Docker container: they skip via
 allow_no_repo. run_preflight() takes an EXPLICIT env mapping (NOT
 os.environ) so tests can run on synthetic values — the root conftest.py
 loads the real .env.local into os.environ before every pytest run, and this
-module must never read or leak the real secrets.
+module must never read or leak the real secrets. Hermeticity of the SHADOW
+mode read: it resolves through the MAPPING too, so a test's synthetic env
+decides the mode; a mapping that names no config falls back to the tree's
+own .agent-config.json (the boot path), which is why the shared good_env()
+test helper pins the key to a nonexistent path.
 
 main() prints every finding (redacted) and exits 1 on any BLOCK finding,
 0 otherwise (WARNs do not block).
 """
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -78,6 +100,13 @@ WARN = "WARN"
 # git-index scan for them would false-positive on ordinary source text.
 MIN_SECRET_SCAN_LEN = 8
 
+# SHADOW stack glue (t_0070017c): the shadow stack's env carries NO signing
+# credentials at all (fence 2), so these two REQUIRED_SECRETS are legitimately
+# absent there — WARN class in mode SHADOW only. HYPERLIQUID_WALLET_ADDRESS
+# stays REQUIRED in both modes: the throwaway address pair (fence 3) must be
+# PROVEN present, and LLM_API_KEY too (a blind seat accrues nothing).
+SHADOW_ABSENT_OK = ("HYPERLIQUID_PRIVATE_KEY", "HL_ACCOUNT_NAME")
+
 
 def _redact(text: str, env: Mapping[str, str]) -> str:
     """Defense in depth: replace every secret VALUE in `text` with *** so a
@@ -104,19 +133,58 @@ def _is_git_repo(repo_dir: str) -> bool:
     return _git(repo_dir, "rev-parse", "--is-inside-work-tree").returncode == 0
 
 
+def _agent_config_path(env: Mapping[str, str]) -> str:
+    """Same resolution order as hermes_trader.agents.config_store: explicit
+    HERMES_AGENT_CONFIG_FILE (via the env MAPPING, never os.environ directly)
+    else <repo root>/.agent-config.json. This file's dir is scripts/, so the
+    repo root is one level up — matching the container layout (/app/scripts/
+    -> /app/.agent-config.json, the fence-1 bind)."""
+    override = (env.get("HERMES_AGENT_CONFIG_FILE") or "").strip()
+    if override:
+        return override
+    return os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ".agent-config.json")
+
+
+def _is_shadow_mode(env: Mapping[str, str]) -> bool:
+    """Fence-1 read: this stack's mode is SHADOW only if its OWN agent config
+    says so. Fails CLOSED to LIVE semantics on a missing/garbage config — the
+    strict checks then apply and a keyless shadow boot simply dies."""
+    try:
+        with open(_agent_config_path(env)) as f:
+            return str(json.load(f).get("mode", "")).upper() == "SHADOW"
+    except Exception:
+        return False
+
+
 def run_preflight(env: Mapping[str, str], *, env_path: str = ".env.local",
                   allow_no_repo: bool = True) -> List[str]:
     """Run all credential checks against `env`. Returns finding strings;
     EMPTY == clean. BLOCK: -prefixed findings block startup, WARN: ones do
     not. Findings name the secret/path only, never its value."""
     findings: List[str] = []
+    shadow = _is_shadow_mode(env)
 
     # 1. required secrets present + non-empty (BLOCK class); optionals WARN.
+    #    SHADOW glue: the keyless absences are WARN, but a PRESENT signing
+    #    key is itself the block (inverted fence — shadow can never sign).
+    if shadow and (env.get("HYPERLIQUID_PRIVATE_KEY") or "").strip():
+        findings.append(
+            f"{BLOCKING}: HYPERLIQUID_PRIVATE_KEY present — the SHADOW stack "
+            f"(mode:SHADOW) must NEVER carry a signing key; remove it "
+            f"(t_0070017c fence 2)")
     for name in REQUIRED_SECRETS:
-        if not (env.get(name) or "").strip():
+        if (env.get(name) or "").strip():
+            continue
+        if shadow and name in SHADOW_ABSENT_OK:
             findings.append(
-                f"{BLOCKING}: {name} missing or empty — required secret; "
-                f"refusing to start without it")
+                f"{WARN}: {name} missing or empty — expected for a "
+                f"mode:SHADOW stack (keyless by design, t_0070017c fence 2)")
+            continue
+        findings.append(
+            f"{BLOCKING}: {name} missing or empty — required secret; "
+            f"refusing to start without it")
     for name in OPTIONAL_SECRETS:
         if not (env.get(name) or "").strip():
             findings.append(
@@ -124,14 +192,24 @@ def run_preflight(env: Mapping[str, str], *, env_path: str = ".env.local",
                 f"unavailable (not blocking)")
 
     # 2. containment boundary: the agent wallet must not BE the master wallet.
+    #    SHADOW glue: wallet == master is the throwaway-pair DESIGN (fence 3)
+    #    and downgrades to WARN — no key exists, and preflight above refuses
+    #    if one ever appears.
     wallet = (env.get("HYPERLIQUID_WALLET_ADDRESS") or "").strip()
     master = (env.get("HYPERLIQUID_MASTER_ADDRESS") or "").strip()
     if wallet and master and wallet.lower() == master.lower():
-        findings.append(
-            f"{BLOCKING}: HYPERLIQUID_WALLET_ADDRESS equals "
-            f"HYPERLIQUID_MASTER_ADDRESS — the signer IS the master wallet "
-            f"(can withdraw), so there is no containment boundary; use a "
-            f"distinct agent wallet")
+        if shadow:
+            findings.append(
+                f"{WARN}: HYPERLIQUID_WALLET_ADDRESS equals "
+                f"HYPERLIQUID_MASTER_ADDRESS — allowed only because mode is "
+                f"SHADOW with no signing key present (throwaway pair, "
+                f"t_0070017c fence 3)")
+        else:
+            findings.append(
+                f"{BLOCKING}: HYPERLIQUID_WALLET_ADDRESS equals "
+                f"HYPERLIQUID_MASTER_ADDRESS — the signer IS the master wallet "
+                f"(can withdraw), so there is no containment boundary; use a "
+                f"distinct agent wallet")
 
     # 3. .env.local file hygiene (defense in depth; WARN class).
     if os.path.exists(env_path):
@@ -161,6 +239,12 @@ def run_preflight(env: Mapping[str, str], *, env_path: str = ".env.local",
         #    GIT_INDEX_SCAN_SECRETS) — the HL_ACCOUNT_NAME display tag is
         #    expected in docs/.env.example and would false-positive.
         for name in GIT_INDEX_SCAN_SECRETS:
+            if shadow and name == "HYPERLIQUID_WALLET_ADDRESS":
+                # fence 3: the throwaway address is committed in the tracked
+                # docker-compose.yml BY DESIGN; scanning it would block every
+                # shadow boot. A real wallet leak is caught by the LIVE
+                # stack's own preflight (same scan, mode LIVE).
+                continue
             value = (env.get(name) or "").strip()
             if len(value) < MIN_SECRET_SCAN_LEN:
                 continue
