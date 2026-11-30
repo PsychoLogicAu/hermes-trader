@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build the hermes-trader image with the container user matched to this
-# host's uid:gid, so the bind-mounted volume dirs (trader-logs, hf-cache,
-# agent-state) stay writable from the container.
+# Build the hermes-trader SHADOW image (t_0070017c) with the container user
+# matched to this host's uid:gid, so the bind-mounted volume dirs stay
+# writable from the container. Same pipeline entrypoint as the live
+# checkout's build.sh; the paths are THIS tree's shadow stack.
 #
 # Usage:
 #   scripts/build.sh                 # build with $(id -u):$(id -g)
@@ -26,8 +27,10 @@ echo "[build] container user will be ${USER_ID}:${GROUP_ID} (host user: $(id -un
 # --- Pre-flight: volume dirs must exist and be owned by the build user ---
 # If a dir is missing, Docker auto-creates it as root:root on `up` and the
 # container crash-loops with PermissionError. Fix that up front.
+# fence 4: candlestore is deliberately ABSENT from the shadow stack (live
+# main is the sole candle-store writer); it must never appear here.
 BAD=0
-for dir in trader-logs hf-cache agent-state duel-logs dv-logs candlestore; do
+for dir in trader-logs-shadow agent-state-shadow duel-logs-shadow dv-logs-shadow; do
   if [ ! -d "$dir" ]; then
     echo "[build] creating $dir"
     mkdir -p "$dir"
@@ -39,41 +42,45 @@ for dir in trader-logs hf-cache agent-state duel-logs dv-logs candlestore; do
   fi
 done
 if [ "$BAD" -ne 0 ]; then
-  echo "[build] fix with: sudo chown -R ${USER_ID}:${GROUP_ID} trader-logs hf-cache agent-state duel-logs"
+  echo "[build] fix with: sudo chown -R ${USER_ID}:${GROUP_ID} trader-logs-shadow agent-state-shadow duel-logs-shadow dv-logs-shadow"
+  exit 1
+fi
+
+# HF weights are SHARED with the live checkout (owner ruling: one weight
+# cache on sauna). Compose binds ../hermes-trader/hf-cache; it must exist.
+HF_SHARED="../hermes-trader/hf-cache"
+if [ ! -d "$HF_SHARED" ]; then
+  echo "[build] PRE-FLIGHT FAILED: shared HF cache $HF_SHARED is missing — the live checkout owns it." >&2
   exit 1
 fi
 
 # --- Pre-flight: .agent-config.json bind SOURCE must be a regular file ---
 # Incident 2026-10-25 (kanban t_693367d7): docker auto-creates a MISSING bind
-# source as an empty root-owned dir. The running container keeps the old
-# unlinked inode (bot looks healthy) while the next `up` would bind the empty
-# dir = silent config loss. Refuse to build/recreate over a missing or
-# non-file live path.
+# source as an empty root-owned dir; the NEXT up binds the empty dir = silent
+# config loss. Refuse to build/recreate over a missing or non-file path.
 if [ ! -f ".agent-config.json" ]; then
   echo "[build] PRE-FLIGHT FAILED: .agent-config.json is $(stat -c '%F %U' .agent-config.json 2>/dev/null || echo 'MISSING') — expected regular file." >&2
-  echo "[build] restore first: cp ~/src/hermes-trader-config/.agent-config.json .agent-config.json (see t_693367d7)" >&2
+  echo "[build] restore first: cd ~/src/hermes-trader-config && TARGET=shadow scripts/deploy.sh 'why: restore shadow pair'" >&2
   exit 1
 fi
 
-# --- Pre-flight: marketd-config.json bind SOURCE must be a regular file ---
-# Same empty-dir trap as .agent-config.json (t_693367d7): docker would
-# auto-create a missing bind source as a root-owned dir and marketd would
-# then boot on DEFAULTS silently (its loader swallows JSON errors).
-# Unlike agent-config, the shipped example IS the inert P0 posture, so
-# seeding when absent is safe; a present-but-broken path is refused.
-if [ ! -e marketd-config.json ]; then
-  cp marketd-config.example.json marketd-config.json
-  echo "[build] seeded marketd-config.json from example (P0 posture: fetch off, reader-only)"
+# --- Pre-flight: .env.shadow bind SOURCE must be a regular file ---
+# Same empty-dir bind trap (t_693367d7). .env.shadow is NEVER auto-created
+# (it is a filtered copy of the real .env.local minus every HYPERLIQUID_*/
+# HL_ACCOUNT_NAME line — fence 2 of the shadow stack).
+if [ ! -f ".env.shadow" ]; then
+  echo "[build] PRE-FLIGHT FAILED: .env.shadow is $(stat -c '%F %U' .env.shadow 2>/dev/null || echo 'MISSING') — expected regular file." >&2
+  echo "[build] .env.shadow = filtered .env.local (no HYPERLIQUID_*/HL_ACCOUNT_NAME lines); staged copy lives in the shadow-staging dir." >&2
+  exit 1
 fi
-if [ ! -f marketd-config.json ]; then
-  echo "[build] PRE-FLIGHT FAILED: marketd-config.json is $(stat -c '%F %U' marketd-config.json 2>/dev/null || echo 'MISSING') — expected regular file." >&2
+# Fence-2 self-audit: the shadow env must carry NO signing credential lines.
+if grep -qE '^(HYPERLIQUID_|HL_ACCOUNT_NAME=)' .env.shadow; then
+  echo "[build] PRE-FLIGHT FAILED: .env.shadow contains a HYPERLIQUID_*/HL_ACCOUNT_NAME line — the shadow stack must have NO signing credentials (fence 2, t_0070017c)." >&2
   exit 1
 fi
 
-# Pre-create the duel log file so the container's append writes never race a
+# Pre-create the accrual log files so container append writes never race a
 # fresh-inode creation (same rationale as the directory pre-flight above).
-touch duel-logs/hermes-trader-duel.jsonl
-# Same for the decision-voice shadow log (clef-gate accrual; HERMES_DV_FILE).
-touch dv-logs/hermes-trader-dv.jsonl
+touch duel-logs-shadow/hermes-trader-duel.jsonl dv-logs-shadow/hermes-trader-dv.jsonl
 
 docker compose build "$@" --build-arg USER_ID="$USER_ID" --build-arg GROUP_ID="$GROUP_ID" hermes-trader

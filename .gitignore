@@ -150,3 +150,13 @@ hf-cache/
 # Persistent agent state dir (bind-mounted to /data in the container)
 agent-state/
 config-models/
+
+# Shadow-stack checkout artifacts (t_0070017c): deploy targets from the
+# config repo (TARGET=shadow) + shadow-local state + the keyless env file.
+# .agent-config.json and config-models/ are ALREADY ignored above — the
+# config repo is their only source of truth, never commit them here.
+.env.shadow
+trader-logs-shadow/
+duel-logs-shadow/
+dv-logs-shadow/
+agent-state-shadow/

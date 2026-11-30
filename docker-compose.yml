@@ -1,321 +1,80 @@
+# hermes-trader SHADOW stack (board t_0070017c, owner ruling 2026-11-30).
+# SEPARATE CHECKOUT: project name pinned below = its image tags
+# (hermes-trader-shadow-*) can NEVER be booted by the live stack, and this
+# tree's `up` can never touch the live containers. FIVE FENCES, by
+# environment not policy:
+#   fence 1  config mode: .agent-config.json here carries "mode": "SHADOW"
+#            (deployed from the config repo, TARGET=shadow; the executor
+#            short-circuits executed:false reason=shadow_mode_would_execute).
+#   fence 2  env: .env.shadow has NO HYPERLIQUID_*/HL_ACCOUNT_NAME lines
+#            (LLM_* seats only). No private key exists in the container ->
+#            the executor key guard kills every signing path. The shadow
+#            preflight glue additionally REFUSES boot if a key ever appears.
+#   fence 3  wallet AND master = throwaway address (below): clearinghouseState
+#            is empty, rehydrate/reconcile see an empty book. NEVER live's.
+#   fence 4  NO candlestore mount + candle_store disabled in its config
+#            (live main is the sole candle-store writer, writer_ack intact).
+#   fence 5  own compose project + image tags (this file + dir name).
+# marketd is NOT a service here: it stays the fleet's single HL /info
+# consumer; this container reaches it over the EXTERNAL llama-net where
+# marketd's container_name is the network alias.
+name: hermes-trader-shadow
+
 services:
+  # Service name kept 'hermes-trader' so scripts/build.sh (same pipeline
+  # entrypoint as live) is a one-line fit; the PROJECT is what isolates.
   hermes-trader:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: hermes-trader
+    image: hermes-trader-shadow-hermes-trader:latest
+    container_name: hermes-trader-shadow
     volumes:
-      - .env.local:/app/.env.local:ro
-      # BIND SOURCE, not just a target: if .agent-config.json is missing here,
-      # `docker up` auto-creates it as an EMPTY ROOT-OWNED DIR and the bot
-      # silently boots configless on the next recreate (t_693367d7). scripts/
-      # build.sh pre-flights this; never recreate over a non-regular-file.
+      # .env.shadow must be a regular file before first up (empty-dir bind
+      # trap, t_693367d7); scripts/build.sh preflights it and NEVER
+      # auto-creates it. Mounted at the container's standard dotenv path.
+      - .env.shadow:/app/.env.local:ro
+      # Deployed by the config repo: TARGET=shadow scripts/deploy.sh
+      # (.agent-config.shadow.json -> this path; same regular-file preflight).
       - .agent-config.json:/app/.agent-config.json:ro
-      # Per-model tuning profiles referenced from the main JSON by
-      # "model_profile": "<name>" (config_store.resolve_model_slot).
-      # Synced by the config repo's scripts/deploy.sh; read hot, no recreate
-      # needed for profile CONTENT changes (the mount itself needs one).
+      # Seat tuning profiles (config repo config-models-shadow/ -> here).
       - ./config-models:/app/config-models:ro
-      - ./trader-logs:/app/log:rw
-      # A/B model-duel log (duel_store.py appends; HERMES_DUEL_FILE below).
-      # Directory mount per the EBUSY rule; the file is pre-created host-side
-      # (scripts/build.sh) so append-only writes work.
-      - ./duel-logs:/app/duel-logs:rw
-      # Decision-voice observer log (decision_voice.py appends; HERMES_DV_FILE
-      # below) — same directory-mount pattern as duel-logs: the shadow
-      # accrual must survive rebuilds/recreates or the offline join has no data.
-      - ./dv-logs:/app/dv-logs:rw
-      # Persistent candle cache (candlestore.py, t_18e7517a): harvested bars
-      # must survive rebuilds — HL retention (5m ~17d) makes history past it
-      # unrecoverable, so a recreate without this mount = permanent loss.
-      # Directory mount per the dir-preflight rules; created by scripts/build.sh.
-      # Posture is the hot candle_store.enabled block in .agent-config.json
-      # (deploy ships it off); the mount/env alone never activate the store.
-      - ./candlestore:/app/candlestore:rw
-      # Persistent HF model cache so Chronos-2 loads from disk (no re-download
-      # on rebuild/restart). Seeded from the container on first use.
-      - ./hf-cache:/home/trader/.cache/huggingface:rw
-      # Persistent agent state: memory / DSL exit ratchets / positions snapshot.
-      # Must be a DIRECTORY volume, not a single-file mount: the code persists
-      # via os.replace(), which fails over a file bind-mount (EBUSY). The
-      # HERMES_*_FILE overrides below point the loop at /data so a
-      # --force-recreate no longer wipes operational state (cooldowns, the
-      # realized-outcome store, SOD equity baseline, and open-position
-      # stop/trailing-TP ratchets held in .dsl-state.json).
-      - ./agent-state:/data:rw
+      # Shadow-local state: ledger/prompt-log, duel + decision-voice accrual,
+      # agent memory / DSL ratchets. Directory mounts per the EBUSY rule;
+      # jsonl files pre-created host-side by scripts/build.sh.
+      - ./trader-logs-shadow:/app/log:rw
+      - ./duel-logs-shadow:/app/duel-logs:rw
+      - ./dv-logs-shadow:/app/dv-logs:rw
+      - ./agent-state-shadow:/data:rw
+      # HF weights SHARED with the live checkout (same models, read-mostly;
+      # owner ruling: no duplicate ~450MB weight copy on sauna).
+      - ../hermes-trader/hf-cache:/home/trader/.cache/huggingface:rw
+      # fence 4: deliberately NO ./candlestore mount.
     env_file:
-      - .env.local
+      - .env.shadow
     environment:
+      # fence 3: throwaway address pair (public random address; nothing
+      # secret here — the secret is what is NOT here: the private key).
+      - HYPERLIQUID_WALLET_ADDRESS=0xb71a0966420927a9b7d32dc365b952159dbffff6
+      - HYPERLIQUID_MASTER_ADDRESS=0xb71a0966420927a9b7d32dc365b952159dbffff6
       - HERMES_AGENT_MEMORY_FILE=/data/.agent-memory.json
       - HERMES_DSL_STATE_FILE=/data/.dsl-state.json
       - HERMES_POSITIONS_SNAPSHOT_FILE=/data/.positions-snapshot.json
-      # Model-duel A/B log — on a bind mount so it survives rebuilds
-      # (default ~/.hermes-trader-duel.jsonl sits on the writable layer).
       - HERMES_DUEL_FILE=/app/duel-logs/hermes-trader-duel.jsonl
-      # Decision-voice shadow log — same reason (clef-gate accrual join reads
-      # this after recreates).
       - HERMES_DV_FILE=/app/dv-logs/hermes-trader-dv.jsonl
-      # Candle store mount point (t_18e7517a). Presence of this env is the
-      # mount, NOT the posture: harvest/backfill only run when the
-      # candle_store.enabled block is true in .agent-config.json (config
-      # repo deploy flips it hot).
-      - HERMES_CANDLESTORE_DIR=/app/candlestore
-      # Eager-torch guard (2026-10-21): the image has no C++ compiler, so any
-      # torch.compile attempt dies with InvalidCxxCompiler. tirex2's in-proc
-      # torch._dynamo.config.disable assignment is NOT reliable on worker
-      # threads under torch 2.14.1 (probes in the prod image: main-thread
-      # calls bypass, fresh-thread calls still enter inductor — and every
-      # signal forecast runs on a fresh daemon thread). This env is read at
-      # torch import, before any thread exists; verified to hold across
-      # fresh-thread tirex2 forecasts. Blast radius nil: no other torch user
-      # in the bot torch.compiles.
-      # P2 cutover (t_cd9a6110): route ALL /info through marketd — the fleet's
-      # single HL relationship (HL meters 1200 aggregated weight/min per egress
-      # IP; per-process buckets meter blind). Seam is default-off: setting
-      # direct here (or removing both lines) restores the byte-identical legacy
-      # path on next recreate. Transport failure -> direct fallback per call;
-      # proxy 503 -> None WITHOUT firing at HL (the meter exists to prevent the
-      # 429). /exchange + signing never route here (seam is /info-only; pinned
-      # in tests/test_hl_proxy_seam.py).
-      # ROUND-4 (F2): default seam timeout 45s is BELOW marketd's worst-case
-      # internal hold (up to 185s on HL-fail days) — a timeout is a METERS
-      # LEAK (direct fallback burns un-metered egress + marketd pays the same
-      # weight twice). 60s covers the saturated-day hold (wait<=30 + fast
-      # post); the HL-fail-day tail still falls back — bounded, self-metered,
-      # documented residual.
+      # Single HL relationship via the live marketd; consumer label for the
+      # per-consumer weight meter (W2 samples it).
       - HERMES_HL_SOURCE=proxy
       - HERMES_MARKETD_URL=http://marketd:8300
       - HERMES_MARKETD_TIMEOUT_S=60
+      - HERMES_MARKETD_CONSUMER=trader-shadow
+      # Structured execute/pass rows (session_log.py) default to the
+      # container layer = lost on recreate; for shadow that row set IS the
+      # deliverable (audit deleg_32900028 finding 2) -> its own log mount.
+      - SESSION_LOG_PATH=/app/log/hermes-trader-shadow-session-log.jsonl
       - TORCHDYNAMO_DISABLE=1
     networks:
       - llama-net
-    restart: unless-stopped
-
-  # systemone PRIMARY seat (2026-10-13): llama.cpp MASTER serving
-  # ggml-org/vllm-d3-nano-GGUF Q8_0 via POST /v1/systemone. lemonade's
-  # bundled llama.cpp predates d3 support (upstream PRs #30383/#30408), so
-  # this runs the sm_89 master build at ~/llama-master/build (built in
-  # nvidia/cuda:12.8.1-devel-ubuntu22.04). Dedicated container + restart
-  # policy = the persistence fix the clef :8080 setsid never had (it died
-  # on every lemonade recreate). Serving flags proven on the 1.16 A/B box:
-  # --embeddings --pooling none is the decision-model mode; -b/-ub 8192
-  # covers the bot's state JSON in one batch (embedding mode 500s when the
-  # state exceeds the physical batch size). VRAM: nano Q8 + KV ~3 GB on top
-  # of the 27B IQ2_XS-mtp (~12.5 GB) — fits with clef evicted.
-  nano-serve:
-    image: nvidia/cuda:12.8.1-devel-ubuntu22.04
-    container_name: nano-serve
-    # The build tree's baked rpath points at the BUILD container's /src/build
-    # (not this mount's /srv) — same fix the 1.16 decision2-serve used.
-    environment:
-      - LD_LIBRARY_PATH=/srv/bin
-    command: /srv/bin/llama-server
-      -m /hf/hub/models--ggml-org--vllm-d3-nano-GGUF/snapshots/67baf946c0042cd74ca7106929ed57db699a5f4b/vllm-d3-nano-Q8_0.gguf
-      --embeddings --pooling none -c 4096 -b 2048 -ub 2048 -np 1
-      --cache-type-k q8_0 --cache-type-v q8_0 -ngl 14
-      --host 0.0.0.0 --port 8080
-    volumes:
-      - /home/oknight/llama-master/build:/srv:ro
-      - /home/oknight/.cache/huggingface:/hf:ro
-    networks:
-      - llama-net
-    # PROFILE-GATED ON PURPOSE (incident 2026-10-30 09:16Z): a plain
-    # `docker compose up -d` (which scripts/build.sh does on every deploy)
-    # would start this arm too, and these arms cannot share the 16 GB card
-    # with the live seat — the seat then OOM crash-loops and every research
-    # cycle is ai_down. Start it deliberately, never by deploy:
-    #   docker compose up -d --profile seat-alt <this-service>
-    profiles:
-      - seat-alt
-    restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-
-  # decision2-lux-9b — B.46 primary-seat candidate (config profile
-  # decision2-lux-9b points here at http://decision2-serve:8081).
-  # Serves the Xunzhuo/llama.cpp@decision2-gguf FORK build (vanilla llama.cpp
-  # cannot run this arch), compiled sm_89 in-container at
-  # /home/oknight/llama-decision2/build. Flags mirror the gauntleted arm
-  # exactly (f16 KV kept — the priced behavior). VRAM: Q8 ~8.5 GB + KV,
-  # coexists with nano-serve (~3 GB) on the 16 GB card.
-  decision2-serve:
-    image: nvidia/cuda:12.8.1-devel-ubuntu22.04
-    container_name: decision2-serve
-    environment:
-      - LD_LIBRARY_PATH=/srv/bin
-    command: /srv/bin/llama-server
-      -m /models/Decision-2.0-Lux-9B-Q8_0.gguf
-      --embeddings --pooling none -c 8192 -b 8192 -ub 8192 -np 1
-      --host 0.0.0.0 --port 8081
-    volumes:
-      - /home/oknight/llama-decision2/build:/srv:ro
-      - /home/oknight/models/decision2-gguf:/models:ro
-    networks:
-      - llama-net
-    # PROFILE-GATED ON PURPOSE (incident 2026-10-30 09:16Z): a plain
-    # `docker compose up -d` (which scripts/build.sh does on every deploy)
-    # would start this arm too, and these arms cannot share the 16 GB card
-    # with the live seat — the seat then OOM crash-loops and every research
-    # cycle is ai_down. Start it deliberately, never by deploy:
-    #   docker compose up -d --profile seat-alt <this-service>
-    profiles:
-      - seat-alt
-    restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-
-  # pplx-decider-27b — primary-seat candidate (config profile
-  # pplx-decider-27b points here at http://pplx-serve:8082).
-  # Gauntlet winner vs the current d2 seat on 19,955 shape-matched prompts
-  # (board t_41305059): incremental +$315/ex-best-1 +$195 vs +$134/+$15,
-  # sole-primary +$430 vs +$334, trap-veto overlay +$489 vs baseline +$435.
-  # Stock llama.cpp master tree (0a731cc compiled PPLX_DECIDER) — NO fork.
-  # Flags = the proven .16 serving run: card PINS -b/-ub 4096 (batch size
-  # moves the probabilities); -c 4096 is the VRAM lever (decision states are
-  # ~1k tokens; card's 15.9 GiB peak figure was measured at -c 16384).
-  # VRAM: process 14.2 GB at -c 4096 — pplx runs ALONE on the 4060 Ti:
-  # flip = stop decision2-serve (10.3 GB) AND stop/move nano-serve shadow
-  # (3.5 GB) first. Never co-start with the other serve containers.
-  pplx-serve:
-    image: nvidia/cuda:12.8.1-devel-ubuntu22.04
-    container_name: pplx-serve
-    environment:
-      - LD_LIBRARY_PATH=/srv/bin
-    command: /srv/bin/llama-server
-      -m /models/pplx-decider-27B-Artemis-IQ3_M.gguf
-      -c 4096 -b 4096 -ub 4096 -np 1
-      --host 0.0.0.0 --port 8082
-    volumes:
-      - /home/oknight/llama-master/build:/srv:ro
-      - /home/oknight/models:/models:ro
-    networks:
-      - llama-net
-    # PROFILE-GATED ON PURPOSE (incident 2026-10-30 09:16Z): a plain
-    # `docker compose up -d` (which scripts/build.sh does on every deploy)
-    # would start this arm too, and these arms cannot share the 16 GB card
-    # with the live seat — the seat then OOM crash-loops and every research
-    # cycle is ai_down. Start it deliberately, never by deploy:
-    #   docker compose up -d --profile seat-alt <this-service>
-    profiles:
-      - seat-alt
-    restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-
-  # d3-27b-artemis — primary-seat candidate after SBS (board t_269e7d82,
-  # 2026-10-20): gauntlet n=19,955 tie with pplx (93.1% agree, zero
-  # opposite-side conflicts); live-tape byte-exact replay n=5,878 leans this
-  # way (its skips of pplx calls right-leaning -7.47% Scf, entries pplx
-  # skipped +18.93% Scf, zero veto friction on the 5 joinable real opens).
-  # Config profile d3-27b-artemis points here at http://d3-27b-serve:8090;
-  # its OWN trap_veto live@0.50 (same-input dist med 0.29 p90 0.45 — never
-  # carry the pplx 0.55 bar across seats).
-  # Same tree/binary as pplx-serve (0a731cc; decision support lives in
-  # libllama-common.so — verified present, NO rebuild). Flags are the proven
-  # .16 co-resident run: -b/-ub 4096 + -np 1 card PINS, and --n-gpu-layers 99
-  # is load-bearing (auto-fit silently CPU-offloads ~1.1 GB of layers under
-  # co-residency and inflates wall +22%, 2226->1737 ms paired).
-  # VRAM: process ~12.4 GB at -c 2048. NEVER co-start with pplx-serve
-  # (14.9 GB) — stop pplx-serve first; flip = stop pplx-serve,
-  # `docker compose up -d d3-27b-serve`. Rollback <60 s: start pplx-serve +
-  # hot-flip model_profile back.
-  d3-27b-serve:
-    image: nvidia/cuda:12.8.1-devel-ubuntu22.04
-    container_name: d3-27b-serve
-    environment:
-      - LD_LIBRARY_PATH=/srv/bin
-    command: /srv/bin/llama-server
-      -m /models/d3-27b-gguf/d3-27B-Artemis-Q3_K_S.gguf
-      -c 2048 -b 4096 -ub 4096 --n-gpu-layers 99 -np 1
-      --host 0.0.0.0 --port 8090
-    volumes:
-      - ${HOME}/llama-master/build:/srv:ro
-      - ${HOME}/models:/models:ro
-    networks:
-      - llama-net
-    restart: unless-stopped
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu]
-
-  # marketd — fleet Hyperliquid /info data plane (docs/MARKETD.md, board
-  # t_4745c540). P0 SHADOW posture (2026-11-30): no consumers point at it
-  # yet; it serves GET /candles from the SHARED ./candlestore dir that the
-  # main service keeps warm (zero HL weight) and everything that SPENDS
-  # weight (fetch) is off in marketd-config.json. By construction it never
-  # touches /exchange and never holds keys — deliberately NO env_file
-  # (.env.local stays main-only). Boot guard refuses the store-writer role
-  # while main owns it (writer_ack must be "p2" before any writer flip).
-  marketd:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: hermes-trader-marketd:local
-    container_name: marketd
-    command: ["python", "-m", "hermes_trader.marketd"]
-    environment:
-      - HERMES_MARKETD_CONFIG=/app/marketd-config.json
-      # The candlestore posture block lives in the SAME file (candle_store
-      # sub-key): P0 sets enabled:false => marketd is a store READER only.
-      - HERMES_AGENT_CONFIG_FILE=/app/marketd-config.json
-      - HERMES_CANDLESTORE_DIR=/app/candlestore
-      - HERMES_MARKETD_PORT=8300
-      - HERMES_MARKETD_MAX_INFLIGHT=4
-      # P2 finding (2026-11-30): 5s was the P0 starvation guard, but at P2 it
-      # regressed scan fidelity — direct-mode _http_post tolerated 30s bucket
-      # waits per attempt (4 attempts/coin), so the recreate backfill storm
-      # (15k+ weight demand vs 1200/min supply) still gave 0-gap scans, just
-      # with long scan walls (p50 60-110s IS bucket waiting). At 5s, marketd
-      # 503'd all 3 outer retries within 15s -> 36/60 markets 'no signal'
-      # post-recreate. 30s restores direct-mode tolerance.
-      # ROUND-4 AUDIT arithmetic correction (F2): my original "seam timeout
-      # 45s > 30s wait" claim was WRONG — the internal acquire+post chain in
-      # fetch_hl_candles can hold 46-185s (inner 4x retry on HL-fail days,
-      # herd admission on saturated days). Sizing now: saturated-day typical
-      # hold ~= wait(30)+post(~1) < seam timeout (see main service, 60s);
-      # HL-fail-day tail can exceed it -> bounded direct fallback (self-
-      # metered legacy path). Legs are hard-CLAMPED to 30s in
-      # _wait_for_tokens regardless of this value.
-      - HERMES_HL_RATE_MAX_WAIT_S=30
-    volumes:
-      - ./marketd-config.json:/app/marketd-config.json:ro
-      # Same host dir the main service mounts (main = sole writer; :rw is
-      # still required on the reader side for SQLite WAL sidecar access).
-      - ./candlestore:/app/candlestore:rw
-    ports:
-      - "127.0.0.1:8300:8300"  # host-local for analysis scripts only
-    networks:
-      - llama-net
-    healthcheck:
-      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8300/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
     restart: unless-stopped
 
 networks:
