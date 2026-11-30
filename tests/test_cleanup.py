@@ -1905,6 +1905,41 @@ def test_http_session_is_singleton():
     assert adapter._pool_maxsize >= 16
 
 
+def test_shadow_zero_equity_still_accrues_gate_verdict(monkeypatch):
+    """Shadow stack (t_0070017c) runs on a throwaway account: equity/available
+    read 0 BY DESIGN (never-funded fence). The equity_unavailable return sat
+    BEFORE gate evaluation and the mode:SHADOW short-circuit, so the
+    gate_results + size_usd rows the shadow stack exists to accrue never
+    accrued — audit deleg_32900028 finding 1. In mode SHADOW only, a nominal
+    flat account is substituted so the arithmetic stays alive; LIVE/OFF paths
+    are byte-identical. The harness sets a dummy key: this ALSO proves the
+    mode fence fires ahead of the key fence (fence independence)."""
+    ex, captured, _ = _exec_baseline(
+        monkeypatch, {"mode": "SHADOW"},
+        {"equity": 0.0, "available": 0.0})
+    monkeypatch.setattr(ex, "_get_market_volume_24h", lambda c: 5e7)
+    r = ex.maybe_execute(_analysis(coin="BTC", confidence=0.75, composite_score=60))
+    assert r["executed"] is False
+    assert (r.get("reason") or "") != (
+        "equity_unavailable (live account state returned 0 after retries)")
+    assert r.get("reason") == "shadow_mode_would_execute", r
+    assert r.get("gate_results"), r
+    assert float(r.get("size_usd") or 0) > 0   # nominal-based, repriced offline
+    assert captured == {}                      # place_hl_order NEVER fired
+
+
+def test_live_zero_equity_still_refuses_byte_identical(monkeypatch):
+    """Companion byte-identity pin: mode LIVE + equity 0 keeps the exact old
+    refusal (the nominal substitution is shadow-only)."""
+    ex, captured, _ = _exec_baseline(
+        monkeypatch, {"mode": "LIVE"}, {"equity": 0.0, "available": 0.0})
+    monkeypatch.setattr(ex, "_get_market_volume_24h", lambda c: 5e7)
+    r = ex.maybe_execute(_analysis(coin="BTC", confidence=0.75, composite_score=60))
+    assert "equity_unavailable" in (r.get("reason") or "")
+    assert "gate_results" not in r
+    assert captured == {}
+
+
 def test_http_seam_adapter_sized_but_not_retried():
     """marketd seam rides http:// — it must get the SIZED pool (the sized
     adapter was originally mounted for https:// only, so the seam fell back to

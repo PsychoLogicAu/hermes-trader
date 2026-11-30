@@ -1147,6 +1147,29 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # resolution; fall back to aggregate only on a degraded/missing breakdown (equity<=0).
     # (Upstream 729be391cac3.) `agg_equity` stays for the aggregate exposure/gross caps.
     size_equity = float(equity) if (equity or 0) > 0 else agg_equity
+    if equity <= 0 and shadow_mode:
+        # Shadow stack (t_0070017c; audit deleg_32900028 finding 1): the
+        # throwaway account reads equity/available == 0 BY DESIGN (that's the
+        # never-funded fence). Returning equity_unavailable HERE — before gate
+        # evaluation and the mode:SHADOW short-circuit (~:2059) — would drop
+        # exactly the gate-verdict rows the shadow stack exists to accrue.
+        # Substitute a NOMINAL flat account so every sizing/cap arithmetic
+        # stays alive; size_usd is nominal and repriced offline (established
+        # counterfactual doctrine). Equity-dependent verdicts here reflect
+        # the nominal account, NOT live's real equity at the same moment —
+        # live's own are in live's logs. Knob: shadow_nominal_equity_usd
+        # (0 = keep the old refusal even in SHADOW). LIVE/OFF paths cannot
+        # enter this branch: byte-identical.
+        _nom = float(config.get("shadow_nominal_equity_usd", 10000.0) or 0.0)
+        if _nom > 0:
+            logger.info(f"[shadow] equity=0 (throwaway acct): nominal ${_nom:.0f} "
+                        f"account used for accrual only — no key, no order")
+            equity = available = _nom
+            agg_equity = max(agg_equity, _nom)
+            # size_equity resolved above BEFORE this branch (was the equity<=0
+            # fallback = aggregate = 0): re-resolve against the nominal account.
+            size_equity = float(state.get("dex_equity", {}).get(_target_dex or "", 0.0)
+                                or _nom)
     if equity <= 0:
         # Persisted across retries — refuse rather than send an unsized order.
         return {
