@@ -91,6 +91,75 @@ services:
       - llama-net
     restart: unless-stopped
 
+  # hermes-trader-shadow — FULL shadow trader stack (plan board t_0070017c).
+  # Same image as live; runs the complete pipeline (scan -> LLM seats ->
+  # gates -> decision -> its OWN ledger) but can never hold funds:
+  #   fence 1: shadow config profile has "mode": "SHADOW" -> the executor
+  #            short-circuits executed:false at executor.py:2059 (mode gate)
+  #   fence 2: .env.shadow is .env.local with every HYPERLIQUID_*/
+  #            HL_ACCOUNT_NAME line removed -> no private key exists in the
+  #            container at all -> executor.py:2076 (key guard)
+  #   fence 3: wallet AND master point at a throwaway address (no keys can
+  #            ever control it) -> clearinghouseState is empty, so
+  #            rehydrate_from_exchange never adopts live positions and
+  #            ledger-reconcile never sees real fills; shadow's books stay
+  #            purely its own. Equity/sizing read $0 BY DESIGN — counterfactual
+  #            sizing is repriced offline (shadow-signal-counterfactual skill).
+  #   fence 4: NO candlestore mount + candle_store disabled in the shadow
+  #            config -> live main stays the sole store writer (writer_ack
+  #            contract, t_18e7517a untouched).
+  # Compose PROFILE guard: plain `docker compose up -d` never starts this
+  # service. Start = docker compose --profile shadow up -d hermes-trader-shadow
+  # HL budget: shares the live marketd (single consumer invariant); labeled
+  # X-Consumer=trader-shadow in /stats weight_per_consumer. CandleSnapshot
+  # reads coalesce with live's window cache — marginal weight is the universe
+  # breadth beyond live, not cadence (sharing math, t_cd9a6110).
+  hermes-trader-shadow:
+    image: hermes-trader-hermes-trader:latest  # built by scripts/build.sh for main
+    profiles: ["shadow"]
+    container_name: hermes-trader-shadow
+    volumes:
+      # .env.shadow must be a regular file before first up (empty-dir bind
+      # trap, t_693367d7) — scripts/build.sh preflights when this service
+      # exists in compose. Mounted at the container's standard dotenv path.
+      - .env.shadow:/app/.env.local:ro
+      - .agent-config.shadow.json:/app/.agent-config.json:ro  # same preflight
+      # Seat tuning profiles shared read-only: same image, same seats.
+      - ./config-models:/app/config-models:ro
+      # Shadow-local state: ledger/prompt-log, duel + decision-voice accrual
+      # logs, agent memory / DSL ratchets. Directory mounts per the EBUSY
+      # rule; jsonl files pre-created host-side by scripts/build.sh.
+      - ./trader-logs-shadow:/app/log:rw
+      - ./duel-logs-shadow:/app/duel-logs:rw
+      - ./dv-logs-shadow:/app/dv-logs:rw
+      - ./agent-state-shadow:/data:rw
+      # HF weights shared (same models, read-mostly).
+      - ./hf-cache:/home/trader/.cache/huggingface:rw
+    env_file:
+      - .env.shadow
+    environment:
+      # Throwaway address pair (fence 3). Public random address; nothing
+      # secret here — the secret is what is NOT here (the private key).
+      - HYPERLIQUID_WALLET_ADDRESS=0xb71a0966420927a9b7d32dc365b952159dbffff6
+      - HYPERLIQUID_MASTER_ADDRESS=0xb71a0966420927a9b7d32dc365b952159dbffff6
+      - HERMES_AGENT_MEMORY_FILE=/data/.agent-memory.json
+      - HERMES_DSL_STATE_FILE=/data/.dsl-state.json
+      - HERMES_POSITIONS_SNAPSHOT_FILE=/data/.positions-snapshot.json
+      - HERMES_DUEL_FILE=/app/duel-logs/hermes-trader-duel.jsonl
+      - HERMES_DV_FILE=/app/dv-logs/hermes-trader-dv.jsonl
+      # Single HL relationship via the live marketd; consumer label for the
+      # per-consumer weight meter.
+      - HERMES_HL_SOURCE=proxy
+      - HERMES_MARKETD_URL=http://marketd:8300
+      - HERMES_MARKETD_TIMEOUT_S=60
+      - HERMES_MARKETD_CONSUMER=trader-shadow
+      - TORCHDYNAMO_DISABLE=1
+    networks:
+      - llama-net
+    depends_on:
+      - marketd
+    restart: unless-stopped
+
   # systemone PRIMARY seat (2026-10-13): llama.cpp MASTER serving
   # ggml-org/vllm-d3-nano-GGUF Q8_0 via POST /v1/systemone. lemonade's
   # bundled llama.cpp predates d3 support (upstream PRs #30383/#30408), so
