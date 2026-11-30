@@ -273,7 +273,15 @@ services:
       - HERMES_CANDLESTORE_DIR=/app/candlestore
       - HERMES_MARKETD_PORT=8300
       - HERMES_MARKETD_MAX_INFLIGHT=4
-      - HERMES_HL_RATE_MAX_WAIT_S=5
+      # P2 finding (2026-11-30): 5s was the P0 starvation guard, but at P2 it
+      # regressed scan fidelity — direct-mode _http_post tolerated 30s bucket
+      # waits per attempt (4 attempts/coin), so the recreate backfill storm
+      # (15k+ weight demand vs 1200/min supply) still gave 0-gap scans, just
+      # with long scan walls (p50 60-110s IS bucket waiting). At 5s, marketd
+      # 503'd all 3 outer retries within 15s -> 36/60 markets 'no signal'
+      # post-recreate. 30s restores direct-mode tolerance; concurrency is
+      # bounded (one consumer, upstream sem 4, seam timeout 45s > wait).
+      - HERMES_HL_RATE_MAX_WAIT_S=30
     volumes:
       - ./marketd-config.json:/app/marketd-config.json:ro
       # Same host dir the main service mounts (main = sole writer; :rw is
