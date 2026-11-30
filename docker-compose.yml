@@ -69,6 +69,16 @@ services:
       # torch import, before any thread exists; verified to hold across
       # fresh-thread tirex2 forecasts. Blast radius nil: no other torch user
       # in the bot torch.compiles.
+      # P2 cutover (t_cd9a6110): route ALL /info through marketd — the fleet's
+      # single HL relationship (HL meters 1200 aggregated weight/min per egress
+      # IP; per-process buckets meter blind). Seam is default-off: setting
+      # direct here (or removing both lines) restores the byte-identical legacy
+      # path on next recreate. Transport failure -> direct fallback per call;
+      # proxy 503 -> None WITHOUT firing at HL (the meter exists to prevent the
+      # 429). /exchange + signing never route here (seam is /info-only; pinned
+      # in tests/test_hl_proxy_seam.py).
+      - HERMES_HL_SOURCE=proxy
+      - HERMES_MARKETD_URL=http://marketd:8300
       - TORCHDYNAMO_DISABLE=1
     networks:
       - llama-net
