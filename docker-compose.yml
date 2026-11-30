@@ -68,6 +68,15 @@ services:
       - HERMES_MARKETD_URL=http://marketd:8300
       - HERMES_MARKETD_TIMEOUT_S=60
       - HERMES_MARKETD_CONSUMER=trader-shadow
+      # Weight throttle (measured 2026-12-01 first bring-up): at live's 60s
+      # cadence the shadow share bursts to 280-1160 weight/min (shared-window
+      # coalescing does NOT cap the metered consumer-call weight), combined
+      # demand crossed HL's real egress tolerance, and marketd began 429ing
+      # upstream (upstream_errors 0->248, exhausted +120/4min). 600s sleep
+      # puts the shadow marginal near ~110/min vs live's ~900. Revisit only
+      # via marketd per-consumer caps (option B, t_29ed57ad lineage) — a
+      # live-system change, never by raising this back unilaterally.
+      - HERMES_SCAN_INTERVAL=600
       # Structured execute/pass rows (session_log.py) default to the
       # container layer = lost on recreate; for shadow that row set IS the
       # deliverable (audit deleg_32900028 finding 2) -> its own log mount.
