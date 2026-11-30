@@ -28,6 +28,7 @@ trader-logs-shadow/
 duel-logs-shadow/
 dv-logs-shadow/
 agent-state-shadow/
+config-models-shadow/
 
 # Git / editor / OS
 .git/

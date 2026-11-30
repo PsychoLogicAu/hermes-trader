@@ -124,8 +124,14 @@ services:
       # exists in compose. Mounted at the container's standard dotenv path.
       - .env.shadow:/app/.env.local:ro
       - .agent-config.shadow.json:/app/.agent-config.json:ro  # same preflight
-      # Seat tuning profiles shared read-only: same image, same seats.
-      - ./config-models:/app/config-models:ro
+      # Seat tuning profiles: SHADOW-LOCAL copy, NOT the live dir. Seat
+      # IDENTITY (which model, which endpoint) starts byte-identical via the
+      # config repo's config-models-shadow/ pair, so both stacks share the
+      # hosted primary seat — but precedence rules ("mammoth's JSON must
+      # win", config_store.py: gate_bars + side bars win FROM the profile
+      # file) mean a SHARED dir would make bars shared too. Independent
+      # bars require an independent dir. Content is hot (no recreate).
+      - ./config-models-shadow:/app/config-models:ro
       # Shadow-local state: ledger/prompt-log, duel + decision-voice accrual
       # logs, agent memory / DSL ratchets. Directory mounts per the EBUSY
       # rule; jsonl files pre-created host-side by scripts/build.sh.

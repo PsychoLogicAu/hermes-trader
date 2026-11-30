@@ -89,6 +89,14 @@ if docker compose --profile shadow config --services 2>/dev/null | grep -qx herm
       exit 1
     fi
   done
+  # config-models-shadow: must exist with >=1 .json BEFORE up. Never
+  # mkdir-and-go: an empty profiles dir fail-opens to inline-only slots and
+  # the seat goes dark silently (config_store.py read_model_profile).
+  if [ ! -d config-models-shadow ] || ! ls config-models-shadow/*.json >/dev/null 2>&1; then
+    echo "[build] PRE-FLIGHT FAILED: config-models-shadow/ is $(stat -c '%F %U' config-models-shadow 2>/dev/null || echo MISSING) — expected a directory with .json seat profiles." >&2
+    echo "[build] Create via config repo: TARGET=shadow scripts/deploy.sh (deploys the config-models-shadow/ pair)." >&2
+    exit 1
+  fi
   mkdir -p trader-logs-shadow duel-logs-shadow dv-logs-shadow agent-state-shadow
   touch duel-logs-shadow/hermes-trader-duel.jsonl dv-logs-shadow/hermes-trader-dv.jsonl
 fi
