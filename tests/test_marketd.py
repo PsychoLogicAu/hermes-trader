@@ -58,7 +58,7 @@ def env(tmp_path, monkeypatch):
     md._ACCT_CACHE.clear()
     md._FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
-    md._LOG503_STATE.update(at=0.0, suppressed=0)
+    md._LOG503_STATE.clear()
     md.STATS.reset()
 
     calls = []

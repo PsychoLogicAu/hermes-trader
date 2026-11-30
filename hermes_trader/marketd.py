@@ -204,15 +204,17 @@ _UPSTREAM_SEM = threading.Semaphore(UPSTREAM_MAX_INFLIGHT)
 
 # ── 503 observability: greppable, throttled (audit: storms were invisible) ──
 
-_LOG503_STATE = {"at": 0.0, "suppressed": 0}
+_LOG503_STATE: Dict[str, Dict[str, float]] = {}
 
 
 def _log_503(consumer: str, ptype: str, reason: str) -> None:
-    """One greppable WARNING per 60s naming what is being refused, plus the
-    suppressed count — a 503 storm at scan scale stays visible without
-    becoming scan-scale log spam."""
+    """One greppable WARNING per 60s PER PTYPE naming what is being refused,
+    plus the suppressed count — a 503 storm at scan scale stays visible
+    without becoming scan-scale log spam. Per-ptype slots (round-4 minor):
+    a single global slot hid which endpoint was being refused when several
+    ptypes storm at once."""
     now = time.time()
-    st = _LOG503_STATE
+    st = _LOG503_STATE.setdefault(ptype, {"at": 0.0, "suppressed": 0})
     if now - st["at"] >= 60.0:
         extra = (f" (+{st['suppressed']} suppressed since last line)"
                  if st["suppressed"] else "")

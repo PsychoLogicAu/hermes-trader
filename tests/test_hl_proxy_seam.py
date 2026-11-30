@@ -182,17 +182,20 @@ def test_503_log_storm_capped_to_one_per_minute(seam, monkeypatch, caplog):
     # 503 lines/hour consumer-side. One line per 60s + suppressed count;
     # the (True, None) contract per call is unchanged.
     import logging as _logging
-    monkeypatch.setattr(hl, "_LOG503_STATE", {"at": 0.0, "suppressed": 0})
+    monkeypatch.setattr(hl, "_LOG503_STATE", {})
     monkeypatch.setenv("HERMES_HL_SOURCE", "proxy")
     monkeypatch.setenv("HERMES_MARKETD_URL", PROXY)
-    seam.script = [FakeResp(503, {}) for _ in range(5)]
+    seam.script = [FakeResp(503, {}) for _ in range(6)]
     with caplog.at_level(_logging.INFO, logger="hermes_trader.client.hl_client"):
         for _ in range(5):
             assert hl._http_post("/info", {"type": "candleSnapshot"}) is None
+        # round-4 minor: slots are PER ptype — a second storming ptype must
+        # get its own line immediately, not hide behind candleSnapshot's slot
+        assert hl._http_post("/info", {"type": "allMids"}) is None
     infos = [r.getMessage() for r in caplog.records
              if r.levelno == _logging.INFO and "503" in r.getMessage()]
-    assert len(infos) == 1, infos          # storm of 5 -> one line, not five
-    assert hl._LOG503_STATE["suppressed"] == 4   # carried, printed on next line
+    assert len(infos) == 2, infos          # one per ptype, not one global
+    assert hl._LOG503_STATE["candleSnapshot"]["suppressed"] == 4  # carried
 
 
 def test_source_case_and_whitespace_tolerant(seam, monkeypatch):

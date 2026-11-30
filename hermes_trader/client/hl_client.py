@@ -186,7 +186,7 @@ def _hl_source() -> str:
 _CONSUMER_OK_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
-_LOG503_STATE = {"at": 0.0, "suppressed": 0}
+_LOG503_STATE: Dict[str, Dict[str, float]] = {}
 
 
 def _log_503_capped(ptype: str) -> None:
@@ -195,7 +195,9 @@ def _log_503_capped(ptype: str) -> None:
     is thousands of INFO lines/hour while the bucket is dry. One line per
     60s carrying the suppressed count keeps the signal greppable."""
     now = time.time()
-    st = _LOG503_STATE
+    # per-ptype slot (round-4 minor): one global slot hid WHICH endpoint
+    # was storming when several ptypes 503 concurrently.
+    st = _LOG503_STATE.setdefault(ptype, {"at": 0.0, "suppressed": 0})
     if now - st["at"] >= 60.0:
         extra = (f" (+{st['suppressed']} suppressed since last line)"
                  if st["suppressed"] else "")
