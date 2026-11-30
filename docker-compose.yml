@@ -77,8 +77,15 @@ services:
       # proxy 503 -> None WITHOUT firing at HL (the meter exists to prevent the
       # 429). /exchange + signing never route here (seam is /info-only; pinned
       # in tests/test_hl_proxy_seam.py).
+      # ROUND-4 (F2): default seam timeout 45s is BELOW marketd's worst-case
+      # internal hold (up to 185s on HL-fail days) — a timeout is a METERS
+      # LEAK (direct fallback burns un-metered egress + marketd pays the same
+      # weight twice). 60s covers the saturated-day hold (wait<=30 + fast
+      # post); the HL-fail-day tail still falls back — bounded, self-metered,
+      # documented residual.
       - HERMES_HL_SOURCE=proxy
       - HERMES_MARKETD_URL=http://marketd:8300
+      - HERMES_MARKETD_TIMEOUT_S=60
       - TORCHDYNAMO_DISABLE=1
     networks:
       - llama-net
@@ -279,8 +286,15 @@ services:
       # (15k+ weight demand vs 1200/min supply) still gave 0-gap scans, just
       # with long scan walls (p50 60-110s IS bucket waiting). At 5s, marketd
       # 503'd all 3 outer retries within 15s -> 36/60 markets 'no signal'
-      # post-recreate. 30s restores direct-mode tolerance; concurrency is
-      # bounded (one consumer, upstream sem 4, seam timeout 45s > wait).
+      # post-recreate. 30s restores direct-mode tolerance.
+      # ROUND-4 AUDIT arithmetic correction (F2): my original "seam timeout
+      # 45s > 30s wait" claim was WRONG — the internal acquire+post chain in
+      # fetch_hl_candles can hold 46-185s (inner 4x retry on HL-fail days,
+      # herd admission on saturated days). Sizing now: saturated-day typical
+      # hold ~= wait(30)+post(~1) < seam timeout (see main service, 60s);
+      # HL-fail-day tail can exceed it -> bounded direct fallback (self-
+      # metered legacy path). Legs are hard-CLAMPED to 30s in
+      # _wait_for_tokens regardless of this value.
       - HERMES_HL_RATE_MAX_WAIT_S=30
     volumes:
       - ./marketd-config.json:/app/marketd-config.json:ro

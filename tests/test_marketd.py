@@ -473,8 +473,11 @@ def test_preflight_503_on_dry_bucket(client, env, monkeypatch):
     assert client.get("/stats").json()["exhausted_503"] >= 1
 
 
-def test_preflight_503_on_candle_path(client, env):
+def test_preflight_503_on_candle_path(client, env, monkeypatch):
+    # Round-4: the preflight now WAITS by default (parity). This pin keeps the
+    # wait=0 contract: patience disabled => instant refuse, zero upstream.
     _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    monkeypatch.setenv("HERMES_HL_RATE_MAX_WAIT_S", "0")
     orig = md.HL_LIMITER.available
     md.HL_LIMITER.available = lambda: 0.0
     try:
@@ -520,6 +523,90 @@ def test_waiter_cap_fails_fast(client, env, monkeypatch):
     r = client.post("/info", json={"type": "allMids"})
     assert r.status_code == 503
     assert time.time() - t0 < 1.0  # no 30s park beyond the cap
+
+
+def test_direct_parity_candle_post_refill(client, env, monkeypatch):
+    """ROUND-4 BLOCKER (F1): the INCIDENT path is the candleSnapshot POST
+    (scan reads) -> serve_candles, a DIFFERENT preflight from
+    _cached_info_post — the wait-parity fix must cover it. Dry at first
+    check, tokens on the next poll => WAIT and serve, not fast-refuse."""
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    monkeypatch.setenv("HERMES_HL_RATE_MAX_WAIT_S", "5")
+    state = {"n": 0}
+
+    def flaky():
+        state["n"] += 1
+        return 0.0 if state["n"] == 1 else 600.0
+
+    monkeypatch.setattr(md.HL_LIMITER, "available", flaky)
+    now_ms = int(time.time() * 1000)
+    t0 = time.monotonic()
+    r = client.post("/info", json={
+        "type": "candleSnapshot",
+        "req": {"coin": "PARITYX", "interval": "5m",
+                "startTime": now_ms - 50 * 300000, "endTime": now_ms}})
+    held = time.monotonic() - t0
+    assert r.status_code == 200, r.text
+    assert held >= 0.4              # waited for refill, no fast-refuse
+    assert any(c.get("type") == "candleSnapshot" for c in env["calls"])
+
+
+def test_historical_window_passthrough(client, env):
+    """ROUND-4 storm generator: HISTORICAL candleSnapshot windows (backfill)
+    must pass through to HL EXACTLY — the store/window cache are latest-N and
+    can never fill a historical gap (the deferred-plans storm measured
+    2026-11-30: plans=1162 deferred=1062, cycle after cycle). Proof = the
+    EXACT window reaches the upstream seam (fixture returns its canned bars;
+    pre-fix the forwarded req itself was rewritten to a now-based window)."""
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    r = client.post("/info", json={
+        "type": "candleSnapshot",
+        "req": {"coin": "HISTX", "interval": "5m",
+                "startTime": 1700000000000, "endTime": 1700000600000}})
+    assert r.status_code == 200, r.text
+    assert r.headers.get("X-Marketd-Source") == "passthrough"
+    sent = [c for c in env["calls"] if c.get("type") == "candleSnapshot"][-1]
+    assert sent["req"]["startTime"] == 1700000000000   # exact window forwarded
+    assert sent["req"]["endTime"] == 1700000600000
+    assert isinstance(r.json(), list) and len(r.json()) >= 1
+    stats = md.STATS.snapshot()
+    assert stats["weight_per_type"].get("candleSnapshot") == 20.0
+
+
+def test_historical_posture_gate(client, env):
+    """fetch:false must also gate the historical pass-through (P0 posture:
+    zero upstream weight while shadowing)."""
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})
+    r = client.post("/info", json={
+        "type": "candleSnapshot",
+        "req": {"coin": "HISTX", "interval": "5m",
+                "startTime": 1700000000000, "endTime": 1700000600000}})
+    assert r.status_code == 503
+    assert "posture" in r.text
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_wait_env_malformed_warns_not_500(client, env, monkeypatch, caplog):
+    """ROUND-4 F3: garbage in HERMES_HL_RATE_MAX_WAIT_S must never raise
+    into the route (500 = invisible in /stats + contract-error at the seam).
+    Warn + default 30, then behave normally."""
+    _set_md(env, {"fetch": True, "writer_ack": "p2"})
+    monkeypatch.setenv("HERMES_HL_RATE_MAX_WAIT_S", "thirty-ish")
+    state = {"n": 0}
+
+    def flaky():
+        state["n"] += 1
+        return 0.0 if state["n"] == 1 else 600.0
+
+    monkeypatch.setattr(md.HL_LIMITER, "available", flaky)
+    now_ms = int(time.time() * 1000)
+    r = client.post("/info", json={
+        "type": "candleSnapshot",
+        "req": {"coin": "PARSEX", "interval": "5m",
+                "startTime": now_ms - 10 * 300000, "endTime": now_ms}})
+    assert r.status_code == 200, r.text  # not 500
+    assert any("HERMES_HL_RATE_MAX_WAIT_S" in m.getMessage()
+               for m in caplog.records)
 
 
 def test_upstream_failure_503(client, env):
