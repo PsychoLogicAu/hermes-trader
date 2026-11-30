@@ -292,6 +292,7 @@ def test_account_cache_bounded_growth(client, env):
 
 
 def test_openOrders_whitelisted(client, env):
+    _set_md(env, {"fetch": True})   # meter path; posture gate pinned separately
     r = client.post("/info", json={"type": "openOrders", "user": "0xabc"})
     assert r.status_code == 200
 
@@ -327,8 +328,10 @@ def test_post_info_fresh_passthrough(client, env, monkeypatch):
 def test_audit2_live_http_post_types_whitelisted(client, env):
     # F1: these three are LIVE _http_post("/info") callers (fundingHistory ->
     # funding facts in every seat prompt; userNonFundingLedgerUpdates -> PnL
-    # contributions; l2Book -> dashboard book). Unwhitelisted they 400 -> None
-    # under source=proxy = silent data degradation at P2.
+    # contributions; dashboard book l2Book). Unwhitelisted they 400 -> None
+    # under source=proxy = silent data degradation at P2. (fetch:true: at
+    # fetch:false the audit-3 posture gate 503s them weight-free instead.)
+    _set_md(env, {"fetch": True})
     now = int(time.time() * 1000)
     for payload in (
         {"type": "fundingHistory", "coin": "BTC",
@@ -361,9 +364,58 @@ def test_audit2_writer_role_hot_rearm_refused(client, env):
     assert r.status_code == 200
 
 
+# ── audit-3 (2026-11-30) posture-gate / bounds pins ────────────────────
+
+def test_audit3_p0_posture_gates_every_info_type(client, env):
+    # audit-3 F2: fetch:false must be WEIGHT-INERT for every /info type.
+    # Pre-fix, snapshot/account paths spent real HL weight at P0 posture
+    # (probe matrix: allMids -2, metaAndAssetCtxs -20, fundingHistory -20).
+    # Now: fresh cache is empty, so every spend-path must 503 with ZERO
+    # upstream calls; the store-confirmed candle path stays served.
+    now_ms = int(time.time() * 1000)
+    avail_before = md.HL_LIMITER.available()
+    for ptype in ("allMids", "metaAndAssetCtxs", "clearinghouseState",
+                  "fundingHistory", "l2Book"):
+        r = client.post("/info", json={"type": ptype, "coin": "BTC",
+                                       "user": "0xabc"})
+        assert r.status_code == 503, (ptype, r.status_code, r.text)
+    assert env["calls"] == [], f"upstream spent at P0: {env['calls']}"
+    assert md.HL_LIMITER.available() > avail_before - 0.01  # nothing deducted
+    now = now_ms
+    r = client.post("/info", json={"type": "candleSnapshot",
+                                   "req": {"coin": "BTC", "interval": "5m",
+                                           "startTime": now - 10 * MS5,
+                                           "endTime": now}})
+    assert r.status_code == 200   # store path, zero weight, unaffected
+
+
+def test_audit3_flight_dict_bounded(client, env):
+    # audit-3 F4: payload-keyed flights (fundingHistory endTime=now) are
+    # unique per call — _FLIGHT must not grow unboundedly.
+    _set_md(env, {"fetch": True})
+    for i in range(1300):
+        md._cached_info_post({"type": "clearinghouseState",
+                              "user": f"0x{i:05d}"}, "t", 2.0)
+    assert len(md._FLIGHT) <= md._FLIGHT_MAX + 8, len(md._FLIGHT)
+
+
+def test_audit3_healthz_writer_ack_dynamic(client, env):
+    # audit-3 F6: writer_ack_ok must reflect the LIVE posture, not the
+    # successful boot — after a hot-arm flip it must read false.
+    _agent_store_enabled(env)                    # hot flip, no ack
+    r = client.get("/healthz")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["writer_posture"] is True
+    assert body["writer_ack_ok"] is False
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})
+    assert client.get("/healthz").json()["writer_ack_ok"] is True
+
+
 # ── snapshot single-flight: N consumers, one upstream call ──────────────
 
 def test_snapshot_single_flight(client, env):
+    _set_md(env, {"fetch": True})
     state = {"calls": 0, "inflight": 0, "max_inflight": 0}
     lock = threading.Lock()
 
@@ -407,6 +459,7 @@ def test_snapshot_single_flight(client, env):
 # ── exhaustion answers 503 WITHOUT burning the retry budget ─────────────
 
 def test_preflight_503_on_dry_bucket(client, env):
+    _set_md(env, {"fetch": True})
     md.HL_LIMITER.available  # attribute exists (W1 additive on TokenBucket)
     orig = md.HL_LIMITER.available
     md.HL_LIMITER.available = lambda: 0.0
@@ -434,6 +487,7 @@ def test_preflight_503_on_candle_path(client, env):
 
 
 def test_upstream_failure_503(client, env):
+    _set_md(env, {"fetch": True})
     monkey_ok = client.post("/info", json={"type": "allMids"})
     assert monkey_ok.status_code == 200
     hl._http_post = lambda path, payload, timeout=5: None
@@ -474,6 +528,7 @@ def test_startup_refuses_double_writer(env):
 # ── per-consumer accounting ─────────────────────────────────────────────
 
 def test_stats_per_consumer_weight(client, env):
+    _set_md(env, {"fetch": True})
     client.post("/info", json={"type": "allMids"},
                 headers={"X-Consumer": "main"})
     client.post("/info", json={"type": "allMids"},

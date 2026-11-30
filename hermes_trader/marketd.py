@@ -230,6 +230,8 @@ _ACCT_CACHE: Dict[str, Tuple[float, Any]] = {}
 _CACHE_MAX = 512
 _CACHE_LOCK = threading.Lock()
 _FLIGHT: Dict[str, threading.Lock] = {}
+_FLIGHT_MAX = 1024  # audit-3: payload-keyed flights (fundingHistory endTime=now)
+                    # are unique per call — evict unlocked locks past the cap
 _FLIGHT_LOCK = threading.Lock()
 
 
@@ -248,6 +250,11 @@ def _cache_put(cache: Dict[str, Tuple[float, Any]], key: str,
 def _flight(key: str):
     with _FLIGHT_LOCK:
         lock = _FLIGHT.setdefault(key, threading.Lock())
+        if len(_FLIGHT) > _FLIGHT_MAX:
+            over = len(_FLIGHT) - _FLIGHT_MAX
+            for k in [k for k, v in _FLIGHT.items()
+                      if k != key and not v.locked()][:over]:
+                _FLIGHT.pop(k, None)
     with lock:
         yield
 
@@ -280,6 +287,18 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             STATS.record(consumer, ptype, weight, "hit")
             return val
 
+    if not _fetch_on(marketd_config()):
+        # audit-3 (2026-11-30): fetch:false must mean weight-inert for EVERY
+        # /info type, not just candles — P0 shadow may not spend egress
+        # weight no matter who POSTs. Fresh cache hits above stay free;
+        # anything requiring NEW upstream draws answers 503 without touching
+        # the bucket or HL.
+        STATS.record(consumer, ptype, weight, "posture_closed")
+        _log_503(consumer, ptype, "posture(fetch:false)")
+        raise HTTPException(
+            status_code=503,
+            detail=f"marketd posture fetch:false — {ptype} would spend "
+                   "upstream weight")
     with _flight(key):
         if ttl_s > 0:
             with _CACHE_LOCK:
@@ -490,7 +509,9 @@ async def healthz() -> Dict[str, Any]:
         "ok": True,
         "fetch": _fetch_on(cfg),
         "writer_posture": candlestore.enabled(),
-        "writer_ack_ok": True,  # we would not be up otherwise
+        "writer_ack_ok": not (candlestore.enabled()
+                              and str(cfg.get("writer_ack") or "")
+                              .strip().lower() != "p2"),
         "bucket_available": HL_LIMITER.available(),
         "upstream_max_inflight": UPSTREAM_MAX_INFLIGHT,
         "store_dir": sd,

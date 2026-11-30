@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -178,6 +179,24 @@ def _hl_source() -> str:
     return (os.environ.get("HERMES_HL_SOURCE") or "direct").strip().lower()
 
 
+_CONSUMER_OK_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def _consumer_name() -> str:
+    """audit-3: X-Consumer must survive operator error. A value with
+    newline/control chars makes requests raise InvalidHeader BEFORE the
+    socket (no wire injection) but that exception reads like 'marketd
+    unreachable' and silently bypasses the fleet meter (direct fallback).
+    Validate instead: invalid -> attribute as 'main' + loud ERROR."""
+    raw = os.environ.get("HERMES_MARKETD_CONSUMER") or "main"
+    if _CONSUMER_OK_RE.fullmatch(raw):
+        return raw
+    logger.error("[hl] HERMES_MARKETD_CONSUMER=%r invalid "
+                 "(allowed: alnum . _ -, max 64) — attributing as 'main'",
+                 raw[:40])
+    return "main"
+
+
 def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
     """Returns (handled, result). handled=False => caller falls back direct."""
     url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
@@ -189,8 +208,7 @@ def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
     ptimeout = float(os.environ.get("HERMES_MARKETD_TIMEOUT_S", "45"))
     try:
         resp = _get_session().post(f"{url}/info", json=payload,
-                                   headers={"X-Consumer": os.environ.get(
-                                       "HERMES_MARKETD_CONSUMER", "main")},
+                                   headers={"X-Consumer": _consumer_name()},
                                    timeout=ptimeout)
     except Exception as e:
         logger.warning(f"[hl] marketd unreachable ({e}) — direct fallback "

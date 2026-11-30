@@ -162,6 +162,21 @@ def test_consumer_attribution_env_override(seam, monkeypatch):
     assert seam.calls[0]["headers"]["X-Consumer"] == "variant"
 
 
+def test_consumer_env_invalid_chars_attributes_main(seam, monkeypatch):
+    # audit-3 F3: a malformed HERMES_MARKETD_CONSUMER (newline) must not
+    # take the proxy path down via requests InvalidHeader (that surfaces
+    # as 'marketd unreachable' and bypasses the fleet meter via direct
+    # fallback). Validation attributes 'main' instead and still proxies.
+    monkeypatch.setenv("HERMES_HL_SOURCE", "proxy")
+    monkeypatch.setenv("HERMES_MARKETD_URL", PROXY)
+    monkeypatch.setenv("HERMES_MARKETD_CONSUMER", "bad\nvalue")
+    seam.script = [FakeResp(200, {})]
+    out = hl._http_post("/info", {"type": "allMids"})
+    assert out is not None
+    assert seam.calls[0]["url"] == PROXY + "/info"
+    assert seam.calls[0]["headers"]["X-Consumer"] == "main"
+
+
 def test_source_case_and_whitespace_tolerant(seam, monkeypatch):
     monkeypatch.setenv("HERMES_HL_SOURCE", " PROXY ")
     monkeypatch.setenv("HERMES_MARKETD_URL", PROXY + "/")
