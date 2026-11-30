@@ -76,4 +76,21 @@ touch duel-logs/hermes-trader-duel.jsonl
 # Same for the decision-voice shadow log (clef-gate accrual; HERMES_DV_FILE).
 touch dv-logs/hermes-trader-dv.jsonl
 
+# --- Shadow stack preflight (compose profile "shadow"; board t_0070017c) ---
+# Same empty-dir bind-source trap as t_693367d7, for the shadow stack. Runs
+# only when compose defines the service. .env.shadow is NEVER auto-created
+# (it is a filtered copy of the real .env.local minus every HYPERLIQUID_*/
+# HL_ACCOUNT_NAME line); a missing shadow bind source is a hard refuse.
+if docker compose --profile shadow config --services 2>/dev/null | grep -qx hermes-trader-shadow; then
+  for _sf in .env.shadow .agent-config.shadow.json; do
+    if [ ! -f "$_sf" ]; then
+      echo "[build] PRE-FLIGHT FAILED: shadow bind source $_sf is $(stat -c '%F %U' "$_sf" 2>/dev/null || echo MISSING) — expected regular file." >&2
+      echo "[build] .env.shadow = filtered .env.local (no HYPERLIQUID_*/HL_ACCOUNT_NAME); shadow config = config repo deploy TARGET=shadow." >&2
+      exit 1
+    fi
+  done
+  mkdir -p trader-logs-shadow duel-logs-shadow dv-logs-shadow agent-state-shadow
+  touch duel-logs-shadow/hermes-trader-duel.jsonl dv-logs-shadow/hermes-trader-dv.jsonl
+fi
+
 docker compose build "$@" --build-arg USER_ID="$USER_ID" --build-arg GROUP_ID="$GROUP_ID" hermes-trader
