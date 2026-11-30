@@ -153,6 +153,12 @@ services:
       - HERMES_MARKETD_URL=http://marketd:8300
       - HERMES_MARKETD_TIMEOUT_S=60
       - HERMES_MARKETD_CONSUMER=trader-shadow
+      # Structured execute/pass rows (session_log.py) default to the CONTAINER
+      # LAYER (~/.hermes-trader-session-log.jsonl) = lost on every recreate —
+      # for the shadow stack that row set IS the deliverable (audit
+      # deleg_32900028 finding 2). Live keeps its current path (pre-existing;
+      # board-tracked); only shadow redirects onto its log mount.
+      - SESSION_LOG_PATH=/app/log/hermes-trader-shadow-session-log.jsonl
       - TORCHDYNAMO_DISABLE=1
     networks:
       - llama-net
