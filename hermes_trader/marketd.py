@@ -55,6 +55,10 @@ _MD_DEFAULTS: Dict[str, Any] = {
     "account_ttl_s": 2.0,    # dedup only; 0 = passthrough
     "writer_ack": None,      # must be "p2" while candle_store.enabled
     "max_candle_bars": 5000,  # HL per-fetch cap guard
+    # Per-consumer weight caps (t_04e1805c option B): {label: weight/min}.
+    # Absent label or 0 = uncapped => SHIPS INERT; a cap exists only because
+    # the hot config names one (same lever culture as fetch:false).
+    "consumer_caps": {},
 }
 _MD_CACHE: Dict[str, Any] = {"at": 0.0, "val": None}
 
@@ -192,6 +196,83 @@ class _Stats:
 
 
 STATS = _Stats()
+
+
+# ── per-consumer weight caps (t_04e1805c option B; owner ruling 2026-12-01) ─
+# The global bucket is per-egress-IP truth (1,200 w/min); weight_per_consumer
+# showed LIVE alone peaks 1,368 > pool, so fleet demand must be bounded PER
+# CONSUMER or every consumer starves every other. Posture:
+#   * REFUSE-ONLY. A capped consumer fast-503s (same seam semantics as
+#     preflight exhaustion); NO new waiter parks (round-4 hold arithmetic
+#     applies to the global bucket only).
+#   * RESERVE at decision time, not at post-fetch bookkeeping: scan fan-out
+#     (32 workers/batch) would sail past a post-hoc counter before any
+#     weight is booked. A reserve stands for its whole 60s window even if
+#     the upstream later fails — conservative on purpose (a 429'd attempt
+#     spent real egress).
+#   * Zero-weight reads (window/store/cache hits) NEVER reserve: the cap
+#     meters real upstream spend, which is exactly what HL bills per IP.
+#   * INERT by default: caps exist only where the hot config names them.
+_RESERVE: Dict[str, deque] = {}
+_RESERVE_LOCK = threading.Lock()
+
+
+def _cap_for(consumer: str, cfg: Dict[str, Any]) -> float:
+    """Hot per-consumer cap in weight/min; 0 = uncapped. Malformed values
+    fail OPEN to uncapped (never raise into the route — same posture as
+    the _wait_for_tokens env guard), since the bucket still meters egress."""
+    caps = cfg.get("consumer_caps")
+    if not isinstance(caps, dict) or not caps:
+        return 0.0
+    raw = caps.get(consumer, caps.get("default", 0))
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if v > 0 else 0.0
+
+
+def _cap_reserve(consumer: str, ptype: str, weight: int,
+                 cfg: Dict[str, Any]) -> None:
+    """Reserve `weight` against this consumer's 60s window or 503.
+    RESERVATION IS UNCONDITIONAL (whenever real weight is about to be
+    spent) so a hot-added cap sees the window's TRUE spend and /stats
+    shows every consumer's live demand; only the CHECK is conditional."""
+    if weight <= 0:
+        return
+    cap = _cap_for(consumer, cfg)
+    now = time.time()
+    with _RESERVE_LOCK:
+        if len(_RESERVE) > 128:  # label-flood guard (labels are header-
+            for k in [k for k, v in _RESERVE.items()  # LAN-trusted, but
+                      if not v or v[-1][0] < now - 60.0]:
+                _RESERVE.pop(k, None)
+        dq = _RESERVE.setdefault(consumer, deque())
+        while dq and dq[0][0] < now - 60.0:
+            dq.popleft()
+        if cap > 0:
+            used = sum(w for _t, w in dq)
+            if used + weight > cap:
+                STATS.record(consumer, ptype, weight, "capped")
+                _log_503(consumer, ptype, f"consumer_cap(cap={cap:g}/min)")
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"marketd consumer cap reached: {consumer} "
+                           f"{used + weight}>{cap:g} w/min for {ptype}")
+        dq.append((now, weight))
+
+
+def cap_reserve_snapshot(window_s: float = 60.0) -> Dict[str, float]:
+    """Live per-consumer reserved weight (visible at /stats for W2 to
+    verify caps against measured demand)."""
+    cutoff = time.time() - window_s
+    out: Dict[str, float] = {}
+    with _RESERVE_LOCK:
+        for consumer, dq in _RESERVE.items():
+            s = sum(w for t, w in dq if t >= cutoff)
+            if s:
+                out[consumer] = float(s)
+    return out
 
 
 # ── upstream concurrency bound (audit 2026-11-30, I4 starvation) ───────
@@ -357,6 +438,7 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             if val is not None:
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
+        _cap_reserve(consumer, ptype, weight, marketd_config())
         if HL_LIMITER.available() < weight:
             # DIRECT PARITY (2026-11-30, P2 finding): the original preflight
             # refused INSTANTLY when the bucket looked dry — but on
@@ -466,6 +548,7 @@ def serve_candles(coin: str, interval: str, count: int,
             if not fresh and _window_hit(coin, interval, count):
                 source = "window"
             else:
+                _cap_reserve(consumer, "candleSnapshot", w, cfg)
                 if HL_LIMITER.available() < w:
                     # F1 (round-4 audit, BLOCKER): this was the INCIDENT path
                     # — scan candleSnapshot POSTs land here, NOT in
@@ -541,6 +624,7 @@ def _historical_candles(payload: dict, consumer: str) -> list:
             detail=f"marketd posture fetch:false — candleSnapshot(hist) would "
                    f"spend upstream weight")
     w = endpoint_weight("candleSnapshot")
+    _cap_reserve(consumer, "candleSnapshot", w, cfg)
     if HL_LIMITER.available() < w and not _wait_for_tokens(w):
         STATS.record(consumer, "candleSnapshot", w, "exhausted")
         _log_503(consumer, "candleSnapshot", "preflight")
@@ -651,6 +735,8 @@ async def healthz() -> Dict[str, Any]:
 @app.get("/stats")
 async def stats(window_s: float = 60.0) -> Dict[str, Any]:
     snap = STATS.snapshot(window_s=window_s)
+    snap["consumer_caps"] = marketd_config().get("consumer_caps") or {}
+    snap["reserved_weight_per_consumer"] = cap_reserve_snapshot(window_s)
     with hl_client._CANDLE_WINDOWS_LOCK:
         snap["candle_windows"] = len(hl_client._CANDLE_WINDOWS)
     with _CACHE_LOCK:
