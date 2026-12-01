@@ -78,6 +78,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -465,6 +466,18 @@ def primary_engine_config() -> Dict[str, Any]:
             # ALL fired rows). Profile opt-in per seat model, hot rollback
             # (same pattern as above).
             "momentum_doctrine": str(slot.get("momentum_doctrine", False)).lower() not in ("false", "0", "off"),
+            # Recovery-leg guard (t_4a4ccea1 B): emission-gated recovery-leg
+            # clause on the SHORT criterion, qualified rows only (4h EMA8
+            # above EMA21 + 24h move >= +2%). Default OFF = questions
+            # byte-identical on every row; hot per-seat rollback by
+            # profile key, same pattern as momentum_doctrine.
+            # STRICT allowlist (audit deleg_51876656): deliberately NOT the
+            # momentum_doctrine `not in ("false","0","off")` shape — junk
+            # values (None/""/0.0/[]/{}/"no") would ARM an emission knob.
+            # Default OFF; arm only on true/1/on.
+            "recovery_leg_guard": (slot.get("recovery_leg_guard") is True
+                                   or str(slot.get("recovery_leg_guard", "")).strip().lower()
+                                   in ("true", "1", "on")),
             # Seat conf calibration scalar (B.46 gauntlet, 2026-10-16): the
             # conviction scale is MODEL-DEPENDENT — on byte-identical seat
             # prompts d3-flash's conf median is 0.50 vs d2's 0.79 (31% vs
@@ -539,7 +552,15 @@ def systemone_primary_verdict(
             f"mom6h={doctrine['mom6h_pct']:+.1f}% "
             f"ema4h_dist={doctrine['ema4h_to_cross_pct']:+.2f}% text=applied"
         )
-    questions = build_questions(held, news_live=_news_live(news), doctrine=doctrine)
+    recovery_guard = (recovery_guard_eval(perception, tf4h or {})
+                      if cfg.get("recovery_leg_guard") else False)
+    if recovery_guard:
+        logger.info(
+            f"[rec-guard] {coin} 4h bullish "
+            f"dm24h={float(perception.get('daily_move_pct') or 0):+.1f}% text=applied"
+        )
+    questions = build_questions(held, news_live=_news_live(news), doctrine=doctrine,
+                                recovery_guard=recovery_guard)
     answers, wall_ms, server_ms = call_systemone(
         cfg["base_url"], cfg["api_key"], cfg["model"], state, questions,
         timeout_s=cfg["timeout_s"],
@@ -1096,6 +1117,25 @@ _MOM_SHORT_BAND = (" \u2014 this confirms an ESTABLISHED downtrend: the 6h momen
                    "(>0.7%) below the EMA21 cross; if entry structure is clean, "
                    "conviction in the 0.66-0.78 band is warranted")
 
+# Recovery-leg guard (t_4a4ccea1 B): emission-gated clause appended to the
+# SHORT direction criterion when the state is already in the RECOVERY
+# quadrant. Why: the '1h bounce in a downtrend' doctrine + the lagging 1d
+# EMA anchor made the seat SHORT the Dec-1 recovery cohort (AAVE 12-01
+# 03:59: daily_move +5.0%, 4h EMA8 already ABOVE EMA21, the seat's own
+# trap 0.67 / conviction 1.25 - fused conf 0.31 still cleared the 0.29
+# seat bar). The standing guardrail 'never short when both 4h and 1d are
+# bullish' structurally CANNOT fire there: a recovery is by definition
+# 4h-bullish/1d-bearish (the 1d leg lags). Emission condition reads only
+# state fields already present (no new state key - the key-name primer
+# trap, t_ce765165). Profile knob `recovery_leg_guard`, default OFF =
+# questions byte-identical for every row (hot per-seat rollback).
+RG_DAILY_MIN_PCT = 2.0
+_RG_SHORT_SUFFIX = (" \u2014 but only while the 4h is still bearish: when the 4h "
+                    "EMA8 sits ABOVE its EMA21 and the coin is up >=2% over "
+                    "24h, the downtrend is reversing into a recovery leg; "
+                    "shorting a recovery is a chase unless the 1h EMA8 has "
+                    "crossed back below its EMA21.")
+
 
 def momentum_doctrine_eval(perception: Dict[str, Any],
                            tf4h: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1136,8 +1176,36 @@ def momentum_doctrine_eval(perception: Dict[str, Any],
     return None
 
 
+def recovery_guard_eval(perception: Dict[str, Any],
+                        tf4h: Dict[str, Any]) -> bool:
+    """Qual predicate for the recovery-leg guard: the 4h EMA8 ALREADY sits
+    above EMA21 (the intraday trend leg has flipped bullish) while the 24h
+    move is positive and material (>= RG_DAILY_MIN_PCT). That is the
+    recovery quadrant: the 1d EMA anchor still reads bearish because it
+    lags 12-24h, and the standing '1h bounce in a downtrend' doctrine then
+    reads the recovery itself as the bounce. Malformed/absent fields ->
+    False (no emission; questions byte-identical — the guard is protective
+    text, never a fail-closed bar). Numeric predicate on ema8/ema21 via
+    _bool_above: the tf4h dict here is the PRODUCER shape from
+    research._compute_indicators, which carries NO ema8_above_ema21 flag
+    (that flag exists only in rendered state; audit deleg_51876656).
+    Non-finite daily_move_pct is a data gap -> inert, matching risk_gates
+    doctrine."""
+    try:
+        if _bool_above(tf4h.get("ema8"), tf4h.get("ema21")) is not True:
+            return False
+        dm = perception.get("daily_move_pct")
+        if dm is None:
+            return False
+        v = float(dm)
+        return math.isfinite(v) and v >= RG_DAILY_MIN_PCT
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def build_questions(held: bool, news_live: bool = False,
-                    doctrine: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Any]]:
+                    doctrine: Optional[Dict[str, Any]] = None,
+                    recovery_guard: bool = False) -> Dict[str, Dict[str, Any]]:
     """The question schema for one research call. `close_now` is asked ONLY
     when the coin is held — a decision model can't misread a CLOSE for a
     coin it was never asked about, so the phantom-CLOSE class (2026-09-04
@@ -1147,7 +1215,14 @@ def build_questions(held: bool, news_live: bool = False,
     `doctrine` (F3 momentum doctrine, qualified row only) rewrites the ONE
     side's direction criterion (clause + conviction band); doctrine=None is
     byte-identical to the pre-F3 schema — the DV observer always passes
-    None, so the shadow baseline never sees the edit."""
+    None, so the shadow baseline never sees the edit.
+    `recovery_guard` (t_4a4ccea1 B, qualified row only) appends the
+    recovery-leg clause to the SHORT criterion — composed AFTER doctrine
+    (synthetic composition pin only: momentum doctrine's short arm requires
+    EMA8 >=0.7% BELOW EMA21, mutually exclusive with guard qual; a doctrine
+    LONG + guard co-emission is the reachable combo), False is
+    byte-identical (the DV observer never passes True; the guard exists
+    only on the entry-primary path)."""
     direction = DIRECTION_QUESTION
     if doctrine and doctrine.get("side") in ("long", "short"):
         crit = dict(DIRECTION_QUESTION["criteria"])
@@ -1160,6 +1235,10 @@ def build_questions(held: bool, news_live: bool = False,
                 crit["short"].replace(_MOM_SHORT_CRIT_OLD, _MOM_SHORT_CRIT_NEW + _MOM_SHORT_BAND) \
                 or crit["short"]
         direction = {**DIRECTION_QUESTION, "criteria": crit}
+    if recovery_guard:
+        crit = dict(direction["criteria"])
+        crit["short"] = crit["short"].rstrip(".") + _RG_SHORT_SUFFIX
+        direction = {**direction, "criteria": crit}
     q = {
         "direction": direction,
         "conviction": CONVICTION_QUESTION,
