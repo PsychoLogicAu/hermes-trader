@@ -1709,10 +1709,19 @@ def correlation_cap(ctx: GateContext, max_crypto_correlated: Any,
         WARNING naming the key. In the SHADOW posture (an observation knob)
         malformed = INERT + WARNING, because an accrual surface must not fire
         off a garbage read.
-      * malformed `max_crypto_long_correlated` no longer raises out of the
-        gate (`int(float("inf"))` -> OverflowError escaped `eval_all_gates`,
-        which has no per-gate try, stalling the whole scan cycle). It falls
-        back to the documented default 2 + WARNING.
+      * malformed `max_crypto_long_correlated` no longer raises out of the gate.
+        The old call site's bare `int(...)` raised past `eval_all_gates` (there
+        is no per-gate try) — `ValueError` for quoted forms, `OverflowError` for
+        the JSON-number/float form — and the measured landing is that ONE
+        candidate dropped (the lane path's per-spec try keeps the rest of the
+        scan going) plus a 500 on the HTTP path. It now falls back to the
+        documented default 2 + WARNING naming the key; that deliberately
+        LOOSENS against the old coercion of `true`->1 / `false`->0, at a state
+        the live config never reaches (live value is 2).
+    KNOWN BLAST RADIUS (pre-existing class, t_6808ac70): `config_store
+    .apply_seat_gate_bars` overlays a seat profile's `gate_bars` with no key
+    whitelist, so a seat can arm, loosen or malform EITHER cap per-seat. Same
+    unwhitelisted divergence `contention_floor`'s docstring already registers.
     No contention-floor clamp here: unlike a dedicated clause book, this cap
     only narrows one slice of the shared book, and the stale-flat/close-defer
     supervision counts the WHOLE active book, so a short cap of 1-2 cannot

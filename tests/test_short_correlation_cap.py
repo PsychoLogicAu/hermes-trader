@@ -191,10 +191,17 @@ def test_long_side_shape_and_reason_unchanged():
                    "reason": "crypto long correlation cap reached (2/2)"}, res
 
 
-@pytest.mark.parametrize("bad", ["Infinity", "NaN", "1e999", "two", None, False])
+@pytest.mark.parametrize("bad", ["Infinity", "NaN", "1e999", "two", None, False, True])
 def test_malformed_long_cap_uses_the_documented_default_and_never_raises(bad, caplog):
-    # The old call site did `int(_cfg(...))`: OverflowError on Infinity escaped
-    # eval_all_gates (no per-gate try) and stalled the scan cycle.
+    # The old call site did `int(_cfg(...))`, which RAISED past eval_all_gates
+    # (no per-gate try there) — ValueError for quoted forms, OverflowError for
+    # the JSON-number/float form. Measured landing (audit F2): the lane path's
+    # per-spec try drops that ONE candidate and the HTTP path 500s; it does not
+    # stall the whole scan cycle.
+    # Deliberate arm choice (audit F3): a malformed long value falls back to the
+    # DOCUMENTED default 2 rather than failing closed. That LOOSENS against the
+    # old coercion of `true`->1 / `false`->0 at an unreachable malformed state,
+    # in exchange for never raising and never silently zeroing the long book.
     cfg = dict(_BASE_CFG, max_crypto_long_correlated=bad)
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.risk_gates"):
         out = eval_all_gates(_ctx(trade_side="long", coin="DOGE",
@@ -226,6 +233,32 @@ def test_eval_all_gates_without_the_key_is_clean():
     out = eval_all_gates(_ctx(current_positions=list(_THREE_MAJOR_SHORTS)), _BASE_CFG)
     assert out["results"]["correlation"] == {"pass": True}
     assert not any("correlation cap" in r for r in out["block_reasons"])
+
+
+# ── (h2) CALL-SITE sentinel pins (audit F1). The absent-key arm is otherwise
+#        pinned only at the helper, so swapping the call site's `_CFG_ABSENT`
+#        default for `None` — i.e. letting "absent" read as "present but
+#        malformed" — leaves every helper pin GREEN while changing behaviour:
+#        a WARNING per short decision, and with the shadow sibling false a
+#        fail-CLOSED cap 0 that blocks EVERY major short with no cap ever
+#        configured. These two pins are what make that mutation red. ──────────
+def test_eval_all_gates_absent_cap_warns_nothing(caplog):
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.risk_gates"):
+        out = eval_all_gates(_ctx(current_positions=list(_THREE_MAJOR_SHORTS)),
+                             dict(_BASE_CFG))  # no short key at all
+    assert out["results"]["correlation"] == {"pass": True}
+    bad = [r.getMessage() for r in caplog.records
+           if "max_crypto_short_correlated" in r.getMessage()]
+    assert not bad, bad
+
+
+def test_eval_all_gates_sibling_false_without_cap_stays_inert():
+    # The dangerous half of F1: shadow:false and NO cap must NOT arm cap 0.
+    cfg = dict(_BASE_CFG, max_crypto_short_correlated_shadow=False)
+    out = eval_all_gates(_ctx(current_positions=list(_THREE_MAJOR_SHORTS)), cfg)
+    assert out["results"]["correlation"] == {"pass": True}, out["results"]["correlation"]
+    assert out["blocked"] is False
+    assert not any("correlation cap" in r for r in out["block_reasons"]), out["block_reasons"]
 
 
 def test_eval_all_gates_string_false_sibling_arms_live():
@@ -278,8 +311,13 @@ def test_maybe_execute_accrues_the_short_correlation_line(monkeypatch, caplog):
         res = ex.maybe_execute(_analysis(coin="BTC", verdict="SHORT", side="short"))
     assert res["executed"] is True, res  # shadow: accrues, never blocks
     msgs = [r.getMessage() for r in caplog.records]
-    assert any("[gate][SHORT-CORRELATION][SHADOW] WOULD HAVE BLOCKED BTC SHORT" in m
-               and "crypto short correlation cap reached (3/3)" in m for m in msgs), caplog.text
+    accruals = [m for m in msgs if "[gate][SHORT-CORRELATION][SHADOW]" in m]
+    # Exactly ONE accrual line per decision (audit F5): a second surface — the
+    # capital_rotation retry re-enters maybe_execute — would double-count the
+    # cohort and price the promotion decision wrong.
+    assert len(accruals) == 1, accruals
+    assert "WOULD HAVE BLOCKED BTC SHORT" in accruals[0], accruals
+    assert "crypto short correlation cap reached (3/3)" in accruals[0], accruals
 
 
 def test_maybe_execute_is_silent_below_the_short_cap(monkeypatch, caplog):
