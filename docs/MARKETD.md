@@ -164,6 +164,20 @@ holds: `bucket_capacity` / `refill_per_sec`, `ttl_s` per interval,
 `candle_store.enabled` block stops owning harvest/backfill once P2 flips —
 until then the **main's posture wins** and marketd's writer stays off.
 
+**`consumer_caps` (t_04e1805c option B, owner ruling 2026-12-01)**:
+`{"<X-Consumer label>": <weight/min>, "default": 0}` — per-consumer
+egress caps enforced at the three metered dispatch points (snapshot/account
+upstream, cold candle fetch, historical passthrough). Posture: reserve at
+decision time (burst fan-out cannot sail past), REFUSE-only 503
+(`reason=consumer_cap` greppable in marketd log; `/stats` gains
+`consumer_caps` + `reserved_weight_per_consumer`), zero-weight reads
+(window/store/cache hits) are never capped, malformed values fail open.
+`0`/absent = uncapped — **the feature is inert until the hot config names
+caps**, so deploy = code first, flip by editing this file (no rebuild).
+Rationale (measured): HL meters 1,200 w/min per egress IP and `main` ALONE
+peaks 1,368 — global cadence throttling cannot bound bursts; only a
+per-consumer ceiling can.
+
 ## 7. Testing (repo culture: pinned, and suite on the merged tree)
 
 - unit: whitelist + weight assessment, 503-on-exhaustion contract, partial

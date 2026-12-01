@@ -11,8 +11,11 @@ No real HL is ever contacted: hl_client._http_post is faked at the seam
 every consumer path (fetch_hl_candles included) runs through.
 """
 import json
+import logging
 import threading
 import time
+
+from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,7 +24,7 @@ from hermes_trader import marketd as md
 from hermes_trader.agents import config_store
 from hermes_trader.client import candlestore as cs
 from hermes_trader.client import hl_client as hl
-from hermes_trader.client.rate_limit import TokenBucket
+from hermes_trader.client.rate_limit import TokenBucket, endpoint_weight
 
 MS5 = 300_000
 
@@ -59,6 +62,7 @@ def env(tmp_path, monkeypatch):
     md._FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
     md._LOG503_STATE.clear()
+    md._RESERVE.clear()
     md.STATS.reset()
 
     calls = []
@@ -690,3 +694,146 @@ def test_available_does_not_consume():
     assert b.available() == 80
     assert b.acquire(20, max_wait=0) is True
     assert b.available() == 60
+
+
+# ── per-consumer weight caps (t_04e1805c option B, owner 2026-12-01) ────
+
+def _candle_post(client, coin, consumer="main"):
+    return client.post("/info", headers={"X-Consumer": consumer}, json={
+        "type": "candleSnapshot",
+        "req": {"coin": coin, "interval": "5m",
+                "startTime": _form_t() - 50 * MS5, "endTime": _form_t()}})
+
+
+def test_consumer_caps_inert_by_default(client, env):
+    """No consumer_caps in the hot config => behaviour byte-for-byte the old
+    meter: every real fetch rides the global bucket alone."""
+    _set_md(env, {"fetch": True})
+    for coin in ("BTC", "ETH", "SOL"):
+        r = _candle_post(client, coin)
+        assert r.status_code == 200, r.text
+
+
+def test_consumer_cap_blocks_next_real_fetch_not_window_hits(client, env):
+    """The cap counts ONLY upstream spend: a cap of 20 lets one cold candle
+    through, keeps serving the same window FREE from the cache, and refuses
+    the next cold candle with a greppable consumer_cap 503."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    r1 = _candle_post(client, "BTC")
+    assert r1.status_code == 200 and r1.headers.get("X-Marketd-Source") == "live"
+    r2 = _candle_post(client, "BTC")
+    assert r2.status_code == 200 and r2.headers.get("X-Marketd-Source") == "window"
+    r3 = _candle_post(client, "ETH")
+    assert r3.status_code == 503 and "consumer cap" in r3.text
+    snap = client.get("/stats").json()
+    assert snap["reserved_weight_per_consumer"] == {"main": 20.0}
+    assert snap["consumer_caps"] == {"main": 20}
+    assert any(e[4] == "capped" for e in md.STATS.entries)
+
+
+def test_consumer_caps_are_per_label_and_hot(client, env):
+    """Labels are bounded individually (the whole point: live must not be
+    starved by shadow, nor shadow by live), and editing the config file
+    applies within the hot window — no restart."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    assert _candle_post(client, "BTC", "main").status_code == 200
+    assert _candle_post(client, "ETH", "main").status_code == 503
+    assert _candle_post(client, "ETH", "variant").status_code == 200  # own window
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20, "variant": 20}})
+    assert _candle_post(client, "SOL", "variant").status_code == 503
+
+
+def test_malformed_cap_fails_open_uncapped(client, env):
+    """An operator typo in a cap value must NOT raise into the route or
+    freeze the fleet: the bucket stays the egress truth (same posture as
+    the HERMES_HL_RATE_MAX_WAIT_S guard)."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": "tweny", "eth": -5}})
+    assert _candle_post(client, "BTC", "main").status_code == 200
+    assert _candle_post(client, "ETH", "eth").status_code == 200
+
+
+def test_historical_passthrough_capped(client, env):
+    """Backfill passthrough is metered egress and MUST honor the cap too —
+    the replay/backfill consumer is exactly the burst class caps exist for."""
+    _set_md(env, {"fetch": True, "writer_ack": "p2",
+                  "consumer_caps": {"hist": 20}})
+    body = {"type": "candleSnapshot",
+            "req": {"coin": "HISTX", "interval": "5m",
+                    "startTime": 1700000000000, "endTime": 1700000600000}}
+    r = client.post("/info", headers={"X-Consumer": "hist"}, json=body)
+    assert r.status_code == 200 and r.headers.get("X-Marketd-Source") == "passthrough"
+    body["req"]["coin"] = "HISTY"
+    r2 = client.post("/info", headers={"X-Consumer": "hist"}, json=body)
+    assert r2.status_code == 503 and "consumer cap" in r2.text
+
+
+def test_snapshot_cache_hit_never_charges_cap(client, env):
+    """A cap exhausted by fetches must still allow cache-hit answers: the
+    cap bounds egress, not service."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20},
+                  "snapshot_ttl_s": 60})
+    assert client.post("/info", headers={"X-Consumer": "main"},
+                       json={"type": "allMids"}).status_code == 200  # w2 charge
+    _candle_post(client, "BTC")  # charges 20 -> cap now reached/exceeded
+    r = client.post("/info", headers={"X-Consumer": "main"},
+                    json={"type": "allMids"})
+    assert r.status_code == 200  # cache hit, zero weight, not capped
+
+
+# --- pins closing the audit's mutation holes (deleg_eb751d8d, 2026-12-01) ---
+
+def test_consumer_cap_refuses_snapshot_upstream_fetch(client, env):
+    """Audit finding 1 (mutation a1 was GREEN): the cap must bind at the
+    SNAPSHOT/ACCOUNT upstream dispatch point too, not only candle/backfill.
+    A fresh-miss allMids fills the window; the next fresh-miss account fetch
+    (different cache key, so no hit can mask it) must 503 consumer_cap."""
+    w = endpoint_weight("allMids")
+    _set_md(env, {"fetch": True, "consumer_caps": {"snapc": w}})
+    r1 = client.post("/info", headers={"X-Consumer": "snapc"},
+                     json={"type": "allMids"})
+    assert r1.status_code == 200  # fills the window exactly
+    r2 = client.post("/info", headers={"X-Consumer": "snapc"},
+                     json={"type": "clearinghouseState", "user": "0xdeadbeef"})
+    assert r2.status_code == 503 and "consumer cap" in r2.text
+
+
+def test_default_cap_key_bounds_unnamed_consumers(client, env):
+    """Audit mutation e GREEN: docs advertise a "default" fallback cap —
+    an un-named label (e.g. a new research daemon) must still be bounded."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"default": 20}})
+    assert _candle_post(client, "BTC", "w6-research").status_code == 200
+    assert _candle_post(client, "ETH", "w6-research").status_code == 503
+    assert _candle_post(client, "SOL", "other").status_code == 200  # per-label
+
+
+def test_label_flood_evicts_expired_reservations(env, monkeypatch):
+    """Audit mutation d GREEN: header-supplied labels must not grow
+    _RESERVE without bound — when the guard fires, labels whose NEWEST
+    entry left the window are dropped, live ones kept."""
+    base = time.time()
+    _t = [0.0]
+    monkeypatch.setattr(md.time, "time", lambda: base + _t[0])
+    for i in range(130):  # flood past the 128-label guard, all in-window
+        md._cap_reserve(f"lbl{i}", "candleSnapshot", 20, {})
+    assert len(md._RESERVE) == 130
+    # round-2 probe g: MIXED-age label (one entry expired, one in-window)
+    # must SURVIVE eviction — the guard keys on the NEWEST entry (v[-1]),
+    # evicting on the oldest (v[0]) would discard live demand.
+    md._RESERVE["mixed"] = deque([(base, 20), (base + 30, 20)])
+    _t[0] = 61.0  # flooded labels fully expired; "mixed" keeps its +30 entry
+    md._cap_reserve("fresh", "candleSnapshot", 20, {})
+    assert len(md._RESERVE) == 2  # guard EVICTS expired, keeps mixed+fresh
+    assert md.cap_reserve_snapshot() == {"mixed": 20.0, "fresh": 20.0}
+
+
+def test_capped_refusal_logs_greppable_reason(client, env, caplog):
+    """Round-2 probe j GREEN: docs §6 promises reason=consumer_cap is
+    greppable. A refusal must emit the throttled [marketd] 503 WARNING
+    naming ptype/reason/consumer — operators debug caps from logs alone."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    assert _candle_post(client, "BTC").status_code == 200
+    with caplog.at_level(logging.WARNING, logger="marketd"):
+        assert _candle_post(client, "ETH").status_code == 503
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("[marketd] 503 candleSnapshot reason=consumer_cap" in m
+               and "consumer=main" in m for m in lines)

@@ -4,5 +4,6 @@
   "account_ttl_s": 2,
   "writer_ack": null,
   "max_candle_bars": 5000,
-  "candle_store": { "enabled": false }
+  "candle_store": { "enabled": false },
+  "consumer_caps": {}
 }
