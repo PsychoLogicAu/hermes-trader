@@ -11,8 +11,11 @@ No real HL is ever contacted: hl_client._http_post is faked at the seam
 every consumer path (fetch_hl_candles included) runs through.
 """
 import json
+import logging
 import threading
 import time
+
+from collections import deque
 
 import pytest
 from fastapi.testclient import TestClient
@@ -813,7 +816,24 @@ def test_label_flood_evicts_expired_reservations(env, monkeypatch):
     for i in range(130):  # flood past the 128-label guard, all in-window
         md._cap_reserve(f"lbl{i}", "candleSnapshot", 20, {})
     assert len(md._RESERVE) == 130
-    _t[0] = 61.0  # every flooded label is now fully expired
+    # round-2 probe g: MIXED-age label (one entry expired, one in-window)
+    # must SURVIVE eviction — the guard keys on the NEWEST entry (v[-1]),
+    # evicting on the oldest (v[0]) would discard live demand.
+    md._RESERVE["mixed"] = deque([(base, 20), (base + 30, 20)])
+    _t[0] = 61.0  # flooded labels fully expired; "mixed" keeps its +30 entry
     md._cap_reserve("fresh", "candleSnapshot", 20, {})
-    assert len(md._RESERVE) == 1  # the guard EVICTS, not just re-sums
-    assert md.cap_reserve_snapshot() == {"fresh": 20.0}
+    assert len(md._RESERVE) == 2  # guard EVICTS expired, keeps mixed+fresh
+    assert md.cap_reserve_snapshot() == {"mixed": 20.0, "fresh": 20.0}
+
+
+def test_capped_refusal_logs_greppable_reason(client, env, caplog):
+    """Round-2 probe j GREEN: docs §6 promises reason=consumer_cap is
+    greppable. A refusal must emit the throttled [marketd] 503 WARNING
+    naming ptype/reason/consumer — operators debug caps from logs alone."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    assert _candle_post(client, "BTC").status_code == 200
+    with caplog.at_level(logging.WARNING, logger="marketd"):
+        assert _candle_post(client, "ETH").status_code == 503
+    lines = [r.getMessage() for r in caplog.records]
+    assert any("[marketd] 503 candleSnapshot reason=consumer_cap" in m
+               and "consumer=main" in m for m in lines)
