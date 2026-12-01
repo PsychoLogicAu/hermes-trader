@@ -35,7 +35,14 @@ def test_major_long_still_blocked_at_cap():
     assert "correlation cap reached (2/2)" in res["reason"]
 
 
-def test_short_never_capped():
+def test_short_uncapped_when_no_short_key_is_configured():
+    """NAME CORRECTED 2026-12-01 (t_145c382f audit F4): this used to be called
+    `test_short_never_capped`, which read as a doctrine. It is not one — it
+    pins the KEY-ABSENT posture (byte-identical inert) plus side isolation (the
+    book here is 2 major LONGS). A configured `max_crypto_short_correlated`
+    DOES cap major shorts; that behaviour is pinned in
+    tests/test_short_correlation_cap.py. This file is not authorisation to
+    treat shorts as uncapped."""
     from hermes_trader.agents.risk_gates import correlation_cap
     res = correlation_cap(_ctx(coin="BTC", trade_side="short",
                                current_positions=list(_TWO_MAJOR_LONGS)), 2)

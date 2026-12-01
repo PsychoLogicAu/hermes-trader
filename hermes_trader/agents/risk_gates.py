@@ -1654,27 +1654,122 @@ _CRYPTO_COINS = frozenset([
 ])
 
 
-def correlation_cap(ctx: GateContext, max_crypto_correlated: int) -> GateResult:
-    """Cap how many MAJOR-crypto longs we hold concurrently (majors are one
-    macro trade). Scoped 2026-09-04: the cap constrains adding ANOTHER major —
-    a non-major candidate (ZEC, LIT, CASHCAT, ...) is not correlated with the
-    majors basket in _CRYPTO_COINS and must not be blocked by it. Previously a
-    full majors book rejected every new long regardless of the candidate's own
-    membership, which cost hours of trend entry on uncorrelated names (replay:
-    12 solo-cap blocks in one evening session, nearly all non-majors)."""
-    # Only cap long correlation
-    if ctx.trade_side != "long":
+# Sentinel: `max_crypto_short_correlated` ABSENT from config. Absent = inert
+# (byte-identical to the old longs-only posture), which is NOT the same arm as
+# "key present but unusable" — see the fail-direction note in correlation_cap.
+_CFG_ABSENT = object()
+
+
+def _as_cap(raw: Any) -> Optional[int]:
+    """Correlation-cap knob -> int, with BOOLS REFUSED (never coerced).
+
+    `float(False) == 0.0`, and for a restrictive cap 0 is fail-CLOSED ("refuse
+    every major position") — so a hand-edited `"max_crypto_short_correlated":
+    false`, which reads "off" to a human, would silently arm a cap that blocks
+    every major short. Non-finite/typo rejection is inherited from `_as_count`
+    (`int(float("inf"))` raises OverflowError, which the old bare `int()` call
+    site let escape `eval_all_gates`)."""
+    if isinstance(raw, bool):
+        return None
+    return _as_count(raw)
+
+
+def correlation_cap(ctx: GateContext, max_crypto_correlated: Any,
+                    max_crypto_short_correlated: Any = _CFG_ABSENT,
+                    short_shadow: bool = True) -> GateResult:
+    """Cap how many MAJOR-crypto positions we hold concurrently ON THE SAME
+    SIDE (majors are one macro trade). Scoped 2026-09-04: the cap constrains
+    adding ANOTHER major — a non-major candidate (ZEC, LIT, CASHCAT, ...) is not
+    correlated with the majors basket in _CRYPTO_COINS and must not be blocked
+    by it. Previously a full majors book rejected every new long regardless of
+    the candidate's own membership, which cost hours of trend entry on
+    uncorrelated names (replay: 12 solo-cap blocks in one evening session,
+    nearly all non-majors). That scoping carries to the short side verbatim.
+
+    SHORT SIDE (t_145c382f, CA-18): the cap used to be longs-only — `if
+    ctx.trade_side != "long": return {"pass": True}` — so nothing ever bounded
+    7-10 concurrent major SHORTS, which behave as one leveraged position and
+    get squeezed together (2026-11-29 13:09 nine shorts -30.34; 2026-11-25 17:23
+    seven shorts -28.41). `max_crypto_short_correlated` (owner bar starts at 3)
+    counts same-side majors from `ctx.current_positions` with the SAME
+    membership logic as longs; longs never count toward the short cap and vice
+    versa.
+
+    Fail direction (gate-knob-parsing contract):
+      * key ABSENT -> inert, no marker, byte-identical (deploy the code, arm the
+        accrual later with a config-only flip).
+      * SHADOW is the shipped posture: `max_crypto_short_correlated_shadow`
+        absent/true -> pass=True + `shadow_would_block` marker so the blocked
+        cohort accrues before anything binds; only an explicit false blocks.
+      * cap <= 0 is fail-CLOSED (checked before any other arm): a cap is a
+        restrictive knob, so 0 can never mean "unlimited".
+      * cap PRESENT but malformed (typo/null/NaN/Infinity/bool — `_as_cap`
+        refuses bools so `"max_crypto_short_correlated": false` cannot arm a
+        fail-closed 0 cap): never inert in the live posture — fail closed at 0 +
+        WARNING naming the key. In the SHADOW posture (an observation knob)
+        malformed = INERT + WARNING, because an accrual surface must not fire
+        off a garbage read.
+      * malformed `max_crypto_long_correlated` no longer raises out of the gate.
+        The old call site's bare `int(...)` raised past `eval_all_gates` (there
+        is no per-gate try) — `ValueError` for quoted forms, `OverflowError` for
+        the JSON-number/float form — and the measured landing is that ONE
+        candidate dropped (the lane path's per-spec try keeps the rest of the
+        scan going) plus a 500 on the HTTP path. It now falls back to the
+        documented default 2 + WARNING naming the key; that deliberately
+        LOOSENS against the old coercion of `true`->1 / `false`->0, at a state
+        the live config never reaches (live value is 2).
+    KNOWN BLAST RADIUS (pre-existing class, t_6808ac70): `config_store
+    .apply_seat_gate_bars` overlays a seat profile's `gate_bars` with no key
+    whitelist, so a seat can arm, loosen or malform EITHER cap per-seat. Same
+    unwhitelisted divergence `contention_floor`'s docstring already registers.
+    No contention-floor clamp here: unlike a dedicated clause book, this cap
+    only narrows one slice of the shared book, and the stale-flat/close-defer
+    supervision counts the WHOLE active book, so a short cap of 1-2 cannot
+    switch supervision off the way a sub-floor clause budget can.
+    """
+    side = ctx.trade_side
+    shadow = False
+    if side == "long":
+        cap = _as_cap(max_crypto_correlated)
+        if cap is None:
+            logger.warning(
+                f"[gate] max_crypto_long_correlated={max_crypto_correlated!r} is not a "
+                f"finite integer — falling back to the documented default 2 (fix the key)")
+            cap = 2
+    elif side == "short":
+        if max_crypto_short_correlated is _CFG_ABSENT:
+            return {"pass": True}
+        cap = _as_cap(max_crypto_short_correlated)
+        shadow = bool(short_shadow)
+        if cap is None:
+            if shadow:
+                logger.warning(
+                    f"[gate] max_crypto_short_correlated={max_crypto_short_correlated!r} is "
+                    f"not a finite integer — short correlation accrual INERT (fix the key)")
+                return {"pass": True}
+            logger.warning(
+                f"[gate] max_crypto_short_correlated={max_crypto_short_correlated!r} is not a "
+                f"finite integer and shadow is off — failing CLOSED (major shorts refused)")
+            cap = 0
+    else:
         return {"pass": True}
-    existing_crypto_long = sum(
+
+    held = sum(
         1 for p in ctx.current_positions
-        if p["coin"] in _CRYPTO_COINS and p["side"] == "long"
+        if p["coin"] in _CRYPTO_COINS and p["side"] == side
     )
-    if existing_crypto_long < max_crypto_correlated:
+    if held < cap:
         return {"pass": True}
     # Cap is reached; it only binds candidates that are themselves majors.
     if ctx.coin not in _CRYPTO_COINS:
         return {"pass": True}
-    return {"pass": False, "reason": f"crypto long correlation cap reached ({existing_crypto_long}/{max_crypto_correlated})"}
+    reason = f"crypto {side} correlation cap reached ({held}/{cap})"
+    if shadow:
+        # Accrual posture: structurally cannot block, and the cap/held ints ride
+        # the result so the cohort is countable without re-running the gate.
+        return {"pass": True, "reason": reason, "shadow_would_block": True,
+                "cap": int(cap), "held": int(held)}
+    return {"pass": False, "reason": reason}
 
 
 def equity_risk_cap(ctx: GateContext, max_total_notional_pct: float) -> GateResult:
@@ -3567,7 +3662,19 @@ def eval_all_gates(
     )
     results["no_pyramid"] = opposite_direction_guard(ctx)
     results["cooldown"] = cooldown_gate(ctx, last_trade_time, _cfg(effective_config, "cooldown_min", 60))
-    results["correlation"] = correlation_cap(ctx, int(_cfg(effective_config, "max_crypto_long_correlated", 2)))
+    # CA-18 (t_145c382f): the majors cap now covers the SHORT side too, SHADOW
+    # by default so the would-block cohort accrues before anything binds. Key
+    # ABSENT = inert (byte-identical); only `max_crypto_short_correlated`
+    # present arms it and only `max_crypto_short_correlated_shadow: false` makes
+    # it block. The numeric parse lives inside correlation_cap (one decision
+    # point): the bare int() here used to raise past eval_all_gates — which has
+    # no per-gate try — on a malformed/Infinity value.
+    results["correlation"] = correlation_cap(
+        ctx,
+        _cfg(effective_config, "max_crypto_long_correlated", 2),
+        max_crypto_short_correlated=_cfg(effective_config, "max_crypto_short_correlated", _CFG_ABSENT),
+        short_shadow=_as_shadow(_cfg(effective_config, "max_crypto_short_correlated_shadow", True)),
+    )
     results["equity_risk"] = equity_risk_cap(ctx, _cfg(effective_config, "max_total_notional_pct", 1.0))
     results["market_regime"] = market_regime_gate(
         ctx, _cfg(effective_config, "counter_regime_min_conf", 0.7),
