@@ -32,8 +32,13 @@ def _perc(**over):
     return p
 
 
-def _tf4(bull, e8=1.05, e21=1.0):
-    return {"ema8": e8, "ema21": e21, "ema8_above_ema21": bull}
+def _tf4(bull, e8=None, e21=1.0):
+    # PRODUCER shape (research._compute_indicators): NO ema8_above_ema21 key —
+    # that flag exists only in rendered state. Fixtures must match production.
+    if e8 is None:
+        e8 = 1.05 if bull else 0.95
+    return {"ema8": e8, "ema21": e21, "slope_up": bull, "rsi14": 64.5,
+            "atr14": 0.01, "adx14": 16.8, "last_close": 97.4, "last_time": 0}
 
 
 # ── qual predicate ────────────────────────────────────────────────────────
@@ -147,3 +152,75 @@ def test_observer_never_sees_guard(monkeypatch):
     # dv_observe path builds questions with the default signature only
     q = dv.build_questions(held=True, news_live=True)
     assert q["direction"]["criteria"]["short"] == dv.DIRECTION_QUESTION["criteria"]["short"]
+
+
+# ── audit fix round pins (deleg_51876656): producer-shape wiring, log count,
+#    finite dm, strict bool parse. Written RED first against 4d56ffd4. ──────
+
+def test_dm_nonfinite_inert():
+    assert dv.recovery_guard_eval(_perc(daily_move_pct=float("inf")), _tf4(True)) is False
+    assert dv.recovery_guard_eval(_perc(daily_move_pct=float("-inf")), _tf4(True)) is False
+    assert dv.recovery_guard_eval(_perc(daily_move_pct=float("nan")), _tf4(True)) is False
+
+def test_numeric_predicate_not_flag_truthiness():
+    # producer dict carries NO ema8_above_ema21; a stale flag must not drive it
+    assert dv.recovery_guard_eval(_perc(), {"ema8": 1.05, "ema21": 1.0,
+                                            "ema8_above_ema21": False}) is True
+    assert dv.recovery_guard_eval(_perc(), {"ema8": "bogus", "ema21": 1.0}) is False
+    assert dv.recovery_guard_eval(_perc(), {"ema8": None, "ema21": None}) is False
+
+
+def test_prodshape_qual_emits_through_verdict(monkeypatch):
+    box = _run(monkeypatch, _cfg(recovery_leg_guard=True), _perc(daily_move_pct=5.04), _tf4(True))
+    assert box["questions"]["direction"]["criteria"]["short"] == _EXPECT_RG
+
+def test_prodshape_bearish_inert_through_verdict(monkeypatch):
+    box = _run(monkeypatch, _cfg(recovery_leg_guard=True), _perc(daily_move_pct=5.04), _tf4(False))
+    assert box["questions"]["direction"]["criteria"]["short"] == \
+        dv.DIRECTION_QUESTION["criteria"]["short"]
+
+def test_log_exactly_one_per_qual(caplog, monkeypatch):
+    import logging
+    with caplog.at_level(logging.INFO, logger="hermes_trader.agents.decision_voice"):
+        _run(monkeypatch, _cfg(recovery_leg_guard=True), _perc(), _tf4(True))
+    assert sum(1 for r in caplog.records if "[rec-guard]" in r.getMessage()) == 1
+
+def test_log_zero_on_nonqual(caplog, monkeypatch):
+    import logging
+    with caplog.at_level(logging.INFO, logger="hermes_trader.agents.decision_voice"):
+        _run(monkeypatch, _cfg(recovery_leg_guard=True), _perc(), _tf4(False))
+    assert sum(1 for r in caplog.records if "[rec-guard]" in r.getMessage()) == 0
+
+
+def _knob_resolved(tmp_path, monkeypatch, value):
+    import hermes_trader.agents.config_store as config_store
+    cfg = tmp_path / "root.json"
+    cfg.write_text(json.dumps({"llm": {"primary_engine": {
+        "engine": "systemone", "model_profile": "rg"}}}))
+    models = tmp_path / "config-models"
+    models.mkdir(exist_ok=True)
+    (models / "rg.json").write_text(json.dumps(
+        {"model": "rg-1", "base_url": "http://x", "recovery_leg_guard": value}))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(models))
+    return dv.primary_engine_config().get("recovery_leg_guard")
+
+def test_knob_parse_off_matrix(tmp_path, monkeypatch):
+    for v in (False, None, "", 0.0, 0, [], {}, "no", "none", "false", "False", "0", "off", "OFF"):
+        assert _knob_resolved(tmp_path, monkeypatch, v) is False, repr(v)
+
+def test_knob_parse_on_matrix(tmp_path, monkeypatch):
+    for v in (True, "true", "True", "TRUE", "on", "ON", "1", 1):
+        assert _knob_resolved(tmp_path, monkeypatch, v) is True, repr(v)
+
+def test_knob_absent_defaults_off(tmp_path, monkeypatch):
+    import hermes_trader.agents.config_store as config_store
+    cfg = tmp_path / "root2.json"
+    cfg.write_text(json.dumps({"llm": {"primary_engine": {
+        "engine": "systemone", "model_profile": "rg"}}}))
+    models = tmp_path / "config-models"
+    models.mkdir()
+    (models / "rg.json").write_text(json.dumps({"model": "rg-1", "base_url": "http://x"}))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(cfg))
+    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(models))
+    assert dv.primary_engine_config().get("recovery_leg_guard") is False

@@ -78,6 +78,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -470,7 +471,13 @@ def primary_engine_config() -> Dict[str, Any]:
             # above EMA21 + 24h move >= +2%). Default OFF = questions
             # byte-identical on every row; hot per-seat rollback by
             # profile key, same pattern as momentum_doctrine.
-            "recovery_leg_guard": str(slot.get("recovery_leg_guard", False)).lower() not in ("false", "0", "off"),
+            # STRICT allowlist (audit deleg_51876656): deliberately NOT the
+            # momentum_doctrine `not in ("false","0","off")` shape — junk
+            # values (None/""/0.0/[]/{}/"no") would ARM an emission knob.
+            # Default OFF; arm only on true/1/on.
+            "recovery_leg_guard": (slot.get("recovery_leg_guard") is True
+                                   or str(slot.get("recovery_leg_guard", "")).strip().lower()
+                                   in ("true", "1", "on")),
             # Seat conf calibration scalar (B.46 gauntlet, 2026-10-16): the
             # conviction scale is MODEL-DEPENDENT — on byte-identical seat
             # prompts d3-flash's conf median is 0.50 vs d2's 0.79 (31% vs
@@ -1178,14 +1185,20 @@ def recovery_guard_eval(perception: Dict[str, Any],
     lags 12-24h, and the standing '1h bounce in a downtrend' doctrine then
     reads the recovery itself as the bounce. Malformed/absent fields ->
     False (no emission; questions byte-identical — the guard is protective
-    text, never a fail-closed bar)."""
+    text, never a fail-closed bar). Numeric predicate on ema8/ema21 via
+    _bool_above: the tf4h dict here is the PRODUCER shape from
+    research._compute_indicators, which carries NO ema8_above_ema21 flag
+    (that flag exists only in rendered state; audit deleg_51876656).
+    Non-finite daily_move_pct is a data gap -> inert, matching risk_gates
+    doctrine."""
     try:
-        if not bool(tf4h.get("ema8_above_ema21")):
+        if _bool_above(tf4h.get("ema8"), tf4h.get("ema21")) is not True:
             return False
         dm = perception.get("daily_move_pct")
         if dm is None:
             return False
-        return float(dm) >= RG_DAILY_MIN_PCT
+        v = float(dm)
+        return math.isfinite(v) and v >= RG_DAILY_MIN_PCT
     except (AttributeError, TypeError, ValueError):
         return False
 
@@ -1204,8 +1217,10 @@ def build_questions(held: bool, news_live: bool = False,
     byte-identical to the pre-F3 schema — the DV observer always passes
     None, so the shadow baseline never sees the edit.
     `recovery_guard` (t_4a4ccea1 B, qualified row only) appends the
-    recovery-leg clause to the SHORT criterion — composed AFTER doctrine,
-    so a doctrine-rewritten short criterion carries both texts. False is
+    recovery-leg clause to the SHORT criterion — composed AFTER doctrine
+    (synthetic composition pin only: momentum doctrine's short arm requires
+    EMA8 >=0.7% BELOW EMA21, mutually exclusive with guard qual; a doctrine
+    LONG + guard co-emission is the reachable combo), False is
     byte-identical (the DV observer never passes True; the guard exists
     only on the entry-primary path)."""
     direction = DIRECTION_QUESTION
