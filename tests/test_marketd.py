@@ -21,7 +21,7 @@ from hermes_trader import marketd as md
 from hermes_trader.agents import config_store
 from hermes_trader.client import candlestore as cs
 from hermes_trader.client import hl_client as hl
-from hermes_trader.client.rate_limit import TokenBucket
+from hermes_trader.client.rate_limit import TokenBucket, endpoint_weight
 
 MS5 = 300_000
 
@@ -775,3 +775,45 @@ def test_snapshot_cache_hit_never_charges_cap(client, env):
     r = client.post("/info", headers={"X-Consumer": "main"},
                     json={"type": "allMids"})
     assert r.status_code == 200  # cache hit, zero weight, not capped
+
+
+# --- pins closing the audit's mutation holes (deleg_eb751d8d, 2026-12-01) ---
+
+def test_consumer_cap_refuses_snapshot_upstream_fetch(client, env):
+    """Audit finding 1 (mutation a1 was GREEN): the cap must bind at the
+    SNAPSHOT/ACCOUNT upstream dispatch point too, not only candle/backfill.
+    A fresh-miss allMids fills the window; the next fresh-miss account fetch
+    (different cache key, so no hit can mask it) must 503 consumer_cap."""
+    w = endpoint_weight("allMids")
+    _set_md(env, {"fetch": True, "consumer_caps": {"snapc": w}})
+    r1 = client.post("/info", headers={"X-Consumer": "snapc"},
+                     json={"type": "allMids"})
+    assert r1.status_code == 200  # fills the window exactly
+    r2 = client.post("/info", headers={"X-Consumer": "snapc"},
+                     json={"type": "clearinghouseState", "user": "0xdeadbeef"})
+    assert r2.status_code == 503 and "consumer cap" in r2.text
+
+
+def test_default_cap_key_bounds_unnamed_consumers(client, env):
+    """Audit mutation e GREEN: docs advertise a "default" fallback cap —
+    an un-named label (e.g. a new research daemon) must still be bounded."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"default": 20}})
+    assert _candle_post(client, "BTC", "w6-research").status_code == 200
+    assert _candle_post(client, "ETH", "w6-research").status_code == 503
+    assert _candle_post(client, "SOL", "other").status_code == 200  # per-label
+
+
+def test_label_flood_evicts_expired_reservations(env, monkeypatch):
+    """Audit mutation d GREEN: header-supplied labels must not grow
+    _RESERVE without bound — when the guard fires, labels whose NEWEST
+    entry left the window are dropped, live ones kept."""
+    base = time.time()
+    _t = [0.0]
+    monkeypatch.setattr(md.time, "time", lambda: base + _t[0])
+    for i in range(130):  # flood past the 128-label guard, all in-window
+        md._cap_reserve(f"lbl{i}", "candleSnapshot", 20, {})
+    assert len(md._RESERVE) == 130
+    _t[0] = 61.0  # every flooded label is now fully expired
+    md._cap_reserve("fresh", "candleSnapshot", 20, {})
+    assert len(md._RESERVE) == 1  # the guard EVICTS, not just re-sums
+    assert md.cap_reserve_snapshot() == {"fresh": 20.0}
