@@ -87,6 +87,27 @@ def test_absent_short_key_is_inert_and_byte_identical():
     assert res == {"pass": True}, res  # no marker, no reason, nothing to grep
 
 
+# ── (a2) HELPER-DEFAULT half of the absent arm (audit round-2 P3): the pins
+#        above assert `== {"pass": True}`, which is why mutating the SIGNATURE
+#        default `max_crypto_short_correlated=_CFG_ABSENT` → `None` survived all
+#        47 pins: under the shadow posture "absent" reading as "malformed" is
+#        still structurally inert, only the WARNING gives it away — and with
+#        the sibling `shadow` false that same mutation arms fail-CLOSED cap 0. ─
+def test_helper_default_absent_cap_warns_nothing(caplog):
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.risk_gates"):
+        res = correlation_cap(_ctx(current_positions=list(_THREE_MAJOR_SHORTS)), 2)
+    assert res == {"pass": True}
+    bad = [r.getMessage() for r in caplog.records
+           if "max_crypto_short_correlated" in r.getMessage()]
+    assert not bad, bad  # absent must be silent, not the malformed arm's warning
+
+
+def test_helper_default_absent_cap_stays_inert_even_when_shadow_off():
+    res = correlation_cap(_ctx(current_positions=list(_THREE_MAJOR_SHORTS)), 2,
+                          short_shadow=False)
+    assert res == {"pass": True}, res
+
+
 # ── (b) the 2026-09-04 scoping carry: only MAJOR candidates are capped ───────
 def test_non_major_short_candidate_never_capped():
     for coin in ("ZEC", "LIT", "CASHCAT", "AZTEC", "ENA", "WLD"):
