@@ -316,3 +316,56 @@ def test_structure_below_ceiling_admits(monkeypatch, caplog):
             _analysis(), _cfg_ceiling("live"))
     assert got == ""
     assert "SHORT-TAPE-STRUCTURE] ADMIT" in caplog.text
+
+
+# ── review follow-up pins (deleg_c4f2c272 F1/F2/F3, 2026-12-01) ───────────
+
+def test_structure_ceiling_equal_admits(monkeypatch, caplog):
+    # M2 kill: boundary is strict on the executor copy too
+    _stubs6(monkeypatch, -1.8, 2.0, _hist(FRESH))
+    with caplog.at_level("INFO"):
+        got = executor._runner_entry_block_reason(
+            _analysis(), _cfg_ceiling("live"))
+    assert got == ""
+    assert "RECOVERY" not in caplog.text
+    assert "SHORT-TAPE-STRUCTURE] ADMIT" in caplog.text
+
+
+def test_structure_bool_or_nonfinite_ceiling_inert(monkeypatch, caplog):
+    # M4 kill: bool True must not float-cast to a 1.0 ceiling here either
+    for bad in (True, False, "Infinity", "1e999"):
+        _stubs6(monkeypatch, -1.8, 3.6, _hist(FRESH))
+        with caplog.at_level("WARNING"):
+            got = executor._runner_entry_block_reason(
+                _analysis(), _cfg_ceiling("live", ceiling=bad))
+        assert got == "", f"bad ceiling {bad!r} armed the skip"
+        assert "RECOVERY" not in caplog.text
+
+
+def test_state_admit_site_drift_prestamped_still_reads_net6h(monkeypatch,
+                                                             caplog):
+    # F2: if an upstream producer ever pre-stamps btc_drift_24h, the
+    # ceiling injection must still run (the two conf gates may not
+    # disagree on the ceiling).
+    caplog.set_level(logging.INFO, logger="hermes_trader.agents.executor")
+    _stub_executor_profile(monkeypatch, _clause())
+    _stub_executor_tape(monkeypatch)  # drift -1.5, net6h +3.6
+    reason = executor._runner_entry_block_reason(
+        _short_a(btc_drift_24h=-1.5), _gate())
+    assert reason == "runner_gate_blocked (confidence 0.47 < 0.65)"
+    assert "RECOVERY-SKIP" in caplog.text
+
+
+def test_classic_gate_site_bool_leg_read_inert(monkeypatch, caplog):
+    # F3: a bool net6h at the classic site must not float-cast to 1.0 and
+    # trip a +0.5 ceiling; inert (admit) is the observation polarity.
+    caplog.set_level(logging.INFO, logger="hermes_trader.agents.risk_gates")
+    monkeypatch.setattr(
+        risk_gates, "read_model_profile_for_model",
+        lambda name: {"state_admission": _clause(ceiling=0.5)})
+    monkeypatch.setattr(market_regime, "btc_tape_activity",
+                        lambda *a, **k: {"vol": 2.9, "drift": -1.5,
+                                         "net6h": True})
+    res = risk_gates._state_conf_admission(
+        _ctx(), _CFG, risk_gates.confidence_gate(_ctx(), 0.65), 0.65)
+    assert res.get("pass") and res.get("via") == "state_admission"

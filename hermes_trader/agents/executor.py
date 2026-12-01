@@ -3826,6 +3826,19 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                         _n6 = _sd_finite(_tt["net6h"])
                         if _n6 is not None:
                             _ca["btc_net_6h"] = _n6
+                elif _ca.get("btc_net_6h") is None:
+                    # Review F2 (2026-12-01): if an upstream producer ever
+                    # pre-stamps the drift read, the ceiling must NOT go
+                    # silently inert here while the classic gate (which
+                    # fetches its own tape read) stays live — the two conf
+                    # gates would disagree. Reader is TTL-cached; branch
+                    # never taken by production today (no producer
+                    # pre-stamps btc_drift_24h).
+                    _tt = _late_chase_tape_read()
+                    if _tt and _tt.get("net6h") is not None:
+                        _n6 = _sd_finite(_tt["net6h"])
+                        if _n6 is not None:
+                            _ca["btc_net_6h"] = _n6
                 if isinstance(_clause, dict) and isinstance(
                         _clause.get("short"), dict) and isinstance(
                         _clause["short"].get("quality"), dict):

@@ -1100,7 +1100,10 @@ def _state_conf_admission(ctx: GateContext, cfg: Dict[str, Any],
         _sa_drift = None  # malformed producer -> inert (review fix 2026-10-31)
     try:
         _sa_net6h = (float(_tt["net6h"])
-                     if _tt and _tt.get("net6h") is not None else None)
+                     if _tt and _tt.get("net6h") is not None
+                     and not isinstance(_tt["net6h"], bool)
+                     else None)  # bool guard per review F3: True must never
+                                 # float-cast to a 1.0-ish leg reading
     except (TypeError, ValueError):
         _sa_net6h = None  # malformed producer -> ceiling inert
     _sa = {
