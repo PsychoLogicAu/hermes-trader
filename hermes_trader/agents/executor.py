@@ -3819,6 +3819,13 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                     _tt = _late_chase_tape_read()
                     if _tt and _tt.get("drift") is not None:
                         _ca["btc_drift_24h"] = float(_tt["drift"])
+                    if _tt and _tt.get("net6h") is not None:
+                        # Recovery-ceiling input (t_4a4ccea1): same cached
+                        # read, zero extra fetch. Non-finite -> key stays
+                        # absent -> ceiling inert.
+                        _n6 = _sd_finite(_tt["net6h"])
+                        if _n6 is not None:
+                            _ca["btc_net_6h"] = _n6
                 if isinstance(_clause, dict) and isinstance(
                         _clause.get("short"), dict) and isinstance(
                         _clause["short"].get("quality"), dict):
@@ -4046,7 +4053,43 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                                     f"min old — squeeze, not follow-through"
                                     + ("" if _sd_mode == "live"
                                        else " — admit still granted (shadow lever)"))
-                            if not (_sd_veto is not None and _sd_mode == "live"):
+                            # Recovery ceiling (t_4a4ccea1, 2026-12-01 owner
+                            # GO): same guard as the state_admission clause,
+                            # applied to this arm-admit. The band + crossing
+                            # clocks read the LAGGING trail-24h line; a
+                            # V-bottom keeps drift in-band while the 6h leg
+                            # has already turned up (measured 11-30/12-01:
+                            # admits at drift -0.1..-0.7% with net6h
+                            # +2.5..+3.6%). Key lives in the SHARED band
+                            # block (tape_recovery_short_veto_gate) — one
+                            # clock family, no knob misalignment; the veto
+                            # itself ignores this key. Strictly-above trips
+                            # (equal passes). Bool/malformed/non-finite or
+                            # missing net6h read = inert (a protective skip
+                            # never fires off a gap). Follows the clause's
+                            # own tri-state mode: live = no admit (standard
+                            # structure block applies), shadow = WOULD-SKIP
+                            # accrual, admit stands. Rollback = delete key.
+                            _rc = None if isinstance(
+                                _tsv.get("net6h_recovery_max_pct"), bool) \
+                                else _sd_finite(_tsv.get("net6h_recovery_max_pct"))
+                            _rc_leg = (_sd_finite(_ts_tt.get("net6h"))
+                                       if isinstance(_ts_tt, dict) else None)
+                            _rc_trip = (_rc is not None and _rc_leg is not None
+                                        and _rc_leg > _rc)
+                            if _rc_trip:
+                                logger.warning(
+                                    f"[gate][SHORT-TAPE-STRUCTURE][RECOVERY]"
+                                    f"{'' if _ts_mode == 'live' else '[SHADOW]'} "
+                                    f"{'SKIP' if _ts_mode == 'live' else 'WOULD SKIP'} "
+                                    f"{coin} SHORT score={score:.0f}: BTC 6h net "
+                                    f"{_rc_leg:+.2f}% > recovery ceiling "
+                                    f"{_rc:+.2f}% — 24h anchor lags the local "
+                                    f"recovery, not follow-through"
+                                    + ("" if _ts_mode == "live"
+                                       else " — admit still granted (shadow lever)"))
+                            if not (_sd_veto is not None and _sd_mode == "live") \
+                                    and not (_rc_trip and _ts_mode == "live"):
                                 _ts_detail = (
                                     f"{coin} SHORT score={score:.0f}, "
                                     f"slow={slow_count}: BTC trail-24h drift "
