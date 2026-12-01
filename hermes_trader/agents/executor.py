@@ -2036,6 +2036,23 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             f"{analysis.get('composite_score', 0):.1f}): {_mtlv.get('reason')} — "
             f"NOT blocking (shadow mode)")
 
+    # Short-side majors concurrency cap (t_145c382f, CA-18): the correlation
+    # cap used to be longs-only, so nothing bounded 7-10 concurrent major
+    # SHORTS — one leveraged position squeezed together. SHADOW accrual line so
+    # the blocked cohort is countable from day one (grep this tag); the reason
+    # carries the same-side majors occupancy (held/cap), so the offline
+    # counterfactual needs no re-run of the gate. At
+    # `max_crypto_short_correlated_shadow: false` the gate blocks instead and
+    # the same reason string appears in the block_reasons line, never here.
+    _scc = gate_output["results"].get("correlation") or {}
+    if _scc.get("shadow_would_block"):
+        logger.warning(
+            f"[gate][SHORT-CORRELATION][SHADOW] WOULD HAVE BLOCKED "
+            f"{analysis['coin']} {trade_side.upper()} "
+            f"(conf {analysis['confidence']:.2f}, composite "
+            f"{analysis.get('composite_score', 0):.1f}): {_scc.get('reason')} — "
+            f"NOT blocking (shadow mode)")
+
     # Signed over-extension accrual (t_f0c07370, 2026-11-20): the entry is
     # already >=10% along in trade direction and the primary's own conviction
     # is above the bar — the mirror's most negative cell (-37.03 BN2, 51 stops)

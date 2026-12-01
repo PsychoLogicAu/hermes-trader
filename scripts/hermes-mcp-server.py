@@ -206,6 +206,8 @@ TOOLS = [
                 "min_market_volume_usd": {"type": "number"},
                 "min_short_volume_usd": {"type": "number", "description": "Extra 24h-volume floor for shorts (squeeze risk)."},
                 "max_crypto_long_correlated": {"type": "number", "description": "Cap on simultaneous correlated crypto positions."},
+                "max_crypto_short_correlated": {"type": "number", "description": "Cap on simultaneous MAJOR-coin SHORTS (t_145c382f; majors are one macro trade on the short side too). Absent = inert; 0 = refuse every major short."},
+                "max_crypto_short_correlated_shadow": {"type": "boolean", "description": "Shadow posture for the short correlation cap (default true = log WOULD-BLOCK only; false = actually block)."},
                 "cooldown_min": {"type": "number"},
                 # ── Lists ────────────────────────────────────────────────
                 "coin_allowlist": {"type": "array", "items": {"type": "string"}},
@@ -944,6 +946,7 @@ def handle_config(params: Dict[str, Any]) -> str:
         "trend_surface_enabled", "whale_scan_bypass", "whale_force_execute",
         "composite_force_execute", "breakout_force_execute",
         "min_market_volume_usd", "min_short_volume_usd", "max_crypto_long_correlated",
+        "max_crypto_short_correlated", "max_crypto_short_correlated_shadow",
         "cooldown_min", "coin_allowlist", "coin_blocklist",
     ]
     for key in _DIRECT_KEYS:
