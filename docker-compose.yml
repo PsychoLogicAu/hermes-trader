@@ -77,6 +77,12 @@ services:
       # via marketd per-consumer caps (option B, t_29ed57ad lineage) — a
       # live-system change, never by raising this back unilaterally.
       - HERMES_SCAN_INTERVAL=600
+      # Watchdog heartbeat only advances at cycle START (scripts/trading_loop.py:139-174).
+      # With sleep=600 the gap between heartbeats is interval+scan ~= 610-640s, so the
+      # default 600s threshold fires false HUNG re-execs every ~20min (measured
+      # 2026-12-01: RestartCount churn 22:58/23:18/23:41... 9 re-execs in 3h). Live never
+      # hits this (60s sleep). Threshold must exceed sleep+scan with margin.
+      - HERMES_WATCHDOG_TIMEOUT_S=1200
       # Structured execute/pass rows (session_log.py) default to the
       # container layer = lost on recreate; for shadow that row set IS the
       # deliverable (audit deleg_32900028 finding 2) -> its own log mount.
