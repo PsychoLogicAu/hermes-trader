@@ -782,6 +782,12 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
               Absent sub-block = byte-identical pre-filter behavior; a
               leg whose key is set but whose read is missing SKIPs
               (refuse-only: quality can never rescue).
+              Optional ``net6h_recovery_max_pct`` (t_4a4ccea1, 2026-12-01):
+              recovery ceiling on the injected ``btc_net_6h`` read — the
+              band/arm clocks lag a V-bottom recovery, so once the 6h leg
+              has climbed strictly above the ceiling the rescue is refused
+              (RECOVERY-SKIP). Key absent / read missing / malformed =
+              inert (byte-identical prior behavior).
 
     ``btc_drift_24h`` (%, lookback — the SAME cached 5m-candle BTC read the
     quiet_tape gate consumes) is injected by the CALLERS: the executor
@@ -925,6 +931,31 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                                    f"deep clock {_tapecfg.get('deep_arm_clock_h', 48):g}h, "
                                    f"shallow clock {_tapecfg.get('shallow_arm_clock_h', 12):g}h)"
                                    + _st), shadow
+            # Recovery ceiling (t_4a4ccea1, 2026-12-01 owner GO): the
+            # trail-24h drift is an ANCHOR comparison — after a V-bottom
+            # the anchor lags negative for up to a day while the 6h leg
+            # has already turned up. Band membership AND the crossing
+            # clocks both read that lagging line, so the crash-aftermath
+            # rescue keeps firing into the local recovery (measured
+            # 11-30/12-01: band admits at drift -0.1..-0.7% while BTC
+            # net6h ran +2.5..+3.6%, coin 24h moves +0.6..+15.7%). The
+            # ceiling refuses the rescue once BTC's 6h net has climbed
+            # strictly ABOVE ``net6h_recovery_max_pct`` (equal passes —
+            # same boundary convention as tape_eval.depth_exceeded).
+            # Key absent = byte-identical prior behavior. Malformed /
+            # bool / non-finite value or missing net6h read = INERT:
+            # a protective refusal never fires off a data gap
+            # (gate-knob §5 observation polarity); rollback = delete
+            # the key (hot, profile file, no restart).
+            _rec = None if isinstance(sub.get("net6h_recovery_max_pct"), bool) \
+                else _as_finite_float(sub.get("net6h_recovery_max_pct"))
+            if _rec is not None:
+                _leg = _as_finite_float(analysis.get("btc_net_6h"))
+                if _leg is not None and _leg > _rec:
+                    return False, (f"RECOVERY-SKIP: BTC 6h net {_leg:+.2f}% > "
+                                   f"recovery ceiling {_rec:+.2f}% (24h anchor "
+                                   f"lags the local recovery; conf "
+                                   f"{conf:.2f})" + _st), shadow
             # Quality gate (t_860f95f8, 2026-10-29): on band-days the short
             # population oversupplies the book ~7:1 and the binding
             # constraint is candidate QUALITY, not slots. Crash-episode
@@ -1067,12 +1098,21 @@ def _state_conf_admission(ctx: GateContext, cfg: Dict[str, Any],
                      if _tt and _tt.get("drift") is not None else None)
     except (TypeError, ValueError):
         _sa_drift = None  # malformed producer -> inert (review fix 2026-10-31)
+    try:
+        _sa_net6h = (float(_tt["net6h"])
+                     if _tt and _tt.get("net6h") is not None
+                     and not isinstance(_tt["net6h"], bool)
+                     else None)  # bool guard per review F3: True must never
+                                 # float-cast to a 1.0-ish leg reading
+    except (TypeError, ValueError):
+        _sa_net6h = None  # malformed producer -> ceiling inert
     _sa = {
         "side": getattr(ctx, "trade_side", ""),
         "confidence": getattr(ctx, "confidence", 0) or 0,
         "daily_move_pct": getattr(ctx, "daily_move_pct", None),
         "daily_mover_fired": getattr(ctx, "daily_mover_fired", False),
         "btc_drift_24h": _sa_drift,
+        "btc_net_6h": _sa_net6h,
     }
     if isinstance(clause.get("short"), dict) and isinstance(
             clause["short"].get("quality"), dict):
