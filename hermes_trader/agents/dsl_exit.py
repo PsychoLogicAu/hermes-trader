@@ -33,7 +33,7 @@ import os
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,62 @@ class ExitPolicy:
     # grace is the belt-and-suspenders net for any other sub-first-tier
     # noise exit in the first seconds. 0 = off.
     floor_exit_grace_sec: float = 0.0
+
+
+def dsl_spot_cap(pol: ExitPolicy, entry_atr_pct: float = 0.0) -> Tuple[float, bool]:
+    """The Phase-1 max-loss cap in SPOT % terms, BEFORE the leverage-aware ROE cap.
+
+    Returns `(cap, atr_scaled)`: the ATR-scaled cap when `atr_stop` is enabled AND
+    this position captured an entry ATR (clamped to floor/ceiling so an ATR spike at
+    entry cannot set an unbounded stop), otherwise the fixed `max_loss_pct`.
+    `atr_scaled` is what the caller's log line marks `[atr]`.
+
+    Split out (board t_fd8e13ed) because the level has a SECOND consumer now: the
+    executor rests the only exchange-side stop here, so the exchange-side and
+    loop-side stops must be the same number by construction, not by copy-paste.
+    """
+    if pol.atr_stop_enabled and entry_atr_pct > 0:
+        return (min(max(float(entry_atr_pct) * float(pol.atr_stop_mult),
+                        float(pol.atr_stop_floor_pct)),
+                    float(pol.atr_stop_ceiling_pct)), True)
+    return float(pol.max_loss_pct), False
+
+
+def effective_max_loss_spot_pct(pol: ExitPolicy, leverage: int,
+                                entry_atr_pct: float = 0.0) -> float:
+    """The effective DSL hard stop in SPOT %: the spot cap and the ROE/margin cap
+    combine as `min(spot_cap, max_loss_roe_pct / leverage)` — whichever fires first.
+
+    Single source of truth for "where is the stop for THIS position". Consumers:
+    DSLTracker.check (the loop-side stop) and the executor's server-side backup SL
+    (board t_fd8e13ed). Pinned by tests/test_backup_sl_dsl_level.py against the
+    level the tracker actually fires at, so the two can never drift apart silently.
+    """
+    cap, _ = dsl_spot_cap(pol, entry_atr_pct)
+    lev = max(1, int(leverage) or 1)
+    return float(min(cap, float(pol.max_loss_roe_pct) / lev))
+
+
+def effective_max_loss_from_config(dsl_cfg: Dict[str, Any] | None, leverage: int,
+                                   entry_atr_pct: float = 0.0) -> float:
+    """Same maths read straight from the `.agent-config.json` dsl_exit block, with
+    the ExitPolicy class defaults for absent keys.
+
+    For call sites that run BEFORE an ExitPolicy object exists — the pre-sizing
+    liquidation-reachability clamp (executor). Key names mirror `_policy_from_config`
+    (the atr_stop sub-block uses `enabled`/`atr_mult`/`floor_pct`/`ceiling_pct`).
+    """
+    atr_cfg = (dsl_cfg or {}).get("atr_stop", {}) or {}
+    return effective_max_loss_spot_pct(
+        ExitPolicy(
+            max_loss_pct=float((dsl_cfg or {}).get("max_loss_pct", ExitPolicy.max_loss_pct)),
+            max_loss_roe_pct=float((dsl_cfg or {}).get("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct)),
+            atr_stop_enabled=bool(atr_cfg.get("enabled", False)),
+            atr_stop_mult=float(atr_cfg.get("atr_mult", ExitPolicy.atr_stop_mult)),
+            atr_stop_floor_pct=float(atr_cfg.get("floor_pct", ExitPolicy.atr_stop_floor_pct)),
+            atr_stop_ceiling_pct=float(atr_cfg.get("ceiling_pct", ExitPolicy.atr_stop_ceiling_pct)),
+        ),
+        leverage, entry_atr_pct)
 
 
 class DSLTracker:
@@ -341,11 +397,10 @@ class DSLTracker:
         # ATR-scaled stop: replaces the fixed spot cap when enabled AND this
         # tracker captured an ATR at registration; clamped so an ATR spike at
         # entry can't set an unbounded stop. ROE cap still applies after.
-        spot_cap = pol.max_loss_pct
-        if pol.atr_stop_enabled and self.entry_atr_pct > 0:
-            spot_cap = min(max(self.entry_atr_pct * pol.atr_stop_mult,
-                               pol.atr_stop_floor_pct),
-                           pol.atr_stop_ceiling_pct)
+        # The maths moved into dsl_spot_cap()/effective_max_loss_spot_pct() because
+        # the executor now rests the ONLY exchange-side stop at this same level
+        # (board t_fd8e13ed) — loop-side and exchange-side stop must be one number.
+        spot_cap, _ = dsl_spot_cap(pol, self.entry_atr_pct)
         effective_max_loss = min(spot_cap, pol.max_loss_roe_pct / lev)
         # Reason string surfaces both inputs so it's obvious post-hoc
         # which cap was binding for a given exit.

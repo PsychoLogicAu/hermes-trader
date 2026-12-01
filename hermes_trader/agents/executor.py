@@ -37,6 +37,8 @@ from hermes_trader.agents.dsl_exit import (
     active_position_coins,
     check_all_positions,
     deregister_position,
+    effective_max_loss_from_config,
+    effective_max_loss_spot_pct,
     register_position,
 )
 from hermes_trader.agents.memory import memory
@@ -147,7 +149,10 @@ def liq_safe_leverage(leverage: int, stop_frac: float, coin_max_leverage: int,
                       liq_safety_frac: float = _DEFAULT_LIQ_SAFETY_FRAC) -> int:
     """Highest leverage <= `leverage` whose maintenance-aware liquidation
     distance still clears a server-side stop of width `stop_frac` (fraction of
-    entry price, e.g. the 1.5x-ATR backup SL).
+    entry price). CA-12 (t_fd8e13ed) changed what that stop IS: the resting SL is
+    now the DSL effective stop (min(spot cap, ROE cap / leverage)) rather than
+    `sl_atr_mult x ATR`, and the caller passes max(ATR frac, DSL frac) so the bound
+    clears whichever level placement could actually rest.
 
     `1/lev` OVERSTATES the isolated liq distance: maintenance margin eats into
     it, so the real liq move is `1/lev - maint`, `maint = 1/(2 * coin_max_lev)`.
@@ -615,7 +620,9 @@ def _attach_llm_context_to_result(result: Dict[str, Any], analysis: Dict[str, An
 def build_open_config_snapshot(regime: str, exit_policy_label: str,
                                sl_atr_mult: float, tp_atr_mult: float,
                                lane: str | None = None,
-                               path: Dict[str, str] | None = None) -> Dict[str, Any]:
+                               path: Dict[str, str] | None = None,
+                               sl_basis: str | None = None,
+                               sl_stop_pct: float | None = None) -> Dict[str, Any]:
     """Build the OPEN-row config snapshot for the append-only ledger.
 
     Cooldown windows are read FRESH from .agent-config.json (not a cached
@@ -628,6 +635,13 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
     aligned-short experiment on board t_2e23804b — is identifiable in the
     ledger years later, and it is what ledger.count_open_with_lane() reads to
     prove a lane's live slot occupancy after a container recreate.
+
+    `sl_basis`/`sl_stop_pct` (board t_fd8e13ed, CA-12) follow the same
+    only-when-set convention: which knob priced the resting exchange stop
+    ("dsl_stop" | "atr") and how wide that stop is in SPOT %. The 2026-11 exit
+    study had to reconstruct the trigger level from `sl_atr_mult` and the
+    candle ATR after the fact; from now on the row states it. `sl_atr_mult`
+    stays as-is for back-compat with every existing reader.
     """
     _live = read_agent_config()
     snap = {
@@ -642,6 +656,10 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
         snap["lane"] = str(lane)
     if path:
         snap["path"] = dict(path)
+    if sl_basis:
+        snap["sl_basis"] = str(sl_basis)
+    if sl_stop_pct is not None:
+        snap["sl_stop_pct"] = round(float(sl_stop_pct), 4)
     return snap
 
 
@@ -683,6 +701,225 @@ def _override_conf_floor(config: Dict[str, Any], primary_model: str) -> Tuple[fl
         config, "long", primary_model,
         general_key="min_ai_confidence", default_general=0.70)
     return floor, src
+
+
+def sl_basis_norm(raw: Any) -> str:
+    """Single normalisation of the CA-12 rollback knob (t_fd8e13ed).
+
+    'atr' (any case/padding) = the legacy 1.5 x ATR placement; anything else —
+    missing, empty, garbage — = the new 'dsl_stop' default, the fail-safe direction
+    (knob fail-open lesson, t_34a98182). Placement, ledger snapshot and liquidation
+    bound all normalise through here so they cannot disagree (review F3).
+    """
+    b = str(raw if raw is not None else "dsl_stop").strip().lower()
+    return "atr" if b == "atr" else "dsl_stop"
+
+
+def backup_sl_level(basis: Any, dsl_pct: float, atr: float, sl_atr_mult: float,
+                    entry_px: float) -> Tuple[str, float]:
+    """(basis_used, distance_as_fraction_of_entry) for the resting trigger.
+
+    ONE decision shared by the placement, the ledger snapshot and the pre-sizing
+    liquidation bound, so no consumer can describe a level the others didn't use
+    (review F3/m7). The legacy mult x ATR level is used when the knob says 'atr'
+    (deliberate rollback) or when the DSL pct is unusable but an ATR exists
+    ('atr_fallback' — flags a config/exposure disagreement, not an operator choice).
+    """
+    if sl_basis_norm(basis) != "atr" and math.isfinite(dsl_pct) and dsl_pct > 0 \
+            and entry_px > 0:
+        return "dsl_stop", dsl_pct / 100.0
+    if atr > 0 and entry_px > 0:
+        return ("atr" if sl_basis_norm(basis) == "atr" else "atr_fallback"), \
+            (atr * sl_atr_mult) / entry_px
+    return "", 0.0
+
+
+def backup_sl_planned_pct(config: Dict[str, Any], policy: ExitPolicy, leverage: int,
+                          atr: float, entry_px: float,
+                          sl_atr_mult: float) -> Tuple[str, float]:
+    """(basis_used, stop_pct) that `place_backup_stop` WILL rest for this order.
+
+    Review F3/m7: the OPEN snapshot used to carry the DSL pct even when the knob said
+    'atr' (a row labelled basis 'atr' holding the WRONG width — 5.0 recorded against
+    the 3.0 actually rested) and echoed a malformed knob string while the placement
+    used dsl_stop. This calls the SAME decision function the placement calls, reading
+    the SAME ExitPolicy, so the row cannot describe a level that was never rested.
+    """
+    dsl_pct = float(effective_max_loss_spot_pct(policy, leverage,
+                                                (atr / entry_px * 100.0) if entry_px > 0 else 0.0)
+                    or 0.0)
+    basis_used, frac = backup_sl_level(config.get("backup_sl_basis"), dsl_pct,
+                                       atr, sl_atr_mult, entry_px)
+    return basis_used, round(frac * 100.0, 4)
+
+
+def backup_sl_liq_bound(config: Dict[str, Any], leverage: int, atr_frac: float,
+                        entry_atr_pct: float) -> float:
+    """Fraction of entry that the resting SL will actually cover AT THIS LEVERAGE.
+
+    CA-12 changed what the stop IS, so the pre-sizing liquidation bound follows the
+    knob: 'atr' = the legacy ATR fraction exactly; otherwise the DSL effective stop,
+    max()'d with the ATR fraction so the guarantee also covers the placement's
+    atr_fallback path (mutation m6: dropping that max() silently loosens the bound
+    for the ~43% of entries whose ATR bracket was tighter than the DSL stop).
+    """
+    if sl_basis_norm(config.get("backup_sl_basis")) == "atr":
+        return float(atr_frac or 0.0)
+    dsl = float(effective_max_loss_from_config(
+        config.get("dsl_exit", {}), leverage, entry_atr_pct) or 0.0)
+    return max(float(atr_frac or 0.0), dsl / 100.0)
+
+
+def _liq_bound_leverage(config: Dict[str, Any], leverage: int, atr_frac: float,
+                        entry_atr_pct: float, max_lev: int,
+                        safety: float) -> Tuple[int, float]:
+    """Leverage cap + the stop width guaranteed at it, iterated to a fixed point.
+
+    Review F5: the ROE term of the stop is `max_loss_roe_pct / leverage`, so capping
+    leverage DOWN makes the level that gets rested WIDER, which in turn raises the
+    liquidation distance it must clear. Deriving the bound only at the requested
+    leverage can leave the actual level outside the guarantee (the live 5.0% / 5x
+    config is not affected today; the shape was still wrong). Monotone downward, so
+    it terminates.
+    """
+    lev = int(leverage)
+    bound = 0.0
+    for _ in range(24):
+        bound = backup_sl_liq_bound(config, lev, atr_frac, entry_atr_pct)
+        nxt = liq_safe_leverage(lev, bound, max_lev, safety)
+        if nxt >= lev:
+            break
+        lev = nxt
+    return lev, bound
+
+
+def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px: float,
+                      atr: float, sl_atr_mult: float, policy: ExitPolicy, leverage: int,
+                      entry_atr_pct: float, basis: str | None = "dsl_stop",
+                      close_fn=None) -> Dict[str, Any]:
+    """Place the ONLY exchange-side stop for a fresh entry — fail CLOSED on failure.
+
+    Two board cards land in this one function (t_fd8e13ed CA-12, t_a2fe0a02 CA-02).
+
+    1. LEVEL. The resting trigger used to sit at `sl_atr_mult x 4h ATR` — a level the
+       DSL itself never enforces, and it leaked in BOTH directions. Measured on our
+       own ledger (trader-logs/trades.jsonl, 2026-11-01..12-01, 221 closes, net
+       -$51.49): 21 of 22 `exchange_close` fills fired INSIDE the configured 5% DSL
+       stop (spot -3.59% .. -4.71%) for **-$59.92** — the ATR bracket stopped out
+       trades the DSL would have let ride — while 8 of 10 `max_loss` closes OVERSHOT
+       -5.1% (worst -5.7035%) because between the 15s polls nothing enforced the DSL
+       level. The trigger is now priced from the SAME policy object the DSL tracker
+       is registered with moments later:
+       `dsl_exit.effective_max_loss_spot_pct(policy, leverage, entry_atr_pct)` =
+       min(spot cap, max_loss_roe_pct / leverage), ATR-scaled only when
+       dsl_exit.atr_stop is on. One number, two enforcement layers; the dsl_exit
+       helper is pinned against the level the tracker actually fires at.
+    2. FAIL CLOSED. A trigger that failed twice used to log an error and book the
+       entry anyway (grep of the old 'HAS NO SERVER-SIDE STOP' error across
+       trader-logs* = 0 hits — a latent hole, never a measured loss). Now: one retry,
+       then a reduce-only flatten through `close_position_market`, which books the
+       ledger CLOSE so the OPEN row can't become a reconcile ghost (t_4157c152 /
+       t_686b176d class). If even the flatten fails it stays CRITICAL: position live
+       with loop-only protection. `sl_missing` remains on the result either way.
+
+    `basis` (config key `backup_sl_basis`) is the hot-config rollback lever:
+    "dsl_stop" (default) or "atr" restores the legacy 1.5x-ATR placement without an
+    image rollback. Any other/missing value keeps the NEW default — a malformed knob
+    value must never arm the legacy bracket by accident (knob fail-open lesson,
+    t_34a98182).
+
+    Placement is not gated on `atr > 0` here: the DSL level needs no ATR, so the
+    level resolution never depends on candle history surviving to this line. (An
+    ATR-less entry is already refused further upstream at the `no_atr_no_stop` check
+    before the entry order is placed — pinned in tests/test_backup_sl_dsl_level.py.)
+    The legacy ATR price is used only as an explicit fallback when the DSL level is
+    unusable (<=0 / non-finite) and an ATR exists.
+
+    Returns {"ok", "sl_px", "sl_pct", "sl_basis", "sl_missing", "auto_closed",
+    "position_still_open", "flatten_attempted", "error", "close_result"} — never raises.
+    """
+    out: Dict[str, Any] = {"ok": False, "sl_px": 0.0, "sl_pct": 0.0,
+                           "sl_basis": sl_basis_norm(basis), "sl_missing": False,
+                           "auto_closed": False, "position_still_open": False,
+                           "flatten_attempted": False}
+    dsl_pct = 0.0
+    try:
+        dsl_pct = float(effective_max_loss_spot_pct(policy, leverage, entry_atr_pct))
+    except Exception as _se:
+        logger.warning(f"[executor] backup SL: effective stop unresolved for {coin}: {_se}")
+    if not math.isfinite(dsl_pct) or dsl_pct <= 0:
+        dsl_pct = 0.0
+
+    def _fail_closed(reason: str) -> Dict[str, Any]:
+        """CA-02 core, shared by BOTH ways this path can end with no resting stop
+        (a rejected placement, and review F1's unresolvable level): flatten, cancel,
+        and report truthfully whether the book is provably clear."""
+        out["sl_missing"] = True
+        out["error"] = reason
+        out["flatten_attempted"] = True
+        flatten = close_fn or close_position_market
+        close_res = flatten(coin, exit_reason="backup_sl_unplaced_fail_closed") or {}
+        if not close_res.get("ok"):
+            time.sleep(2)
+            close_res = flatten(coin, exit_reason="backup_sl_unplaced_fail_closed") or {}
+        out["close_result"] = close_res
+        # Review F2: close_position_market returns ok:True WITH a noop when its
+        # reduce-only close matched nothing and the position is still open
+        # ('no_fill_position_still_open', 'no_fill_postread_failed' — executor
+        # ~4900, where it deliberately keeps tracker + bracket and books nothing).
+        # ok alone therefore does NOT prove the book is clear. The other noop family
+        # (already_flat*, zero_szi, duplicate_close_recent) does mean flat.
+        noop = str(close_res.get("noop") or "")
+        still_open = (not close_res.get("ok")) or noop in (
+            "no_fill_position_still_open", "no_fill_postread_failed")
+        out["position_still_open"] = bool(still_open)
+        out["auto_closed"] = not still_open
+        try:
+            cancel_open_orders_for_coin(coin)  # strand nothing behind us
+        except Exception as _ce:
+            logger.warning(f"[executor] {coin}: cancel-after-fail-closed failed: {_ce}")
+        if out["auto_closed"]:
+            logger.critical(f"[executor] {coin}: entry FLATTENED because no server-side "
+                            f"stop could be placed ({reason})")
+        else:
+            logger.critical(f"[executor] {coin}: POSITION HAS NO SERVER-SIDE STOP and the "
+                            f"emergency flatten did NOT confirm the book is clear "
+                            f"(noop={noop or 'none'}, close error={close_res.get('error')})")
+        return out
+
+    basis_used, sl_frac = backup_sl_level(basis, dsl_pct, atr, sl_atr_mult, entry_px)
+    out["sl_basis"] = basis_used
+    if not basis_used or sl_frac <= 0 or not math.isfinite(sl_frac):
+        # No level at all (no ATR AND no usable DSL pct). Review F1: this used to
+        # return with the CALLER still booking the entry — executed True, no exchange
+        # stop, and a DSL floor that is itself broken (max_loss_pct<=0). Fail closed
+        # like a placement failure instead.
+        logger.critical(f"[executor] {coin}: NO stop level resolvable — check "
+                        f"dsl_exit.max_loss_pct / max_loss_roe_pct "
+                        f"(backup_sl_basis={sl_basis_norm(basis)!r}); failing closed")
+        return _fail_closed("no_stop_level")
+
+    px = entry_px * (1.0 - sl_frac) if is_buy else entry_px * (1.0 + sl_frac)
+    if not math.isfinite(px) or px <= 0:
+        logger.critical(f"[executor] {coin}: resolved stop level {px} is unusable "
+                        f"(entry {entry_px}, frac {sl_frac:.4f}); failing closed")
+        return _fail_closed("unusable_stop_price")
+
+    out["sl_px"] = px
+    out["sl_pct"] = sl_frac * 100.0
+
+    res = place_hl_trigger_order(is_buy, size_in_coin, px, "sl", coin)
+    if not res.get("ok"):
+        time.sleep(2)
+        res = place_hl_trigger_order(is_buy, size_in_coin, px, "sl", coin)
+    if res.get("ok"):
+        out["ok"] = True
+        return out
+
+    # CA-02 (t_a2fe0a02): fail CLOSED — a fresh position with no exchange-side stop
+    # is exactly the risk this executor exists to bound. Flatten it, same thread.
+    out["error"] = str(res.get("error") or "trigger_failed")
+    return _fail_closed(out["error"])
 
 
 @_serialized
@@ -1286,6 +1523,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # Gated: liq_safety_frac=0 disables. A lookup hiccup never kills a trade — the
     # DSL floor still protects normal exits.
     _liq_safety = float(config.get("liq_safety_frac", _DEFAULT_LIQ_SAFETY_FRAC) or 0)
+    # Which basis the resting SL will be priced from (CA-12, t_fd8e13ed). Resolved ONCE,
+    # here, because BOTH the pre-sizing liq bound below and the placement/ledger snapshot
+    # much later must agree — sl_basis_norm keeps the new dsl_stop default for anything
+    # but an explicit "atr", so a typo'd knob can never arm the legacy bracket.
+    _sl_basis_eff = sl_basis_norm(config.get("backup_sl_basis"))
     if _liq_safety > 0:
         try:
             _sl_mult = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
@@ -1293,15 +1535,29 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 mid_price = get_hl_price(analysis["coin"])
             if atr <= 0:
                 atr = get_hl_atr("4h", 14, analysis["coin"])
-            if mid_price > 0 and atr > 0:
-                _sl_frac = _sl_mult * atr / mid_price
-                _lev_liq = liq_safe_leverage(leverage, _sl_frac, _max_lev, _liq_safety)
+            if mid_price > 0:
+                _atr_frac = (_sl_mult * atr / mid_price) if atr > 0 else 0.0
+                # CA-12 (t_fd8e13ed) + review F5 (deleg_fcd078ec): the resting SL is
+                # no longer necessarily the ATR bracket — it is the DSL effective stop
+                # (see place_backup_stop). Two consequences for this pre-sizing clamp:
+                #  * the bound must clear whichever level could ACTUALLY be rested
+                #    (the DSL pct, max'd with the ATR fallback so that path stays
+                #    covered — dropping that max() silently loosened the guarantee), and
+                #  * the DSL pct depends on leverage through max_loss_roe_pct/leverage,
+                #    and capping leverage DOWN widens it, so the cap is solved to a
+                #    fixed point rather than once at the requested leverage.
+                # Leverage is only ever capped HARDER than before, never loosened;
+                # basis "atr" (the hot-config rollback lever) keeps the legacy bound.
+                _lev_liq, _bound_frac = _liq_bound_leverage(
+                    config, leverage, _atr_frac,
+                    (atr / mid_price * 100.0) if mid_price > 0 else 0.0,
+                    _max_lev, _liq_safety)
                 if _lev_liq < leverage:
                     logger.warning(
-                        f"[executor] {analysis['coin']}: backup SL {_sl_mult}x ATR "
-                        f"({_sl_frac*100:.1f}% spot) sits outside liq at {leverage}x "
-                        f"(maxLev {_max_lev}) — capping leverage to {_lev_liq}x so the "
-                        f"server-side stop stays inside liquidation "
+                        f"[executor] {analysis['coin']}: backup SL at "
+                        f"{_bound_frac*100:.1f}% spot (basis={_sl_basis_eff}) sits outside "
+                        f"liq at {leverage}x (maxLev {_max_lev}) — capping leverage to "
+                        f"{_lev_liq}x so the server-side stop stays inside liquidation "
                         f"(book={analysis.get('strategy_book') or 'main'})")
                     leverage = _lev_liq
         except Exception as _liq_e:
@@ -2211,6 +2467,18 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # for the life of the trade (the atr_stop feature scales off this).
     entry_atr_pct = (atr / entry_px * 100) if entry_px > 0 else 0.0
 
+    # Planned stop for the ledger snapshot (CA-12, t_fd8e13ed). Resolved through the
+    # SAME decision function the placement uses further down (review F3/m7), so the
+    # OPEN row can never record a basis/width that was not actually rested — the first
+    # cut recorded the DSL pct even when the knob said 'atr'.
+    _sl_mult_plan = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
+    try:
+        _sl_basis_plan, _sl_pct_plan = backup_sl_planned_pct(
+            config, policy, leverage, atr, entry_px, _sl_mult_plan)
+    except Exception as _pe:
+        logger.warning(f"[executor] planned SL pct unresolved (ledger field only): {_pe}")
+        _sl_basis_plan, _sl_pct_plan = _sl_basis_eff, None
+
     _entry_ts = int(time.time() * 1000)
     memory.record_trade({
         "id": str(uuid.uuid4()),
@@ -2237,7 +2505,13 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             config_snapshot=build_open_config_snapshot(
                 _regime, _ex_label, _sl_mult, TP_ATR_MULT,
                 lane=str(analysis.get("_lane_tag") or "") or None,
-                path=open_path_markers(analysis)),
+                path=open_path_markers(analysis),
+                # CA-12 (t_fd8e13ed): the stop width we are about to ask the exchange to
+                # hold, in spot % — produced by backup_sl_planned_pct(), i.e. the SAME
+                # decision function place_backup_stop() uses below (review F3), so the
+                # ledger row and the real trigger cannot disagree.
+                sl_basis=_sl_basis_plan,
+                sl_stop_pct=_sl_pct_plan),
         )
     except Exception as _le:
         logger.debug(f"[executor] ledger record_open failed (non-fatal): {_le}")
@@ -2304,23 +2578,55 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # Backup exchange stop-loss bracket — fires server-side (instantly, between our
     # 60s DSL checks) to cap the gap-throughs the DSL loop misses. DSL is still the
     # primary/normal exit; this is the fast safety net.
+    # CA-12 (t_fd8e13ed): the LEVEL is now the DSL's own effective stop, not 1.5x ATR,
+    # so the exchange and the loop enforce ONE number instead of two. The ATR bracket
+    # sat inside the configured 5% stop and fired first: 21 of 22 Nov exchange_close
+    # fills were at spot -3.59%..-4.71% (-$59.92) on trades the DSL would have kept.
+    # CA-02 (t_a2fe0a02): two placement failures now FLATTEN the entry (fail closed)
+    # instead of logging and proceeding with loop-only protection.
+    # Placement no longer needs `atr > 0` — the DSL level is ATR-free, so a candle
+    # gap can no longer leave a fresh position with no server-side stop.
     sl_atr_mult = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
     sl_missing = False
-    if atr > 0 and size_in_coin > 0:
-        sl_px = entry_px - atr * sl_atr_mult if is_buy else entry_px + atr * sl_atr_mult
-        sl_res = place_hl_trigger_order(is_buy, size_in_coin, sl_px, "sl", coin)
-        if not sl_res.get("ok"):
-            # One retry after a beat — observed failures are transient 429s; a
-            # position with no server-side stop carries the full gap-through
-            # risk between 60s DSL checks, so a single retry is cheap insurance.
-            time.sleep(2)
-            sl_res = place_hl_trigger_order(is_buy, size_in_coin, sl_px, "sl", coin)
-        if sl_res.get("ok"):
-            logger.info(f"[executor] Placed backup SL at {sl_px} ({sl_atr_mult}x ATR)")
+    sl_info: Dict[str, Any] = {"sl_px": 0.0, "sl_pct": 0.0, "sl_basis": "none"}
+    if size_in_coin > 0:
+        sl_info = place_backup_stop(
+            coin=coin, is_buy=is_buy, size_in_coin=size_in_coin, entry_px=entry_px,
+            atr=atr, sl_atr_mult=sl_atr_mult, policy=policy, leverage=leverage,
+            entry_atr_pct=entry_atr_pct, basis=_sl_basis_eff)
+        if sl_info.get("ok"):
+            logger.info(f"[executor] Placed backup SL at {sl_info['sl_px']} "
+                        f"({sl_info['sl_basis']} {float(sl_info['sl_pct']):.2f}% spot, {leverage}x)")
+        elif sl_info.get("auto_closed"):
+            # Fail-closed path, CONFIRMED. The flatten booked the ledger CLOSE and the
+            # book is clear, so there is nothing left for a TP bracket or the DSL loop
+            # to inherit. The CRITICAL (with the reason) is logged once, inside
+            # place_backup_stop.
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "order_id": order_res.get("order_id"),
+                "reason": (f"auto_closed_no_server_stop ({coin}: backup SL failed twice; "
+                           f"position flattened)"),
+                "gate_results": gate_output["results"],
+                "size_usd": position_notional,
+                "entry_px": entry_px,
+                "sl_missing": True,
+                "auto_closed": True,
+                "position_still_open": False,
+                "sl_basis": sl_info.get("sl_basis"),
+                "sl_stop_pct": round(float(sl_info.get("sl_pct") or 0.0), 4),
+            }
         else:
+            # Review F1/F2: the book is NOT provably clear — the flatten was rejected
+            # twice, or returned ok:True with a still-open noop
+            # ('no_fill_position_still_open'), or no stop level was resolvable at all.
+            # Treat the position as LIVE: mark it un-stopped (the CRITICAL is logged
+            # once, inside place_backup_stop) and FALL THROUGH, so the TP bracket and
+            # above all the DSL loop registration still happen. The early return that
+            # used to live here skipped both, i.e. it disarmed the only remaining
+            # protection while telling the operator the entry had been flattened.
             sl_missing = True
-            logger.error(f"[executor] Backup SL FAILED twice for {coin} — POSITION HAS "
-                         f"NO SERVER-SIDE STOP (DSL loop is sole protection): {sl_res.get('error')}")
 
     # Take-profit scale-out — the OFFENSIVE complement to the backup SL. Banks a
     # fraction of the position SERVER-SIDE at the TP target so a winner is
@@ -2339,7 +2645,14 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         else:
             logger.error(f"[executor] TP scale-out FAILED for {coin}: {tp_res.get('error')}")
 
-    final_sl = (entry_px - atr * sl_atr_mult) if is_buy else (entry_px + atr * sl_atr_mult) if atr > 0 else stop_px
+    # Ledger/memory stop level = what we ACTUALLY rested on the exchange (CA-12), so
+    # the ledger can be audited against the real trigger. If nothing was rested (the
+    # fail-closed flatten could not confirm a clear book, or no level was resolvable)
+    # record the loop-side DSL stop — never a price that does not exist on the
+    # exchange, which is what the old 1.5x-ATR fallback wrote (review C8/mislabel).
+    final_sl = float(sl_info.get("sl_px") or 0.0)
+    if final_sl <= 0:
+        final_sl = stop_px
 
     # Register DSL tracking AFTER we know the server-side levels.
     register_position(coin, trade_side, entry_px, policy=policy, leverage=leverage,
@@ -2357,6 +2670,17 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         "tp_px": tp_px,
         "dsl_registered": True,
         "sl_missing": sl_missing,
+        # Review F2: True when a stop could not be rested AND the emergency flatten did
+        # not confirm the book is clear — the entry is live with loop-only protection.
+        # `auto_closed` rides both result shapes so callers never have to guess which
+        # key set they are holding.
+        "position_still_open": bool(sl_info.get("position_still_open")),
+        "auto_closed": False,
+        # CA-12 (t_fd8e13ed): what basis priced the resting exchange stop, and how wide
+        # that stop is in spot % — the audit trail the 2026-11 exit study was missing
+        # (it had to infer the trigger level from the ATR knob).
+        "sl_basis": sl_info.get("sl_basis"),
+        "sl_stop_pct": round(float(sl_info.get("sl_pct") or 0.0), 4),
     }
     _attach_chronos_to_result(result, coin, trade_side)
     _attach_timesfm_to_result(result, coin, trade_side)
