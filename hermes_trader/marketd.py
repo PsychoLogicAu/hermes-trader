@@ -23,6 +23,9 @@ Postures (marketd-config JSON at HERMES_MARKETD_CONFIG, hot ~5s):
                  agent-config this container points at (check_writer_guard)
   snapshot_ttl_s shared-TTL for allMids/meta/ctx snapshot cache
   account_ttl_s  dedup TTL for account reads (0 disables caching)
+  max_range_bars per-request slot cap for GET /candles_range (exact-window
+                 store reads: ZERO HL weight, posture-independent — the
+                 backtest/replay surface; holes reported, never masked)
 
 NEVER in scope: /exchange, signing, keys. Read-only market data, bound to
 llama-net; consumers are LAN-trusted (same posture as the llama-net seats).
@@ -55,6 +58,10 @@ _MD_DEFAULTS: Dict[str, Any] = {
     "account_ttl_s": 2.0,    # dedup only; 0 = passthrough
     "writer_ack": None,      # must be "p2" while candle_store.enabled
     "max_candle_bars": 5000,  # HL per-fetch cap guard
+    # Per-request cap for GET /candles_range (zero-weight store read): bounds
+    # one response so a replay cannot ask for a whole-store dump. Absent/0 =
+    # use this default; malformed fails to the default (never a route 500).
+    "max_range_bars": 50000,
     # Per-consumer weight caps (t_04e1805c option B): {label: weight/min}.
     # Absent label or 0 = uncapped => SHIPS INERT; a cap exists only because
     # the hot config names one (same lever culture as fetch:false).
@@ -505,6 +512,26 @@ def _fetch_on(cfg: Dict[str, Any]) -> bool:
     return cfg.get("fetch") is True
 
 
+def _assert_store_reader(cfg: Dict[str, Any]) -> None:
+    """Single-writer rule at every store-serving call.
+
+    audit-2 F3: the boot writer-guard is startup-only while the candlestore
+    posture is HOT (~5s). Re-assert identical semantics on every serving
+    call: if this process's live posture claims the store-writer role
+    (candle_store.enabled true) without the ack, refuse loudly. marketd
+    carries no harvest/backfill call today; this pins the single-writer rule
+    at the join point any future write path (or range read) would hit.
+    """
+    if (candlestore.enabled()
+            and str(cfg.get("writer_ack") or "").strip().lower() != "p2"):
+        logger.error("[marketd] candle_store writer posture armed without "
+                     "writer_ack='p2' — refusing to serve (boot-guard "
+                     "semantics, hot re-assert)")
+        raise HTTPException(
+            status_code=500,
+            detail="writer role armed without writer_ack (single-writer rule)")
+
+
 def serve_candles(coin: str, interval: str, count: int,
                   consumer: str, fresh: bool = False) -> Dict[str, Any]:
     cfg = marketd_config()
@@ -514,20 +541,9 @@ def serve_candles(coin: str, interval: str, count: int,
     if interval not in candlestore.MS_PER_INTERVAL:
         raise HTTPException(status_code=400,
                             detail=f"unknown interval {interval!r}")
-    # audit-2 F3: the boot writer-guard is startup-only while the candlestore
-    # posture is HOT (~5s). Re-assert identical semantics on every serving
-    # call: if this process's live posture claims the store-writer role
-    # (candle_store.enabled true) without the ack, refuse loudly. marketd
-    # carries no harvest/backfill call today; this pins the single-writer
-    # rule at the join point any future write path would hit.
-    if (candlestore.enabled()
-            and str(cfg.get("writer_ack") or "").strip().lower() != "p2"):
-        logger.error("[marketd] candle_store writer posture armed without "
-                     "writer_ack='p2' — refusing to serve (boot-guard "
-                     "semantics, hot re-assert)")
-        raise HTTPException(
-            status_code=500,
-            detail="writer role armed without writer_ack (single-writer rule)")
+    # audit-2 F3: hot re-assert of the single-writer rule on every serving
+    # call (shared with the range read below).
+    _assert_store_reader(cfg)
     if not _fetch_on(cfg):
         bars = _store_served(coin, interval, count)
         STATS.record(consumer, "candleSnapshot", 0, "store_read")
@@ -583,6 +599,73 @@ def serve_candles(coin: str, interval: str, count: int,
     bars = [c.model_dump() for c in candles]
     return {"coin": coin, "interval": interval, "source": source,
             "partial": source in ("live", "window"), "bars": bars}
+
+
+# ── historical range reads (backtests / replays) ────────────────────────
+
+def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
+                  consumer: str) -> Dict[str, Any]:
+    """Confirmed bars over an EXACT [t0, t1) window, served from the store.
+
+    Zero HL weight by construction (a store read never touches the bucket or
+    the caps): this is the backtest/replay surface that replaces scratch
+    scripts opening candlestore/candles.db themselves. Posture-independent —
+    it serves under fetch:false AND fetch:true, because no weight is spent.
+    Holes are reported EXPLICITLY (the store's confirmed-bar guard means a
+    missing slot is a real gap, not a forming candle), never masked as full
+    coverage: a replay must be able to tell "no data" from "flat".
+    """
+    cfg = marketd_config()
+    if interval not in candlestore.MS_PER_INTERVAL:
+        raise HTTPException(status_code=400,
+                            detail=f"unknown interval {interval!r}")
+    t0_ms, t1_ms = int(t0_ms), int(t1_ms)
+    if t1_ms <= t0_ms:
+        raise HTTPException(status_code=400, detail="t1 must be > t0")
+    dur = candlestore.MS_PER_INTERVAL[interval]
+    slots = max(0, (t1_ms - t0_ms) // dur)
+    cap_raw = cfg.get("max_range_bars", _MD_DEFAULTS["max_range_bars"])
+    try:
+        cap = int(cap_raw)
+    except (TypeError, ValueError):
+        cap = int(_MD_DEFAULTS["max_range_bars"])  # malformed fails to default
+    if cap > 0 and slots > cap:
+        raise HTTPException(
+            status_code=400,
+            detail=f"window too wide: {slots} slots > max_range_bars={cap}")
+    # Single-writer rule re-asserted here too (a read must never ride a
+    # writer posture flip — same join-point pin as serve_candles).
+    _assert_store_reader(cfg)
+    store = candlestore.get_store()
+    if store is None:
+        raise HTTPException(
+            status_code=503,
+            detail="candlestore not mounted (HERMES_CANDLESTORE_DIR unset)")
+    try:
+        rows = store.series(coin, interval, t0_ms=t0_ms, t1_ms=t1_ms)
+    except Exception as e:  # a corrupt store is LOUD, never a silent []
+        logger.error("[marketd] candles_range read failed for %s %s "
+                     "[%s,%s): %s", coin, interval, t0_ms, t1_ms, e)
+        raise HTTPException(status_code=503,
+                            detail="candlestore read failed (see marketd log)")
+    holes: List[List[int]] = []
+    missing = 0
+    prev = t0_ms
+    for r in rows:
+        gap = (int(r["t"]) - prev) // dur
+        if gap > 0:
+            missing += gap
+            holes.append([prev, int(r["t"])])
+        prev = int(r["t"]) + dur
+    tail = (t1_ms - prev) // dur
+    if tail > 0:
+        missing += tail
+        holes.append([prev, t1_ms])
+    # Zero-weight accounting: never a weight row, never a cap reservation.
+    STATS.record(consumer, "candleSnapshot", 0, "store_read")
+    return {"coin": coin, "interval": interval, "t0": t0_ms, "t1": t1_ms,
+            "source": "store-range", "partial": False, "bars": rows,
+            "holes": holes, "missing_bars": missing}
 
 
 # ── app ─────────────────────────────────────────────────────────────────
@@ -709,6 +792,19 @@ def candles(request: Request, coin: str = Query(...), interval: str = "5m",
             count: int = 100, fresh: int = 0) -> Dict[str, Any]:
     return serve_candles(coin, interval, count, _consumer_of(request),
                          fresh=bool(fresh))
+
+
+@app.get("/candles_range")
+def candles_range_route(request: Request, coin: str = Query(...),
+                        interval: str = "5m",
+                        t0: int = Query(...), t1: int = Query(...)
+                        ) -> Dict[str, Any]:
+    """Confirmed bars over an exact [t0, t1) window (epoch ms), zero weight.
+
+    Backtest/replay surface: never opens the store file itself, never spends
+    HL weight, reports holes explicitly. See candles_range() for semantics.
+    """
+    return candles_range(coin, interval, t0, t1, _consumer_of(request))
 
 
 @app.get("/healthz")

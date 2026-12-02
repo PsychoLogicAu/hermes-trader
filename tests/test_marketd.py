@@ -837,3 +837,104 @@ def test_capped_refusal_logs_greppable_reason(client, env, caplog):
     lines = [r.getMessage() for r in caplog.records]
     assert any("[marketd] 503 candleSnapshot reason=consumer_cap" in m
                and "consumer=main" in m for m in lines)
+
+
+# ── candles_range: backtest/replay store reads (zero weight, explicit holes)
+#   t_ee05f12f — the class these pins make un-shippable: a backtest route that
+#   silently spends HL weight, masks a gap as flat, or serves a forming bar.
+
+def _anchored_bars(start_ms, n, interval_ms=MS5):
+    """Deterministic CONFIRMED bars at fixed epochs (never a forming bar)."""
+    return [{"t": start_ms + i * interval_ms, "o": "1", "h": "2",
+             "l": "0.5", "c": "1.5", "v": "10"} for i in range(n)]
+
+
+def _range(client, t0, t1, coin="BTC", interval="5m", consumer="analysis"):
+    return client.get("/candles_range",
+                      params={"coin": coin, "interval": interval,
+                              "t0": t0, "t1": t1},
+                      headers={"X-Consumer": consumer})
+
+
+def test_candles_range_exact_window_zero_weight(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 60) * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(start, 30))
+    _set_md(env, {"fetch": True})           # weight-on posture must NOT matter
+    r = _range(client, start, start + 30 * MS5)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["source"] == "store-range"
+    assert body["partial"] is False
+    assert [b["t"] for b in body["bars"]] == [start + i * MS5
+                                              for i in range(30)]
+    assert body["holes"] == [] and body["missing_bars"] == 0
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]   # ZERO HL weight
+    snap = md.STATS.snapshot()
+    assert snap["store_reads"] >= 1
+    assert "analysis" not in snap["weight_per_consumer"]  # never a weight row
+
+
+def test_candles_range_posture_independent(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 60) * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(start, 10))
+    args = dict(params={"coin": "BTC", "interval": "5m",
+                        "t0": start, "t1": start + 10 * MS5})
+    _set_md(env, {"fetch": False})
+    off = client.get("/candles_range", **args)
+    _set_md(env, {"fetch": True})
+    on = client.get("/candles_range", **args)
+    assert off.status_code == on.status_code == 200
+    assert off.json()["bars"] == on.json()["bars"]
+    assert off.json()["source"] == on.json()["source"] == "store-range"
+
+
+def test_candles_range_reports_holes_not_silent(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 100) * MS5
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(start, 5))
+    st.upsert_bars("BTC", "5m", _anchored_bars(start + 8 * MS5, 5))
+    r = _range(client, start, start + 13 * MS5)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["bars"]) == 10
+    assert body["missing_bars"] == 3
+    assert body["holes"] == [[start + 5 * MS5, start + 8 * MS5]]
+
+
+def test_candles_range_tail_hole_and_empty_range(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 100) * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(start, 4))
+    body = _range(client, start, start + 10 * MS5).json()
+    assert body["missing_bars"] == 6
+    assert body["holes"] == [[start + 4 * MS5, start + 10 * MS5]]
+    # empty store window: honest 0 bars + a hole (never a silent full series)
+    empty = _range(client, start - 10 * MS5, start - 5 * MS5).json()
+    assert empty["bars"] == [] and empty["missing_bars"] == 5
+
+
+def test_candles_range_window_cap(client, env):
+    _set_md(env, {"fetch": False, "max_range_bars": 100})
+    r = _range(client, 0, 101 * 60_000, interval="1m")
+    assert r.status_code == 400
+    assert "max_range_bars" in r.json()["detail"]
+    # malformed cap fails to the DEFAULT (50k), never a route 500
+    _set_md(env, {"fetch": False, "max_range_bars": "wide"})
+    assert _range(client, 0, 101 * 60_000, interval="1m").status_code == 200
+
+
+def test_candles_range_bad_input(client, env):
+    assert _range(client, 0, 60_000, interval="7m").status_code == 400
+    assert _range(client, 600_000, 600_000).status_code == 400
+
+
+def test_candles_range_writer_role_refused(client, env):
+    _agent_store_enabled(env)                # hot flip, no ack
+    _set_md(env, {"fetch": False})           # writer_ack stays null
+    assert _range(client, 0, 10 * MS5).status_code == 500
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})
+    assert _range(client, 0, 10 * MS5).status_code == 200

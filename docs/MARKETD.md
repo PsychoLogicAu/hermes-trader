@@ -78,6 +78,17 @@ public port; no auth (LAN-trust, same as llama-net seats).
   fallback (`fresh` bypasses the read-side window like `fetch_hl_candles`).
   Returns an OBJECT `{coin,interval,source,partial,bars}`; POST /info
   candleSnapshot returns the bare bars list with `X-Marketd-Source` header.
+- `GET /candles_range?coin=&interval=&t0=&t1=` (epoch ms) — CONFIRMED bars
+  over an EXACT `[t0,t1)` window read from the store: **zero HL weight and
+  posture-independent** (serves under `fetch:false` AND `fetch:true`), the
+  backtest/replay surface that replaces scripts opening
+  `candlestore/candles.db` themselves. Response
+  `{coin,interval,t0,t1,source:"store-range",partial:false,bars,holes,missing_bars}`
+  — holes are reported explicitly (a missing slot is a real gap, never masked
+  as flat; the store's confirmed-bar guard means no forming candle rides it).
+  Per-request cap `max_range_bars` (default 50,000 slots) → 400 beyond; 400
+  on `t1 <= t0` / unknown interval; 503 LOUD on a corrupt store read (never a
+  silent empty series). Zero-weight reads never reserve a consumer cap.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
   cache hit/window_hit/store_read tallies.
@@ -160,7 +171,9 @@ marketd reads its own small config (`/app/marketd-config.json`, hot ~5s like
 `candle_store._cfg`) — knobs mirror existing names so ops muscle memory
 holds: `bucket_capacity` / `refill_per_sec`, `ttl_s` per interval,
 `snapshot_ttl_s` (mids/ctx), `candle_store.backfill_interval_min`,
-`backfill_max_weight_per_min`, `max_store_mb`. The live bot's
+`backfill_max_weight_per_min`, `max_store_mb`, `max_candle_bars` (latest-N
+serve cap, 5000) and `max_range_bars` (candles_range window cap, 50,000 slots;
+malformed fails to the default — a route must never 500 on a config typo). The live bot's
 `candle_store.enabled` block stops owning harvest/backfill once P2 flips —
 until then the **main's posture wins** and marketd's writer stays off.
 
