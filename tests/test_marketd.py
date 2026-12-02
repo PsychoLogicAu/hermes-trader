@@ -837,3 +837,680 @@ def test_capped_refusal_logs_greppable_reason(client, env, caplog):
     lines = [r.getMessage() for r in caplog.records]
     assert any("[marketd] 503 candleSnapshot reason=consumer_cap" in m
                and "consumer=main" in m for m in lines)
+
+
+# ── candles_range: backtest/replay store reads (zero weight, explicit holes)
+#   t_ee05f12f — the class these pins make un-shippable: a backtest route that
+#   silently spends HL weight, masks a gap as flat, or serves a forming bar.
+
+def _anchored_bars(start_ms, n, interval_ms=MS5):
+    """Deterministic CONFIRMED bars at fixed epochs (never a forming bar)."""
+    return [{"t": start_ms + i * interval_ms, "o": "1", "h": "2",
+             "l": "0.5", "c": "1.5", "v": "10"} for i in range(n)]
+
+
+def _range(client, t0, t1, coin="BTC", interval="5m", consumer="analysis",
+           fill=0, persist=0):
+    params = {"coin": coin, "interval": interval, "t0": t0, "t1": t1}
+    if fill:
+        params["fill"] = fill
+    if persist:
+        params["persist"] = persist
+    return client.get("/candles_range", params=params,
+                      headers={"X-Consumer": consumer})
+
+
+def test_candles_range_exact_window_zero_weight(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 60) * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(start, 30))
+    _set_md(env, {"fetch": True})           # weight-on posture must NOT matter
+    r = _range(client, start, start + 30 * MS5)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["source"] == "store-range"
+    assert body["partial"] is False
+    assert [b["t"] for b in body["bars"]] == [start + i * MS5
+                                              for i in range(30)]
+    assert body["holes"] == [] and body["missing_bars"] == 0
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]   # ZERO HL weight
+    snap = md.STATS.snapshot()
+    assert snap["store_reads"] >= 1
+    assert "analysis" not in snap["weight_per_consumer"]  # never a weight row
+
+
+def test_candles_range_posture_independent(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 60) * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(start, 10))
+    args = dict(params={"coin": "BTC", "interval": "5m",
+                        "t0": start, "t1": start + 10 * MS5})
+    _set_md(env, {"fetch": False})
+    off = client.get("/candles_range", **args)
+    _set_md(env, {"fetch": True})
+    on = client.get("/candles_range", **args)
+    assert off.status_code == on.status_code == 200
+    assert off.json()["bars"] == on.json()["bars"]
+    assert off.json()["source"] == on.json()["source"] == "store-range"
+
+
+def test_candles_range_reports_holes_not_silent(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 100) * MS5
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(start, 5))
+    st.upsert_bars("BTC", "5m", _anchored_bars(start + 8 * MS5, 5))
+    r = _range(client, start, start + 13 * MS5)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert len(body["bars"]) == 10
+    assert body["missing_bars"] == 3
+    assert body["holes"] == [[start + 5 * MS5, start + 8 * MS5]]
+
+
+def test_candles_range_tail_hole_and_empty_range(client, env):
+    now = int(time.time() * 1000)
+    start = (now // MS5 - 100) * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(start, 4))
+    body = _range(client, start, start + 10 * MS5).json()
+    assert body["missing_bars"] == 6
+    assert body["holes"] == [[start + 4 * MS5, start + 10 * MS5]]
+    # empty store window: honest 0 bars + a hole (never a silent full series)
+    empty = _range(client, start - 10 * MS5, start - 5 * MS5).json()
+    assert empty["bars"] == [] and empty["missing_bars"] == 5
+
+
+def test_candles_range_window_cap(client, env):
+    _set_md(env, {"fetch": False, "max_range_bars": 100})
+    r = _range(client, 0, 101 * 60_000, interval="1m")
+    assert r.status_code == 400
+    assert "max_range_bars" in r.json()["detail"]
+    # malformed cap fails to the DEFAULT (50k), never a route 500
+    _set_md(env, {"fetch": False, "max_range_bars": "wide"})
+    assert _range(client, 0, 101 * 60_000, interval="1m").status_code == 200
+
+
+def test_candles_range_bad_input(client, env):
+    assert _range(client, 0, 60_000, interval="7m").status_code == 400
+    assert _range(client, 600_000, 600_000).status_code == 400
+
+
+def test_candles_range_writer_role_refused(client, env):
+    _agent_store_enabled(env)                # hot flip, no ack
+    _set_md(env, {"fetch": False})           # writer_ack stays null
+    assert _range(client, 0, 10 * MS5).status_code == 500
+    _set_md(env, {"fetch": False, "writer_ack": "p2"})
+    assert _range(client, 0, 10 * MS5).status_code == 200
+
+
+# ── candles_range fill=1: metered gap fill for backtests (t_ee05f12f) ──
+#   The class these pins make un-shippable: a backtest fill that silently
+#   spends unbounded HL weight, pretends HL can return pre-retention bars, or
+#   mutates the shared store (main must stay the sole writer).
+
+def test_candles_range_fill_fills_recoverable_hole(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    hole_end = hole_start + 4 * MS5          # exactly 4 slots missing
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_start - 10 * MS5, 10))
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
+    stored_before = st.count_bars("BTC", "5m")
+    t0, t1 = hole_start - 10 * MS5, hole_end + 5 * MS5
+    _set_md(env, {"fetch": True})
+    before = _range(client, t0, t1).json()
+    assert before["missing_bars"] == 4
+    assert before["fill"]["requested"] is False
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+    r = _range(client, t0, t1, fill=1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["missing_bars"] == 0 and body["holes"] == []
+    assert body["fill"] == {"requested": True, "chunks": 1, "weight": 20,
+                            "filled_bars": 4, "persisted": False}
+    ts = [b["t"] for b in body["bars"]]
+    assert ts == sorted(ts) and len(ts) == 19
+    assert all(hole_start + i * MS5 in ts for i in range(4))
+    # METERED once, through the same candleSnapshot path as every other fetch
+    assert [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+    # never persisted: main remains the sole store writer
+    assert st.count_bars("BTC", "5m") == stored_before
+
+
+def test_candles_range_fill_needs_fetch_posture(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(hole_start, 2))
+    _set_md(env, {"fetch": False})
+    r = _range(client, hole_start, hole_start + 10 * MS5, fill=1)
+    assert r.status_code == 503
+    assert "fetch:true" in r.json()["detail"]
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_candles_range_fill_reports_unrecoverable_old_hole(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    # 25 days back: past the 5m retention tier (17 days) => HL returns []
+    hole_start = base - 25 * 86_400_000
+    hole_end = hole_start + 100 * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
+    _set_md(env, {"fetch": True})
+    body = _range(client, hole_start, hole_end + 5 * MS5, fill=1).json()
+    assert body["missing_bars"] == 100
+    assert body["unrecoverable"] == [[hole_start, hole_end]]
+    assert body["fill"]["chunks"] == 0 and body["fill"]["weight"] == 0
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_candles_range_fill_chunk_budget_refuses_loud(client, env):
+    now = int(time.time() * 1000)
+    base = (now // 60_000) * 60_000
+    # 1m retention = 3.5 days = 5,040 bars; full-tier hole needs 2 windows
+    hole_start = base - 5_040 * 60_000
+    hole_end = base - 60_000
+    _set_md(env, {"fetch": True, "max_fill_chunks": 1})
+    r = _range(client, hole_start, hole_end, interval="1m", fill=1)
+    assert r.status_code == 400
+    assert "max_fill_chunks" in r.json()["detail"]
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"
+                and c.get("req", {}).get("interval") == "1m"]
+
+
+def test_candles_range_persist_needs_writer_posture(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_start, 3))
+    _set_md(env, {"fetch": True})            # store_write absent => false
+    r = _range(client, hole_start, hole_start + 10 * MS5, fill=1, persist=1)
+    assert r.status_code == 503
+    assert "store_write" in r.json()["detail"]
+    # posture is checked BEFORE weight is spent
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_candles_range_persist_stores_fill_under_store_write(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    hole_end = hole_start + 4 * MS5
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_start - 10 * MS5, 10))
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
+    before = st.count_bars("BTC", "5m")
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
+    md.STATS.reset()
+    body = _range(client, hole_start - 10 * MS5, hole_end + 5 * MS5,
+                  fill=1, persist=1).json()
+    assert body["missing_bars"] == 0
+    assert body["fill"]["persisted"] is True
+    assert body["fill"]["stored_bars"] == 4
+    # fill persists are marketd writes too: rows land in /stats store_writes
+    # (round-3 R3-1), and row counts never inflate the HL weight rows (R3-2).
+    assert md.STATS.snapshot()["store_writes"] == 4
+    assert md.STATS.snapshot()["weight_per_consumer"].get("analysis") == \
+        body["fill"]["weight"]
+    # the interior hole is now HEALED in the shared store (main is not the
+    # only writer for these bars; INSERT OR IGNORE keeps existing rows)
+    assert st.count_bars("BTC", "5m") == before + 4
+    healed = st.series("BTC", "5m", t0_ms=hole_start, t1_ms=hole_end)
+    assert [b["t"] for b in healed] == [hole_start + i * MS5 for i in range(4)]
+
+
+# ── store_write: marketd as the SOLE candle writer (t_ee05f12f / t_cf84c1a1) ──
+#   Intent: bot + backtest request marketd; marketd answers from cache, fetches
+#   missing chunks, FILLS THE CACHE, returns. The store must therefore grow from
+#   demand — not from a separate harvest pass inside the bot process.
+
+def test_candles_write_through_off_by_default(client, env):
+    _set_md(env, {"fetch": True})            # store_write absent => false
+    st = cs.get_store()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["source"] == "live"
+    assert r.json()["stored_bars"] == 0
+    assert st.count_bars("BTC", "5m") == 0
+
+
+def test_candles_write_through_persists_served_fetch(client, env):
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
+    st = cs.get_store()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["source"] == "live"
+    assert body["stored_bars"] == 99          # 100 fetched; forming dropped
+    assert st.count_bars("BTC", "5m") == 99
+    # idempotent re-serve: window hit persists nothing new
+    r2 = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                        "count": 100},
+                    headers={"X-Consumer": "main"})
+    assert r2.json()["source"] == "window"
+    assert r2.json()["stored_bars"] == 0
+    assert st.count_bars("BTC", "5m") == 99
+
+
+def test_candles_historical_passthrough_persists_under_store_write(client, env):
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
+    now = int(time.time() * 1000)
+    end = now - 10 * MS5                       # historical => passthrough branch
+    r = client.post("/info",
+                    json={"type": "candleSnapshot",
+                          "req": {"coin": "ETH", "interval": "5m",
+                                  "startTime": end - 10 * MS5, "endTime": end}},
+                    headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.headers["X-Marketd-Source"] == "passthrough"
+    assert cs.get_store().count_bars("ETH", "5m") == 99
+
+
+# ── audit round-2 pins (F1 caps, F2 writer ack, F3 persist fail-open,
+#    F9 cap headroom, F10 healthz, F11 grid alignment) ──────────────────
+
+def test_caps_false_or_zero_fall_to_the_default_not_uncapped(client, env):
+    # F1: int(False)==0 used to DISABLE a restrictive cap (probe: 100,000
+    # slots served under {"max_range_bars": false}). A cap must never bind
+    # looser than configured.
+    now = int(time.time() * 1000)
+    t0 = (now // 60_000)*60_000 - 100_000*60_000
+    for val in (False, 0):
+        _set_md(env, {"fetch": False, "max_range_bars": val})
+        r = _range(client, t0, now, interval="1m")
+        assert r.status_code == 400, (val, r.text)
+        assert "max_range_bars=50000" in r.json()["detail"]
+
+    # max_fill_chunks: 20 one-slot holes => 20 windows > default 8.
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    grid = [base - 40*60_000 + i*60_000 for i in range(0, 40, 2)]
+    st.upsert_bars("BTC", "1m", [{"t": t, "o": 1.0, "h": 1.0, "l": 1.0,
+                                  "c": 1.0, "v": 1.0} for t in grid])
+    for val in (False, 0):
+        _set_md(env, {"fetch": True, "max_fill_chunks": val})
+        r = _range(client, base - 40*60_000, base, interval="1m", fill=1)
+        assert r.status_code == 400, (val, r.text)
+        assert "max_fill_chunks=8" in r.json()["detail"]
+        assert not [c for c in env["calls"]
+                    if c.get("type") == "candleSnapshot"]
+
+
+def test_store_write_strict_values_and_writer_ack(client, env):
+    # F2 + P8: only a real JSON true -- and the P2 writer ack -- arms the
+    # writer role. Typed/malformed values must refuse BEFORE any weight.
+    now = int(time.time() * 1000)
+    hole_start = (now // MS5)*MS5 - 40*MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(hole_start, 3))
+    for sw in ("true", 1, "false", {}, True):
+        _set_md(env, {"fetch": True, "store_write": sw})       # no ack
+        r = _range(client, hole_start, hole_start + 10*MS5, fill=1, persist=1)
+        assert r.status_code == 503, (sw, r.text)
+        assert "writer_ack" in r.json()["detail"]
+    # store_write true + a wrong ack still refuses
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "yes"})
+    r = _range(client, hole_start, hole_start + 10*MS5, fill=1, persist=1)
+    assert r.status_code == 503
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_writer_guard_extends_to_store_write(env):
+    # F2: the boot guard now covers the store_write writer role too.
+    with pytest.raises(RuntimeError):
+        md.check_writer_guard({"store_write": True})
+    md.check_writer_guard({"store_write": True, "writer_ack": "p2"})
+    md.check_writer_guard({"store_write": False, "writer_ack": None})
+
+
+def test_write_through_store_open_failure_never_raises(client, env,
+                                                       monkeypatch):
+    # F3: candlestore.get_store() used to sit OUTSIDE _persist_confirmed's
+    # try and could raise into the serve/decision path.
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
+
+    def boom():
+        raise RuntimeError("sqlite: disk I/O error")
+
+    monkeypatch.setattr(cs, "get_store", boom)
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200, r.text
+    assert r.json()["stored_bars"] == 0
+
+
+def test_healthz_exposes_store_write_posture(client, env):
+    # F10: write-through posture must be visible from /healthz.
+    _set_md(env, {"fetch": False})
+    body = client.get("/healthz").json()
+    assert body["store_write"] is False
+    assert body["store_write_acked"] is None
+    _set_md(env, {"fetch": False, "store_write": True})
+    body = client.get("/healthz").json()
+    assert body["store_write"] is True
+    assert body["store_write_acked"] is False
+    _set_md(env, {"fetch": False, "store_write": True, "writer_ack": "p2"})
+    body = client.get("/healthz").json()
+    assert body["store_write_acked"] is True
+
+
+def test_candles_range_corrupt_store_is_loud_503(client, env, monkeypatch):
+    # P12/I5: silent [] passed every marketd pin; corrupt reads must be loud.
+    now = int(time.time() * 1000)
+    _set_md(env, {"fetch": False})
+
+    class _Boom:
+        def series(self, *a, **k):
+            raise RuntimeError("database disk image is malformed")
+
+    monkeypatch.setattr(cs, "get_store", lambda: _Boom())
+    r = _range(client, now - 10*MS5, now)
+    assert r.status_code == 503
+    assert "read failed" in r.json()["detail"]
+
+
+def test_fill_cap_headroom_precheck_refuses_before_spend(client, env):
+    # F9: a consumer cap below len(plans)*20 used to refuse MID-loop after
+    # reserving weight; now it refuses loudly BEFORE any spend.
+    now = int(time.time() * 1000)
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    slot = lambda i: base - 10*60_000 + i*60_000
+    st.upsert_bars("BTC", "1m",
+                   [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
+                     "c": 1.0, "v": 1.0} for i in (0, 5, 9)])
+    _set_md(env, {"fetch": True, "consumer_caps": {"analysis": 20}})
+    r = _range(client, slot(0), slot(9) + 60_000, interval="1m", fill=1)
+    assert r.status_code == 503, r.text
+    assert "refusing to spend" in r.json()["detail"]
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_range_holes_grid_aligned_for_unaligned_bounds(client, env):
+    # F11: unaligned t0 inherited the raw offset and undercounted the
+    # leading slot (probe: missing=5 vs 6 true grid slots).
+    now = int(time.time() * 1000)
+    origin = (now // 300_000)*300_000      # aligned grid origin
+    slot0 = origin - 4*300_000
+    st = cs.get_store()
+    # bars on slots 0 and 2 only; window starts 60s off-grid at slot1+
+    bars = [{"t": slot0 + i*300_000, "o": 1.0, "h": 1.0,
+             "l": 1.0, "c": 1.0, "v": 1.0} for i in (0, 2)]
+    st.upsert_bars("BTC", "5m", bars)
+    t0 = slot0 + 60_000                    # off-grid: slots 1..3 eligible
+    t1 = slot0 + 5*300_000                 # slot4 starts exactly at s1
+    _set_md(env, {"fetch": False})
+    body = _range(client, t0, t1).json()
+    slot1, slot2 = slot0 + 300_000, slot0 + 600_000
+    slot3 = slot0 + 900_000
+    # slots 1 and 3 are missing (slot2 has a bar); the raw-offset scan used
+    # to count only one.
+    assert body["missing_bars"] == 2
+    assert body["holes"] == [[slot1, slot2], [slot3, slot0 + 4*300_000]]
+
+
+# ── audit round-3 pins (aligned cap slots, OverflowError/ceiling, serve-path
+#    writer ack, stats rows/capped, store-open 503, aborted/persist_error) ──
+
+def test_cap_counts_aligned_slots_and_absurd_values_fail_default(client, env):
+    # Round-3: raw floor slots let an off-grid pair pass at raw==cap while the
+    # aligned scan served cap+1 slots. Also json 1e999 -> inf -> OverflowError
+    # used to 500 the route, and 10**18 defeated the ceiling's purpose.
+    now = int(time.time() * 1000)
+    origin = (now // MS5)*MS5
+    dur = MS5
+    t0 = origin - 10*dur + 100_000          # off-grid leading edge
+    t1 = t0 + 8*dur + 250_000               # raw slots 8, aligned slots 9
+    _set_md(env, {"fetch": False, "max_range_bars": 8})
+    r = _range(client, t0, t1)
+    assert r.status_code == 400, r.text
+    assert "9 slots > max_range_bars=8" in r.json()["detail"]   # aligned, not raw 8
+    # absurd cap values must fall to the compiled default (50000), never
+    # OverflowError -> 500 and never an effectively uncapped 10**18.
+    t0w = origin - 60_001*dur                 # aligned slots 60001 > default 50000
+    for cfg in ({"fetch": False, "max_range_bars": 1e999},
+                {"fetch": False, "max_range_bars": float("inf")},
+                {"fetch": False, "max_range_bars": float("nan")},
+                {"fetch": False, "max_range_bars": 10**18}):
+        _set_md(env, cfg)
+        r = _range(client, t0w, origin)
+        assert r.status_code == 400, (cfg, r.text)
+        assert "max_range_bars=50000" in r.json()["detail"], r.text
+    _set_md(env, {"fetch": False})           # default: the pair is served
+    assert _range(client, t0, t1).status_code == 200
+
+
+def test_serve_write_through_needs_ack(client, env):
+    # Round-3 P-B: deleting the serve-path ack branch left 67 pins green while
+    # a hot-flip persisted without ack. Pin both serve paths at HEAD.
+    _set_md(env, {"fetch": True, "store_write": True})     # no ack
+    st = cs.get_store()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 0
+    assert st.count_bars("BTC", "5m") == 0
+    now = int(time.time() * 1000)
+    end = now - 10*MS5
+    r = client.post("/info", json={"type": "candleSnapshot",
+                                   "req": {"coin": "ETH", "interval": "5m",
+                                           "startTime": end - 10*MS5,
+                                           "endTime": end}},
+                    headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert st.count_bars("ETH", "5m") == 0
+
+
+def test_stats_store_writes_counts_rows_not_attempts(client, env):
+    # Round-3 P-G/P-L: unconditional STATS.record kept 67 pins green while
+    # zero-row re-upserts inflated store_writes. Pin rows-inserted semantics.
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    md.STATS.reset()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 99
+    assert md.STATS.snapshot()["store_writes"] == 99
+    # store_write rows are NOT HL demand: weight rows stay the serve's 20 w
+    # and the persist adds no call (round-3 R3-2 conflation pin).
+    snap = md.STATS.snapshot()
+    assert snap["weight_per_consumer"].get("main") == 20.0, snap
+    assert snap["total_calls"] == 1, snap
+    # window hit re-serves; upsert inserts 0 new rows -> no inflation
+    r2 = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                        "count": 100},
+                    headers={"X-Consumer": "main"})
+    assert r2.json()["stored_bars"] == 0
+    assert md.STATS.snapshot()["store_writes"] == 99
+    # two serves = two calls; the 0-row re-upsert adds NO third call row
+    assert md.STATS.snapshot()["total_calls"] == 2
+
+
+def test_headroom_refusal_records_capped_tally(client, env):
+    # Round-3: headroom 503 was log-only; /stats must count the refusal.
+    now = int(time.time() * 1000)
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    slot = lambda i: base - 10*60_000 + i*60_000
+    st.upsert_bars("BTC", "1m",
+                   [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
+                     "c": 1.0, "v": 1.0} for i in (0, 5, 9)])
+    _set_md(env, {"fetch": True, "consumer_caps": {"analysis": 20}})
+    md.STATS.reset()
+    r = _range(client, slot(0), slot(9) + 60_000, interval="1m", fill=1)
+    assert r.status_code == 503
+    assert md.STATS.snapshot()["capped"] >= 1
+
+
+def test_candles_range_store_open_failure_is_503(client, env, monkeypatch):
+    # Round-3: get_store() outside any try raised PermissionError -> route 500.
+    now = int(time.time() * 1000)
+    _set_md(env, {"fetch": False})
+
+    def boom():
+        raise PermissionError("open denied")
+
+    monkeypatch.setattr(cs, "get_store", boom)
+    r = _range(client, now - 10*MS5, now)
+    assert r.status_code == 503
+    assert "open failed" in r.json()["detail"]
+
+
+def test_serve_candles_corrupt_store_is_503(client, env, monkeypatch):
+    # Round-3: fetch:false serve read raised RuntimeError into /candles (500).
+    _set_md(env, {"fetch": False})
+
+    class _Boom:
+        def series(self, *a, **k):
+            raise RuntimeError("database disk image is malformed")
+
+    monkeypatch.setattr(cs, "get_store", lambda: _Boom())
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 503
+    assert "read failed" in r.json()["detail"]
+
+
+def _two_hole_range(client, env, monkeypatch, spots=(0, 5, 9)):
+    now = int(time.time() * 1000)
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    slot = lambda i: base - 10*60_000 + i*60_000
+    st.upsert_bars("BTC", "1m",
+                   [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
+                     "c": 1.0, "v": 1.0} for i in spots])
+    calls = {"n": 0}
+
+    def bars_for(payload, consumer, write_through=True):
+        calls["n"] += 1
+        cs_ms = int(payload["req"]["startTime"])
+        return [{"t": cs_ms, "o": "1", "h": "1", "l": "1", "c": "1", "v": "1"}]
+
+    monkeypatch.setattr(md, "_historical_candles", bars_for)
+    return slot(0), slot(max(spots)) + 60_000, calls
+
+
+def test_fill_late_refusal_keeps_paid_fills(client, env, monkeypatch):
+    # Round-3: no pin exercised the aborted path (F9's 'keeps metered data').
+    t0, t1, calls = _two_hole_range(client, env, monkeypatch)
+    real = md._historical_candles
+    state = {"n": 0}
+
+    def flaky(payload, consumer, write_through=True):
+        state["n"] += 1
+        if state["n"] >= 2:
+            raise md.HTTPException(status_code=503,
+                                   detail="late cap refusal")
+        return real(payload, consumer, write_through)
+
+    monkeypatch.setattr(md, "_historical_candles", flaky)
+    _set_md(env, {"fetch": True})
+    body = _range(client, t0, t1, interval="1m", fill=1).json()
+    assert body["fill"]["chunks"] == 1
+    assert body["fill"]["aborted"] == "late cap refusal"
+    assert body["fill"]["filled_bars"] >= 1
+
+
+def test_fill_persist_failure_served_with_error(client, env, monkeypatch):
+    # Round-3: persist_error path (docs claim) had no pin.
+    t0, t1, _ = _two_hole_range(client, env, monkeypatch)
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    st = cs.get_store()
+
+    def boom(*a, **k):
+        raise RuntimeError("sqlite disk I/O")
+
+    monkeypatch.setattr(st, "upsert_bars", boom)
+    body = _range(client, t0, t1, interval="1m", fill=1, persist=1).json()
+    assert body["fill"]["persisted"] is False
+    assert body["fill"]["persist_error"] == "sqlite disk I/O"
+    assert body["fill"]["filled_bars"] >= 1
+
+
+def test_store_write_strict_true_with_ack_persists_nothing(client, env):
+    # Round-3 R3-3: the strict-True rule (single-writer safety) was unpinned;
+    # bool() mutation made "false"/1/0 configs a store writer.
+    st = cs.get_store()
+    assert st is not None
+    for val in ("false", "true", 1, 0, 2.0):
+        _set_md(env, {"fetch": True, "store_write": val,
+                      "writer_ack": "p2"})
+        r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                           "count": 100},
+                       headers={"X-Consumer": "main"})
+        assert r.status_code == 200
+        assert r.json()["stored_bars"] == 0, val
+        assert st.count_bars("BTC", "5m") == 0, val
+        h = client.get("/healthz").json()
+        assert h["store_write"] is False, val
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    assert client.get("/healthz").json()["store_write"] is True
+
+
+def test_fill_late_refusal_stops_the_loop(client, env, monkeypatch):
+    # Round-3 coverage: break->continue survived the 2-chunk pin; a 3-hole
+    # fixture proves no chunk AFTER the refusal is ever issued.
+    t0, t1, _ = _two_hole_range(client, env, monkeypatch, spots=(0, 4, 8, 12))
+    real = md._historical_candles
+    state = {"n": 0}
+
+    def flaky(payload, consumer, write_through=True):
+        state["n"] += 1
+        if state["n"] >= 2:
+            raise md.HTTPException(status_code=503, detail="late cap refusal")
+        return real(payload, consumer, write_through)
+
+    monkeypatch.setattr(md, "_historical_candles", flaky)
+    _set_md(env, {"fetch": True})
+    body = _range(client, t0, t1, interval="1m", fill=1).json()
+    assert body["fill"]["chunks"] == 1
+    assert body["fill"]["aborted"] == "late cap refusal"
+    assert body["fill"]["filled_bars"] == 1
+    assert state["n"] == 2          # chunk 2 refused; chunk 3 NEVER issued
+
+
+def test_cap_reserve_keeps_exact_boundary_reservation(client, env, monkeypatch):
+    # Round-3 coverage: _cap_reserve's `t < now-60` eviction was unpinned;
+    # `<=` would silently drop an exact-boundary reservation from the sum.
+    import collections
+    fixed = 1_000_000.0
+    monkeypatch.setattr(md.time, "time", lambda: fixed)
+    md._RESERVE.clear()
+    md._RESERVE["analysis"] = collections.deque([(fixed - 60.0, 60.0)])
+    with pytest.raises(md.HTTPException) as exc:
+        md._cap_reserve("analysis", "candleSnapshot", 1,
+                        {"consumer_caps": {"analysis": 60}})
+    assert exc.value.status_code == 503
+    assert "61.0>60" in exc.value.detail
+    assert md._cap_used("analysis") == 60.0   # boundary entry retained
+    md._RESERVE.clear()
+
+
+def test_cap_used_counts_exact_window_boundary(client, env, monkeypatch):
+    # Round-3 P-K: the 60s cap-window boundary had no pin; a strict-> swap
+    # would silently drop an exact-boundary reservation's weight.
+    import collections
+    fixed = 1_000_000.0
+    monkeypatch.setattr(md.time, "time", lambda: fixed)
+    md._RESERVE.clear()
+    md._RESERVE["analysis"] = collections.deque(
+        [(fixed - 60.0, 40.0), (fixed - 59.999, 20.0)])
+    assert md._cap_used("analysis") == 60.0          # boundary counted
+    md._RESERVE.clear()

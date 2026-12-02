@@ -829,11 +829,17 @@ def _ext_fields_from_rows(rows: List[Dict[str, Any]], ts_ms: int,
 
 def _ext_position_fields(coin: str, mid: float,
                          now_ms: int) -> Optional[tuple]:
-    """Store lookup wrapper — dv is best-effort: a store fault means 'no
-    field', never a broken scan or a faked value."""
+    """Series lookup wrapper — dv is best-effort: a store/marketd fault means
+    'no field', never a broken scan or a faked value.
+
+    Marketd-first when HERMES_MARKETD_READS is on (zero-weight candles_range);
+    direct store read otherwise or on any marketd fault (fail-open in
+    hl_client.fetch_confirmed_series). Needs >=30 confirmed 1h bars for the
+    ext_fields windows (24-low + 100-EMA, alpha 0.4), hence count=160.
+    """
     try:
-        from hermes_trader.client import candlestore
-        rows = candlestore.series(coin, "1h") or []
+        from hermes_trader.client import hl_client as _hl
+        rows = _hl.fetch_confirmed_series(coin, "1h", 160)
     except Exception:  # noqa: BLE001
         return None
     return _ext_fields_from_rows(rows, now_ms, mid)

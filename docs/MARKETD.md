@@ -78,10 +78,69 @@ public port; no auth (LAN-trust, same as llama-net seats).
   fallback (`fresh` bypasses the read-side window like `fetch_hl_candles`).
   Returns an OBJECT `{coin,interval,source,partial,bars}`; POST /info
   candleSnapshot returns the bare bars list with `X-Marketd-Source` header.
+- `GET /candles_range?coin=&interval=&t0=&t1=` (epoch ms) — CONFIRMED bars
+  over an EXACT `[t0,t1)` window read from the store: **zero HL weight and
+  posture-independent** (serves under `fetch:false` AND `fetch:true`), the
+  backtest/replay surface that replaces scripts opening
+  `candlestore/candles.db` themselves. Response
+  `{coin,interval,t0,t1,source:"store-range",partial:false,bars,holes,missing_bars,unrecoverable,fill}`
+  — holes are reported explicitly (a missing slot is a real gap, never masked
+  as flat; the store's confirmed-bar guard means no forming candle rides it).
+  `missing_bars`/`holes` count GRID slots: unaligned `t0`/`t1` are rounded to
+  the interval grid and the forming-bar boundary is excluded, so an off-grid
+  request can neither undercount the leading slot nor count the forming candle
+  as missing. The `max_range_bars` cap counts ALIGNED slots too — an off-grid
+  pair can never pass at raw slots == cap while the scan serves cap+1.
+  Per-request cap `max_range_bars` (default 50,000 slots) → 400 beyond; absent,
+  `false`, `0` and malformed values fall to that default — a restrictive cap
+  never binds looser than configured. Accepted values are sane-bounded
+  (`max_range_bars` <= 1,000,000; `max_fill_chunks` <= 100); a non-finite value
+  (`inf`/`nan`/`1e999` via json.load) falls to the default — never an
+  OverflowError 500 and never an effectively-uncapped 10**18.
+  400 on `t1 <= t0` / unknown interval; 503 LOUD on a corrupt or unopenable
+  store (both `candles_range` and the `fetch:false` serve path), never a silent
+  empty series and never a route 500. Zero-weight reads never reserve a
+  consumer cap.
+  `fill=1` fills recoverable holes by METERED candleSnapshot windows through
+  marketd (w20/call, bucket wait, consumer cap; ceiling `max_fill_chunks`,
+  default 8 => <=160 weight, refused 400 past it — same false/0/malformed parse
+  rule). Only holes inside HL's retention tier for the interval are fillable;
+  older slots are returned in `unrecoverable` (HL silently returns [] there —
+  the store is the only copy of that tape). A fill whose total budget
+  (`windows × 20`) exceeds the consumer's remaining cap headroom is refused
+  503 BEFORE any spend; if a late per-chunk refusal still lands, the fills
+  already paid for are kept and served with `fill.aborted` set (metered data
+  is never discarded). NOTE fill=1 is a SYNC route (anyio threadpool) that runs
+  up to `max_fill_chunks` sequential windows, each with a bounded bucket wait:
+  a worst-case fill can hold one pool thread for minutes (audit I10) — use it
+  for backtests/replays, not from the scan path.
+
+  `persist=1` (with fill) additionally upserts the fills
+  into the shared store under the opt-in `store_write` writer posture AND the
+  `writer_ack:"p2"` cutover ack (default false => 503, checked before weight
+  is spent); fills are INSERT OR IGNORE / confirmed-only, and a write/open
+  failure serves the metered fills with `persist_error` instead of discarding
+  them. Persisting is the ONLY way interior holes ever heal: `candlestore.gap_plan`
+  starts at `MAX(t)` (tail gap), so mid-history holes are invisible to main's
+  backfill planner.
+  `store_write:true` also makes marketd persist EVERY confirmed bar it fetches
+  (served latest-N, historical passthrough, fill windows): the store grows from
+  real consumer demand. It requires `writer_ack:"p2"`: without the ack marketd
+  refuses to boot with the writer role armed and the serve paths persist
+  nothing (loud ERROR). Flip it ONLY after main's `candle_store`
+  harvest/backfill are OFF — the cross-container pairing is not code-enforced,
+  so the ack is the deliberate cutover signal.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
-  cache hit/window_hit/store_read tallies.
-- `GET /healthz` — bucket state + postures + store presence. Both /stats and
+  cache hit/window_hit/store_read tallies; `capped` counts consumer-cap
+  refusals (incl. fill headroom), so a refusal is visible without the log.
+- `GET /healthz` — bucket state + postures + store presence. `store_write`
+  (write-through armed) and `store_write_acked` (writer ack present) are
+  reported so an operator can see the writer posture without grepping config;
+  `/stats` `store_writes` counts ROWS actually inserted — serve, historical and
+  fill persists alike (window hits re-upsert nothing and do not inflate it);
+  these persist rows piggyback on a serve call, so they add no weight row and no
+  call count — `weight_per_consumer`/`weight_per_type` stay HL demand.
   /healthz are event-loop routes + upstream inflight is semaphore-bounded
   (`HERMES_MARKETD_MAX_INFLIGHT`, default 4) so they stay answering under a
   stalled HL (audit I4).
@@ -141,6 +200,11 @@ container start) and `ws_client` (own limits; out of scope).
   worst-case internal hold → meter leak). DEVIATION from the original plan,
   deliberate: marketd stays a candlestore READER (`writer_ack` null) — main
   remains sole writer; harvest/backfill did NOT move behind marketd's config.
+  Sole exception now coded: `store_write:true` turns marketd from reader into
+  the SOLE candle writer (write-through of every confirmed bar it fetches +
+  fill persist), with main's harvest/backfill OFF (opt-in lever, default false;
+  INSERT OR IGNORE confirmed bars — interior holes are never planned by main's
+  backfill).
   Same-day incident + fix: fast-refusal on the candle preflight starved scan
   reads (18–39 data-gaps/scan vs 0 baseline); fixed by wait-parity on ALL
   upstream paths + historical-window passthrough (`fix/marketd-wait-parity`,
@@ -160,9 +224,32 @@ marketd reads its own small config (`/app/marketd-config.json`, hot ~5s like
 `candle_store._cfg`) — knobs mirror existing names so ops muscle memory
 holds: `bucket_capacity` / `refill_per_sec`, `ttl_s` per interval,
 `snapshot_ttl_s` (mids/ctx), `candle_store.backfill_interval_min`,
-`backfill_max_weight_per_min`, `max_store_mb`. The live bot's
-`candle_store.enabled` block stops owning harvest/backfill once P2 flips —
+`backfill_max_weight_per_min`, `max_store_mb`, `max_candle_bars` (latest-N
+serve cap, 5000), `max_range_bars` (candles_range window cap, 50,000 slots;
+absent/`false`/`0`/malformed/non-finite values fall to the default — a route
+must never 500 on a config typo, and a restrictive cap must never bind looser
+than configured; values above the sane ceiling (1,000,000 slots) fall to the
+default too),
+`max_fill_chunks` (candles_range fill window ceiling, default 8, sane ceiling
+100; same parse rule), `store_write` (opt-in sole-writer posture: write-through of every
+confirmed bar marketd fetches + fill persist=1; default false) and its required
+`writer_ack` (`"p2"`). The writer role is armed by EITHER `candle_store.enabled`
+OR `store_write:true`; both refuse to boot without `writer_ack:"p2"` — the ack
+is the deliberate P2 cutover signal because the cross-container config pairing
+(main harvest/backfill OFF) cannot be enforced from inside marketd. The live
+bot's `candle_store.enabled` block stops owning harvest/backfill once P2 flips —
 until then the **main's posture wins** and marketd's writer stays off.
+
+**Series reads (`HERMES_MARKETD_READS`)**: strict truthy parse (unset/typo =>
+legacy direct store read). When on, `decision_voice`/`chase_shadow` annotations
+read confirmed bars via zero-weight `GET /candles_range`; any fault fails open
+to the direct store read with a capped warning. A failure latch
+(`HERMES_MARKETD_READ_FAILS`, default 3 consecutive; `HERMES_MARKETD_READ_SKIP_S`,
+default 120s; non-finite/`<=0` values fall back to 120s, so a typo can never
+disarm the breaker forever) stops the HTTP attempt once marketd is hanging,
+so a 179-coin
+scan cannot lose its wall to per-call timeouts (`HERMES_MARKETD_READ_TIMEOUT_S`,
+default 4s).
 
 **`consumer_caps` (t_04e1805c option B, owner ruling 2026-12-01)**:
 `{"<X-Consumer label>": <weight/min>, "default": 0}` — per-consumer

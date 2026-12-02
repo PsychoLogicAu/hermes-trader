@@ -147,14 +147,18 @@ def log_chase_shadow(coin: str, trade_side: Any, config: Any,
         if not en:
             return
         import time
-        import hermes_trader.client.candlestore as cs
+        import hermes_trader.client.hl_client as _hl
 
         if now_ms is None:
             now_ms = int(time.time() * 1000)
         bar_pct = float(cfg.get("dd24h_bar_pct", _DEFAULT_BAR_PCT))
 
-        coin_bars = cs.series(coin, "1h")
-        btc_bars = cs.series("BTC", "1h")
+        # Marketd-first series (zero-weight candles_range) when
+        # HERMES_MARKETD_READS is on; direct store read otherwise / on fault.
+        # coin_features needs >=30 confirmed bars and scores a 300-close EMA
+        # window -> 330; btc_features only needs 26 closes -> 60.
+        coin_bars = _hl.fetch_confirmed_series(coin, "1h", 330)
+        btc_bars = _hl.fetch_confirmed_series("BTC", "1h", 60)
         cf = coin_features(coin_bars, now_ms) if coin_bars else None
         bf = btc_features(btc_bars, now_ms)
 
