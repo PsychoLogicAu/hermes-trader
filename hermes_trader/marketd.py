@@ -176,6 +176,7 @@ class _Stats:
         self.window_hits = 0     # candle window-cache reads (zero weight)
         self.store_reads = 0     # store-confirmed serves (zero weight)
         self.store_writes = 0    # write-through bar persists (store_write posture)
+        self.capped = 0          # consumer-cap refusals (incl. fill headroom)
         self.exhausted_503 = 0
         self.upstream_errors = 0
 
@@ -191,7 +192,11 @@ class _Stats:
             elif outcome == "store_read":
                 self.store_reads += 1
             elif outcome == "store_write":
-                self.store_writes += 1
+                # store_writes counts ROWS inserted, never attempts (zero-row
+                # re-upserts must not inflate /stats — audit round-3 P-G/P-L).
+                self.store_writes += int(weight or 0)
+            elif outcome == "capped":
+                self.capped += 1
             elif outcome == "exhausted":
                 self.exhausted_503 += 1
             elif outcome == "upstream_error":
@@ -205,6 +210,7 @@ class _Stats:
             self.window_hits = 0
             self.store_reads = 0
             self.store_writes = 0
+            self.capped = 0
             self.exhausted_503 = 0
             self.upstream_errors = 0
 
@@ -218,6 +224,7 @@ class _Stats:
                 total_calls=self.total_calls, hits=self.hits,
                 window_hits=self.window_hits, store_reads=self.store_reads,
                 store_writes=self.store_writes,
+                capped=self.capped,
                 exhausted_503=self.exhausted_503,
                 upstream_errors=self.upstream_errors)
         for _t, consumer, ptype, weight, outcome in live:
@@ -529,10 +536,20 @@ def _window_hit(coin: str, interval: str, count: int) -> bool:
 
 def _store_served(coin: str, interval: str, count: int) -> List[Dict[str, Any]]:
     """Confirmed-only fallback (P0 posture). The forming candle is absent by
-    store design (upsert_bars guard) — callers see partial=false."""
+    store design (upsert_bars guard) — callers see partial=false.
+
+    A corrupt/unopenable store is a LOUD 503 here too (audit round-3): this
+    read path used to raise RuntimeError straight into /candles (route 500).
+    """
     ms = candlestore.MS_PER_INTERVAL.get(interval, 300_000)
     end = int(time.time() * 1000)
-    rows = candlestore.series(coin, interval, t0_ms=end - ms * count)
+    try:
+        rows = candlestore.series(coin, interval, t0_ms=end - ms * count) or []
+    except Exception as e:
+        logger.error("[marketd] store-confirmed read failed for %s %s: %s",
+                     coin, interval, e)
+        raise HTTPException(status_code=503,
+                            detail="candlestore read failed (see marketd log)")
     return rows[-count:]
 
 
@@ -555,23 +572,32 @@ def _store_write_on(cfg: Dict[str, Any]) -> bool:
     return cfg.get("store_write") is True
 
 
-def _cap_int(raw: Any, default: int) -> int:
-    """Positive cap parse: absent/false/0/malformed => the compiled DEFAULT.
+def _cap_int(raw: Any, default: int, ceiling: int = 0) -> int:
+    """Positive capped-int parse: bad/absurd values => the compiled DEFAULT.
 
     A restrictive cap must never bind LOOSER than configured (audit round-2
     F1): int(False)==0 and int(0)==0 used to disable the cap entirely, so
     {"max_range_bars": false} removed the whole-store dump ceiling and
     {"max_fill_chunks": false} let a fill spend len(plans) chunks (probe: 10
-    chunks / 200 weight). Booleans are malformed here — only real numbers or
-    numeric strings count as an operator-supplied cap.
+    chunks / 200 weight). Round-3 additions: json.load turns 1e999/Infinity
+    into float('inf'), whose int() raises OverflowError — a config typo must
+    never 500 the backtest route; and an explicitly huge cap (10**18) defeats
+    the ceiling's purpose, so values above `ceiling` fall to the default too.
+    Booleans are malformed here — only real numbers or numeric strings count.
     """
     if isinstance(raw, bool):
         return int(default)
     try:
         v = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return int(default)
-    return v if v > 0 else int(default)
+    if v <= 0 or (ceiling and v > ceiling):
+        return int(default)
+    return v
+
+
+_CAP_CEILING_RANGE = 1_000_000   # max_range_bars sane upper bound (slots)
+_CAP_CEILING_CHUNKS = 100        # max_fill_chunks sane upper bound (<=2000 w/min)
 
 
 def _writer_ack_ok(cfg: Dict[str, Any]) -> bool:
@@ -635,7 +661,7 @@ def _persist_confirmed(coin: str, interval: str, bars: List[Any],
     # window hit under store_write re-upserts already-stored bars (INSERT OR
     # IGNORE => 0 rows) and must not inflate /stats.
     if stored > 0:
-        STATS.record(consumer, "candleSnapshot", 0, "store_write")
+        STATS.record(consumer, "candleSnapshot", stored, "store_write")
     return stored
 
 
@@ -874,9 +900,15 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
     if t1_ms <= t0_ms:
         raise HTTPException(status_code=400, detail="t1 must be > t0")
     dur = candlestore.MS_PER_INTERVAL[interval]
-    slots = max(0, (t1_ms - t0_ms) // dur)
+    now_ms = int(time.time() * 1000)
+    # Grid-aligned bounds FIRST: the cap must count ALIGNED slots (audit
+    # round-3): with raw floor division an off-grid t0/t1 pair could pass at
+    # raw slots == cap while the scan served cap+1 aligned slots — the
+    # restrictive knob binding one slot LOOSER than configured.
+    s0, s1 = _grid_bounds(t0_ms, t1_ms, dur, now_ms)
+    slots = max(0, (s1 - s0) // dur)
     cap = _cap_int(cfg.get("max_range_bars"),
-                   _MD_DEFAULTS["max_range_bars"])
+                   _MD_DEFAULTS["max_range_bars"], _CAP_CEILING_RANGE)
     if slots > cap:
         raise HTTPException(
             status_code=400,
@@ -884,7 +916,15 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
     # Single-writer rule re-asserted here too (a read must never ride a
     # writer posture flip — same join-point pin as serve_candles).
     _assert_store_reader(cfg)
-    store = candlestore.get_store()
+    # Store OPEN failures must be a loud 503, never an exception into the
+    # route (audit round-3: get_store outside any try -> PermissionError 500).
+    try:
+        store = candlestore.get_store()
+    except Exception as e:
+        logger.error("[marketd] candlestore open failed for %s %s: %s",
+                     coin, interval, e)
+        raise HTTPException(status_code=503,
+                            detail="candlestore open failed (see marketd log)")
     if store is None:
         raise HTTPException(
             status_code=503,
@@ -898,10 +938,6 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                             detail="candlestore read failed (see marketd log)")
     # Zero-weight accounting: never a weight row, never a cap reservation.
     STATS.record(consumer, "candleSnapshot", 0, "store_read")
-    now_ms = int(time.time() * 1000)
-    # Hole counting is GRID-ALIGNED (audit round-2 F11): unaligned t0/t1 used
-    # to inherit the raw offset and undercount the leading slot.
-    s0, s1 = _grid_bounds(t0_ms, t1_ms, dur, now_ms)
     holes, missing = _hole_scan(rows, s0, dur, s1)
     fill_stats = {"requested": bool(fill), "chunks": 0, "weight": 0,
                   "filled_bars": 0, "persisted": False}
@@ -927,7 +963,8 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
         plans, unrecoverable = _fill_plan(
             holes, dur, now_ms, horizon_ms, candlestore.MAX_BARS_PER_FETCH)
         chunks_cap = _cap_int(cfg.get("max_fill_chunks"),
-                              _MD_DEFAULTS["max_fill_chunks"])
+                              _MD_DEFAULTS["max_fill_chunks"],
+                              _CAP_CEILING_CHUNKS)
         if len(plans) > chunks_cap:
             raise HTTPException(
                 status_code=400,
@@ -944,6 +981,7 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
             used = _cap_used(consumer)
             est = len(plans) * w
             if used + est > cap:
+                STATS.record(consumer, "candleSnapshot", 0, "capped")
                 _log_503(consumer, "candleSnapshot",
                          f"consumer_cap(cap={cap:g}/min)")
                 raise HTTPException(

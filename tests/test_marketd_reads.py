@@ -209,3 +209,13 @@ def test_chase_shadow_calls_marketd_series(monkeypatch):
     from hermes_trader.agents import chase_shadow as chs
     chs.log_chase_shadow("FOO", "short", {})       # enabled by default
     assert calls == [("FOO", "1h", 330), ("BTC", "1h", 60)]
+
+
+def test_skip_window_nonfinite_falls_to_default(monkeypatch):
+    # audit round-3: SKIP_S=inf disabled the breaker's expiry permanently.
+    monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "inf")
+    assert hl._read_skip_s() == 120.0
+    monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "nan")
+    assert hl._read_skip_s() == 120.0
+    monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "5")
+    assert hl._read_skip_s() == 5.0

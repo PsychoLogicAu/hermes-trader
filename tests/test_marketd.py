@@ -1255,3 +1255,190 @@ def test_range_holes_grid_aligned_for_unaligned_bounds(client, env):
     # to count only one.
     assert body["missing_bars"] == 2
     assert body["holes"] == [[slot1, slot2], [slot3, slot0 + 4*300_000]]
+
+
+# ── audit round-3 pins (aligned cap slots, OverflowError/ceiling, serve-path
+#    writer ack, stats rows/capped, store-open 503, aborted/persist_error) ──
+
+def test_cap_counts_aligned_slots_and_absurd_values_fail_default(client, env):
+    # Round-3: raw floor slots let an off-grid pair pass at raw==cap while the
+    # aligned scan served cap+1 slots. Also json 1e999 -> inf -> OverflowError
+    # used to 500 the route, and 10**18 defeated the ceiling's purpose.
+    now = int(time.time() * 1000)
+    origin = (now // MS5)*MS5
+    dur = MS5
+    t0 = origin - 10*dur + 100_000          # off-grid leading edge
+    t1 = t0 + 8*dur + 250_000               # raw slots 8, aligned slots 9
+    _set_md(env, {"fetch": False, "max_range_bars": 8})
+    r = _range(client, t0, t1)
+    assert r.status_code == 400, r.text
+    assert "9 slots > max_range_bars=8" in r.json()["detail"]   # aligned, not raw 8
+    # absurd cap values must fall to the compiled default (50000), never
+    # OverflowError -> 500 and never an effectively uncapped 10**18.
+    t0w = origin - 60_001*dur                 # aligned slots 60001 > default 50000
+    for cfg in ({"fetch": False, "max_range_bars": 1e999},
+                {"fetch": False, "max_range_bars": float("inf")},
+                {"fetch": False, "max_range_bars": float("nan")},
+                {"fetch": False, "max_range_bars": 10**18}):
+        _set_md(env, cfg)
+        r = _range(client, t0w, origin)
+        assert r.status_code == 400, (cfg, r.text)
+        assert "max_range_bars=50000" in r.json()["detail"], r.text
+    _set_md(env, {"fetch": False})           # default: the pair is served
+    assert _range(client, t0, t1).status_code == 200
+
+
+def test_serve_write_through_needs_ack(client, env):
+    # Round-3 P-B: deleting the serve-path ack branch left 67 pins green while
+    # a hot-flip persisted without ack. Pin both serve paths at HEAD.
+    _set_md(env, {"fetch": True, "store_write": True})     # no ack
+    st = cs.get_store()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 0
+    assert st.count_bars("BTC", "5m") == 0
+    now = int(time.time() * 1000)
+    end = now - 10*MS5
+    r = client.post("/info", json={"type": "candleSnapshot",
+                                   "req": {"coin": "ETH", "interval": "5m",
+                                           "startTime": end - 10*MS5,
+                                           "endTime": end}},
+                    headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert st.count_bars("ETH", "5m") == 0
+
+
+def test_stats_store_writes_counts_rows_not_attempts(client, env):
+    # Round-3 P-G/P-L: unconditional STATS.record kept 67 pins green while
+    # zero-row re-upserts inflated store_writes. Pin rows-inserted semantics.
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    md.STATS.reset()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 99
+    assert md.STATS.snapshot()["store_writes"] == 99
+    # window hit re-serves; upsert inserts 0 new rows -> no inflation
+    r2 = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                        "count": 100},
+                    headers={"X-Consumer": "main"})
+    assert r2.json()["stored_bars"] == 0
+    assert md.STATS.snapshot()["store_writes"] == 99
+
+
+def test_headroom_refusal_records_capped_tally(client, env):
+    # Round-3: headroom 503 was log-only; /stats must count the refusal.
+    now = int(time.time() * 1000)
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    slot = lambda i: base - 10*60_000 + i*60_000
+    st.upsert_bars("BTC", "1m",
+                   [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
+                     "c": 1.0, "v": 1.0} for i in (0, 5, 9)])
+    _set_md(env, {"fetch": True, "consumer_caps": {"analysis": 20}})
+    md.STATS.reset()
+    r = _range(client, slot(0), slot(9) + 60_000, interval="1m", fill=1)
+    assert r.status_code == 503
+    assert md.STATS.snapshot()["capped"] >= 1
+
+
+def test_candles_range_store_open_failure_is_503(client, env, monkeypatch):
+    # Round-3: get_store() outside any try raised PermissionError -> route 500.
+    now = int(time.time() * 1000)
+    _set_md(env, {"fetch": False})
+
+    def boom():
+        raise PermissionError("open denied")
+
+    monkeypatch.setattr(cs, "get_store", boom)
+    r = _range(client, now - 10*MS5, now)
+    assert r.status_code == 503
+    assert "open failed" in r.json()["detail"]
+
+
+def test_serve_candles_corrupt_store_is_503(client, env, monkeypatch):
+    # Round-3: fetch:false serve read raised RuntimeError into /candles (500).
+    _set_md(env, {"fetch": False})
+
+    class _Boom:
+        def series(self, *a, **k):
+            raise RuntimeError("database disk image is malformed")
+
+    monkeypatch.setattr(cs, "get_store", lambda: _Boom())
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 503
+    assert "read failed" in r.json()["detail"]
+
+
+def _two_hole_range(client, env, monkeypatch, persist=False):
+    now = int(time.time() * 1000)
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    slot = lambda i: base - 10*60_000 + i*60_000
+    st.upsert_bars("BTC", "1m",
+                   [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
+                     "c": 1.0, "v": 1.0} for i in (0, 5, 9)])
+    calls = {"n": 0}
+
+    def bars_for(payload, consumer, write_through=True):
+        calls["n"] += 1
+        cs_ms = int(payload["req"]["startTime"])
+        return [{"t": cs_ms, "o": "1", "h": "1", "l": "1", "c": "1", "v": "1"}]
+
+    monkeypatch.setattr(md, "_historical_candles", bars_for)
+    return slot(0), slot(9) + 60_000, calls
+
+
+def test_fill_late_refusal_keeps_paid_fills(client, env, monkeypatch):
+    # Round-3: no pin exercised the aborted path (F9's 'keeps metered data').
+    t0, t1, calls = _two_hole_range(client, env, monkeypatch)
+    real = md._historical_candles
+    state = {"n": 0}
+
+    def flaky(payload, consumer, write_through=True):
+        state["n"] += 1
+        if state["n"] >= 2:
+            raise md.HTTPException(status_code=503,
+                                   detail="late cap refusal")
+        return real(payload, consumer, write_through)
+
+    monkeypatch.setattr(md, "_historical_candles", flaky)
+    _set_md(env, {"fetch": True})
+    body = _range(client, t0, t1, interval="1m", fill=1).json()
+    assert body["fill"]["chunks"] == 1
+    assert body["fill"]["aborted"] == "late cap refusal"
+    assert body["fill"]["filled_bars"] >= 1
+
+
+def test_fill_persist_failure_served_with_error(client, env, monkeypatch):
+    # Round-3: persist_error path (docs claim) had no pin.
+    t0, t1, _ = _two_hole_range(client, env, monkeypatch)
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    st = cs.get_store()
+
+    def boom(*a, **k):
+        raise RuntimeError("sqlite disk I/O")
+
+    monkeypatch.setattr(st, "upsert_bars", boom)
+    body = _range(client, t0, t1, interval="1m", fill=1, persist=1).json()
+    assert body["fill"]["persisted"] is False
+    assert body["fill"]["persist_error"] == "sqlite disk I/O"
+    assert body["fill"]["filled_bars"] >= 1
+
+
+def test_cap_used_counts_exact_window_boundary(client, env, monkeypatch):
+    # Round-3 P-K: the 60s cap-window boundary had no pin; a strict-> swap
+    # would silently drop an exact-boundary reservation's weight.
+    import collections
+    fixed = 1_000_000.0
+    monkeypatch.setattr(md.time, "time", lambda: fixed)
+    md._RESERVE.clear()
+    md._RESERVE["analysis"] = collections.deque(
+        [(fixed - 60.0, 40.0), (fixed - 59.999, 20.0)])
+    assert md._cap_used("analysis") == 60.0          # boundary counted
+    md._RESERVE.clear()

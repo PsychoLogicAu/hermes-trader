@@ -19,6 +19,7 @@ Rate limit management:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -250,7 +251,7 @@ _READ_LATCH = {"fails": 0, "until": 0.0}
 def _read_fail_threshold() -> int:
     try:
         return max(1, int(os.environ.get("HERMES_MARKETD_READ_FAILS", "3")))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 3
 
 
@@ -259,7 +260,9 @@ def _read_skip_s() -> float:
         v = float(os.environ.get("HERMES_MARKETD_READ_SKIP_S", "120"))
     except (TypeError, ValueError):
         v = 120.0
-    return v if v > 0 else 120.0
+    # Round-3: SKIP_S=inf would permanently skip the marketd attempt; a typo
+    # must never disarm the lever forever.
+    return v if (math.isfinite(v) and v > 0) else 120.0
 
 
 def _marketd_reads_on() -> bool:

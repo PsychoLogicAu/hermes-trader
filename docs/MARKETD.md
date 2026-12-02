@@ -89,12 +89,18 @@ public port; no auth (LAN-trust, same as llama-net seats).
   `missing_bars`/`holes` count GRID slots: unaligned `t0`/`t1` are rounded to
   the interval grid and the forming-bar boundary is excluded, so an off-grid
   request can neither undercount the leading slot nor count the forming candle
-  as missing.
+  as missing. The `max_range_bars` cap counts ALIGNED slots too — an off-grid
+  pair can never pass at raw slots == cap while the scan serves cap+1.
   Per-request cap `max_range_bars` (default 50,000 slots) → 400 beyond; absent,
   `false`, `0` and malformed values fall to that default — a restrictive cap
-  never binds looser than configured. 400 on `t1 <= t0` / unknown interval;
-  503 LOUD on a corrupt store read (never a silent empty series). Zero-weight
-  reads never reserve a consumer cap.
+  never binds looser than configured. Accepted values are sane-bounded
+  (`max_range_bars` <= 1,000,000; `max_fill_chunks` <= 100); a non-finite value
+  (`inf`/`nan`/`1e999` via json.load) falls to the default — never an
+  OverflowError 500 and never an effectively-uncapped 10**18.
+  400 on `t1 <= t0` / unknown interval; 503 LOUD on a corrupt or unopenable
+  store (both `candles_range` and the `fetch:false` serve path), never a silent
+  empty series and never a route 500. Zero-weight reads never reserve a
+  consumer cap.
   `fill=1` fills recoverable holes by METERED candleSnapshot windows through
   marketd (w20/call, bucket wait, consumer cap; ceiling `max_fill_chunks`,
   default 8 => <=160 weight, refused 400 past it — same false/0/malformed parse
@@ -126,7 +132,8 @@ public port; no auth (LAN-trust, same as llama-net seats).
   so the ack is the deliberate cutover signal.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
-  cache hit/window_hit/store_read tallies.
+  cache hit/window_hit/store_read tallies; `capped` counts consumer-cap
+  refusals (incl. fill headroom), so a refusal is visible without the log.
 - `GET /healthz` — bucket state + postures + store presence. `store_write`
   (write-through armed) and `store_write_acked` (writer ack present) are
   reported so an operator can see the writer posture without grepping config;
@@ -217,10 +224,12 @@ holds: `bucket_capacity` / `refill_per_sec`, `ttl_s` per interval,
 `snapshot_ttl_s` (mids/ctx), `candle_store.backfill_interval_min`,
 `backfill_max_weight_per_min`, `max_store_mb`, `max_candle_bars` (latest-N
 serve cap, 5000), `max_range_bars` (candles_range window cap, 50,000 slots;
-absent/`false`/`0`/malformed fall to the default — a route must never 500 on
-a config typo, and a restrictive cap must never bind looser than configured),
-`max_fill_chunks` (candles_range fill window ceiling, default 8; same parse
-rule), `store_write` (opt-in sole-writer posture: write-through of every
+absent/`false`/`0`/malformed/non-finite values fall to the default — a route
+must never 500 on a config typo, and a restrictive cap must never bind looser
+than configured; values above the sane ceiling (1,000,000 slots) fall to the
+default too),
+`max_fill_chunks` (candles_range fill window ceiling, default 8, sane ceiling
+100; same parse rule), `store_write` (opt-in sole-writer posture: write-through of every
 confirmed bar marketd fetches + fill persist=1; default false) and its required
 `writer_ack` (`"p2"`). The writer role is armed by EITHER `candle_store.enabled`
 OR `store_write:true`; both refuse to boot without `writer_ack:"p2"` — the ack
@@ -234,7 +243,9 @@ legacy direct store read). When on, `decision_voice`/`chase_shadow` annotations
 read confirmed bars via zero-weight `GET /candles_range`; any fault fails open
 to the direct store read with a capped warning. A failure latch
 (`HERMES_MARKETD_READ_FAILS`, default 3 consecutive; `HERMES_MARKETD_READ_SKIP_S`,
-default 120s) stops the HTTP attempt once marketd is hanging, so a 179-coin
+default 120s; non-finite/`<=0` values fall back to 120s, so a typo can never
+disarm the breaker forever) stops the HTTP attempt once marketd is hanging,
+so a 179-coin
 scan cannot lose its wall to per-call timeouts (`HERMES_MARKETD_READ_TIMEOUT_S`,
 default 4s).
 
