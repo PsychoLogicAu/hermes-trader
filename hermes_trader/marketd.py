@@ -184,6 +184,12 @@ class _Stats:
                outcome: str) -> None:
         with self._lock:
             self.entries.append((time.time(), consumer, ptype, weight, outcome))
+            if outcome == "store_write":
+                # Persists PIGGYBACK on a serve call: `weight` carries ROWS
+                # inserted (never HL demand), so it must not add a second call
+                # or a weight row (audit round-3 R3-2).
+                self.store_writes += int(weight or 0)
+                return
             self.total_calls += 1
             if outcome == "hit":
                 self.hits += 1
@@ -191,10 +197,6 @@ class _Stats:
                 self.window_hits += 1
             elif outcome == "store_read":
                 self.store_reads += 1
-            elif outcome == "store_write":
-                # store_writes counts ROWS inserted, never attempts (zero-row
-                # re-upserts must not inflate /stats — audit round-3 P-G/P-L).
-                self.store_writes += int(weight or 0)
             elif outcome == "capped":
                 self.capped += 1
             elif outcome == "exhausted":
@@ -228,9 +230,9 @@ class _Stats:
                 exhausted_503=self.exhausted_503,
                 upstream_errors=self.upstream_errors)
         for _t, consumer, ptype, weight, outcome in live:
-            # hits and zero-weight reads must not appear as weight rows
-            # (audit minor: 0-weight entries created misleading consumer rows)
-            if weight <= 0 or outcome == "hit":
+            # hits, zero-weight reads and store_write rows (ROW counts, not
+            # HL demand — round-3 R3-2) must not appear as weight rows.
+            if weight <= 0 or outcome in ("hit", "store_write"):
                 continue
             per_consumer[consumer] = per_consumer.get(consumer, 0.0) + weight
             per_type[ptype] = per_type.get(ptype, 0.0) + weight
@@ -1013,9 +1015,15 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
             fill_stats["filled_bars"] = len(new)
             if persist and new:
                 try:
-                    fill_stats["stored_bars"] = int(store.upsert_bars(
+                    stored = int(store.upsert_bars(
                         coin, interval, new, now_ms=now_ms))
+                    fill_stats["stored_bars"] = stored
                     fill_stats["persisted"] = True
+                    # Fill persists are marketd store writes too: count ROWS
+                    # in /stats (round-3 R3-1; the serve path records its own).
+                    if stored > 0:
+                        STATS.record(consumer, "candleSnapshot", stored,
+                                     "store_write")
                 except Exception as e:  # weight already spent: serve the fill
                     logger.error("[marketd] fill persist failed for %s %s: %s",
                                  coin, interval, e)

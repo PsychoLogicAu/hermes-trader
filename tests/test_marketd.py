@@ -1045,11 +1045,17 @@ def test_candles_range_persist_stores_fill_under_store_write(client, env):
     before = st.count_bars("BTC", "5m")
     _set_md(env, {"fetch": True, "store_write": True,
                   "writer_ack": "p2"})
+    md.STATS.reset()
     body = _range(client, hole_start - 10 * MS5, hole_end + 5 * MS5,
                   fill=1, persist=1).json()
     assert body["missing_bars"] == 0
     assert body["fill"]["persisted"] is True
     assert body["fill"]["stored_bars"] == 4
+    # fill persists are marketd writes too: rows land in /stats store_writes
+    # (round-3 R3-1), and row counts never inflate the HL weight rows (R3-2).
+    assert md.STATS.snapshot()["store_writes"] == 4
+    assert md.STATS.snapshot()["weight_per_consumer"].get("analysis") == \
+        body["fill"]["weight"]
     # the interior hole is now HEALED in the shared store (main is not the
     # only writer for these bars; INSERT OR IGNORE keeps existing rows)
     assert st.count_bars("BTC", "5m") == before + 4
@@ -1321,12 +1327,19 @@ def test_stats_store_writes_counts_rows_not_attempts(client, env):
     assert r.status_code == 200
     assert r.json()["stored_bars"] == 99
     assert md.STATS.snapshot()["store_writes"] == 99
+    # store_write rows are NOT HL demand: weight rows stay the serve's 20 w
+    # and the persist adds no call (round-3 R3-2 conflation pin).
+    snap = md.STATS.snapshot()
+    assert snap["weight_per_consumer"].get("main") == 20.0, snap
+    assert snap["total_calls"] == 1, snap
     # window hit re-serves; upsert inserts 0 new rows -> no inflation
     r2 = client.get("/candles", params={"coin": "BTC", "interval": "5m",
                                         "count": 100},
                     headers={"X-Consumer": "main"})
     assert r2.json()["stored_bars"] == 0
     assert md.STATS.snapshot()["store_writes"] == 99
+    # two serves = two calls; the 0-row re-upsert adds NO third call row
+    assert md.STATS.snapshot()["total_calls"] == 2
 
 
 def test_headroom_refusal_records_capped_tally(client, env):
@@ -1375,14 +1388,14 @@ def test_serve_candles_corrupt_store_is_503(client, env, monkeypatch):
     assert "read failed" in r.json()["detail"]
 
 
-def _two_hole_range(client, env, monkeypatch, persist=False):
+def _two_hole_range(client, env, monkeypatch, spots=(0, 5, 9)):
     now = int(time.time() * 1000)
     base = (now // 60_000)*60_000
     st = cs.get_store()
     slot = lambda i: base - 10*60_000 + i*60_000
     st.upsert_bars("BTC", "1m",
                    [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
-                     "c": 1.0, "v": 1.0} for i in (0, 5, 9)])
+                     "c": 1.0, "v": 1.0} for i in spots])
     calls = {"n": 0}
 
     def bars_for(payload, consumer, write_through=True):
@@ -1391,7 +1404,7 @@ def _two_hole_range(client, env, monkeypatch, persist=False):
         return [{"t": cs_ms, "o": "1", "h": "1", "l": "1", "c": "1", "v": "1"}]
 
     monkeypatch.setattr(md, "_historical_candles", bars_for)
-    return slot(0), slot(9) + 60_000, calls
+    return slot(0), slot(max(spots)) + 60_000, calls
 
 
 def test_fill_late_refusal_keeps_paid_fills(client, env, monkeypatch):
@@ -1429,6 +1442,65 @@ def test_fill_persist_failure_served_with_error(client, env, monkeypatch):
     assert body["fill"]["persisted"] is False
     assert body["fill"]["persist_error"] == "sqlite disk I/O"
     assert body["fill"]["filled_bars"] >= 1
+
+
+def test_store_write_strict_true_with_ack_persists_nothing(client, env):
+    # Round-3 R3-3: the strict-True rule (single-writer safety) was unpinned;
+    # bool() mutation made "false"/1/0 configs a store writer.
+    st = cs.get_store()
+    assert st is not None
+    for val in ("false", "true", 1, 0, 2.0):
+        _set_md(env, {"fetch": True, "store_write": val,
+                      "writer_ack": "p2"})
+        r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                           "count": 100},
+                       headers={"X-Consumer": "main"})
+        assert r.status_code == 200
+        assert r.json()["stored_bars"] == 0, val
+        assert st.count_bars("BTC", "5m") == 0, val
+        h = client.get("/healthz").json()
+        assert h["store_write"] is False, val
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    assert client.get("/healthz").json()["store_write"] is True
+
+
+def test_fill_late_refusal_stops_the_loop(client, env, monkeypatch):
+    # Round-3 coverage: break->continue survived the 2-chunk pin; a 3-hole
+    # fixture proves no chunk AFTER the refusal is ever issued.
+    t0, t1, _ = _two_hole_range(client, env, monkeypatch, spots=(0, 4, 8, 12))
+    real = md._historical_candles
+    state = {"n": 0}
+
+    def flaky(payload, consumer, write_through=True):
+        state["n"] += 1
+        if state["n"] >= 2:
+            raise md.HTTPException(status_code=503, detail="late cap refusal")
+        return real(payload, consumer, write_through)
+
+    monkeypatch.setattr(md, "_historical_candles", flaky)
+    _set_md(env, {"fetch": True})
+    body = _range(client, t0, t1, interval="1m", fill=1).json()
+    assert body["fill"]["chunks"] == 1
+    assert body["fill"]["aborted"] == "late cap refusal"
+    assert body["fill"]["filled_bars"] == 1
+    assert state["n"] == 2          # chunk 2 refused; chunk 3 NEVER issued
+
+
+def test_cap_reserve_keeps_exact_boundary_reservation(client, env, monkeypatch):
+    # Round-3 coverage: _cap_reserve's `t < now-60` eviction was unpinned;
+    # `<=` would silently drop an exact-boundary reservation from the sum.
+    import collections
+    fixed = 1_000_000.0
+    monkeypatch.setattr(md.time, "time", lambda: fixed)
+    md._RESERVE.clear()
+    md._RESERVE["analysis"] = collections.deque([(fixed - 60.0, 60.0)])
+    with pytest.raises(md.HTTPException) as exc:
+        md._cap_reserve("analysis", "candleSnapshot", 1,
+                        {"consumer_caps": {"analysis": 60}})
+    assert exc.value.status_code == 503
+    assert "61.0>60" in exc.value.detail
+    assert md._cap_used("analysis") == 60.0   # boundary entry retained
+    md._RESERVE.clear()
 
 
 def test_cap_used_counts_exact_window_boundary(client, env, monkeypatch):

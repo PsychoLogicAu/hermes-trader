@@ -212,10 +212,26 @@ def test_chase_shadow_calls_marketd_series(monkeypatch):
 
 
 def test_skip_window_nonfinite_falls_to_default(monkeypatch):
-    # audit round-3: SKIP_S=inf disabled the breaker's expiry permanently.
+    # audit round-3: SKIP_S=inf disabled the breaker's expiry permanently;
+    # 0/negative would make it expire immediately (skip armed forever).
     monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "inf")
     assert hl._read_skip_s() == 120.0
     monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "nan")
     assert hl._read_skip_s() == 120.0
+    monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "0")
+    assert hl._read_skip_s() == 120.0
+    monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "-5")
+    assert hl._read_skip_s() == 120.0
     monkeypatch.setenv("HERMES_MARKETD_READ_SKIP_S", "5")
     assert hl._read_skip_s() == 5.0
+
+
+def test_read_fail_threshold_clamps_nonpositive(monkeypatch):
+    # audit round-3 coverage: max(1, ...) was unpinned; FAILS=0 would latch
+    # the breaker on the FIRST fault (0 >= 0) in the mutated build.
+    monkeypatch.setenv("HERMES_MARKETD_READ_FAILS", "0")
+    assert hl._read_fail_threshold() == 1
+    monkeypatch.setenv("HERMES_MARKETD_READ_FAILS", "-1")
+    assert hl._read_fail_threshold() == 1
+    monkeypatch.setenv("HERMES_MARKETD_READ_FAILS", "3")
+    assert hl._read_fail_threshold() == 3

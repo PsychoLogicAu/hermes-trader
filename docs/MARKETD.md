@@ -137,8 +137,10 @@ public port; no auth (LAN-trust, same as llama-net seats).
 - `GET /healthz` — bucket state + postures + store presence. `store_write`
   (write-through armed) and `store_write_acked` (writer ack present) are
   reported so an operator can see the writer posture without grepping config;
-  `/stats` `store_writes` counts ROWS actually inserted (window hits re-upsert
-  nothing and do not inflate it). Both /stats and
+  `/stats` `store_writes` counts ROWS actually inserted — serve, historical and
+  fill persists alike (window hits re-upsert nothing and do not inflate it);
+  these persist rows piggyback on a serve call, so they add no weight row and no
+  call count — `weight_per_consumer`/`weight_per_type` stay HL demand.
   /healthz are event-loop routes + upstream inflight is semaphore-bounded
   (`HERMES_MARKETD_MAX_INFLIGHT`, default 4) so they stay answering under a
   stalled HL (audit I4).
