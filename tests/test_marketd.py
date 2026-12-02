@@ -849,10 +849,12 @@ def _anchored_bars(start_ms, n, interval_ms=MS5):
              "l": "0.5", "c": "1.5", "v": "10"} for i in range(n)]
 
 
-def _range(client, t0, t1, coin="BTC", interval="5m", consumer="analysis"):
-    return client.get("/candles_range",
-                      params={"coin": coin, "interval": interval,
-                              "t0": t0, "t1": t1},
+def _range(client, t0, t1, coin="BTC", interval="5m", consumer="analysis",
+           fill=0):
+    params = {"coin": coin, "interval": interval, "t0": t0, "t1": t1}
+    if fill:
+        params["fill"] = fill
+    return client.get("/candles_range", params=params,
                       headers={"X-Consumer": consumer})
 
 
@@ -938,3 +940,79 @@ def test_candles_range_writer_role_refused(client, env):
     assert _range(client, 0, 10 * MS5).status_code == 500
     _set_md(env, {"fetch": False, "writer_ack": "p2"})
     assert _range(client, 0, 10 * MS5).status_code == 200
+
+
+# ── candles_range fill=1: metered gap fill for backtests (t_ee05f12f) ──
+#   The class these pins make un-shippable: a backtest fill that silently
+#   spends unbounded HL weight, pretends HL can return pre-retention bars, or
+#   mutates the shared store (main must stay the sole writer).
+
+def test_candles_range_fill_fills_recoverable_hole(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    hole_end = hole_start + 4 * MS5          # exactly 4 slots missing
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_start - 10 * MS5, 10))
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
+    stored_before = st.count_bars("BTC", "5m")
+    t0, t1 = hole_start - 10 * MS5, hole_end + 5 * MS5
+    _set_md(env, {"fetch": True})
+    before = _range(client, t0, t1).json()
+    assert before["missing_bars"] == 4
+    assert before["fill"]["requested"] is False
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+    r = _range(client, t0, t1, fill=1)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["missing_bars"] == 0 and body["holes"] == []
+    assert body["fill"] == {"requested": True, "chunks": 1, "weight": 20,
+                            "filled_bars": 4, "persisted": False}
+    ts = [b["t"] for b in body["bars"]]
+    assert ts == sorted(ts) and len(ts) == 19
+    assert all(hole_start + i * MS5 in ts for i in range(4))
+    # METERED once, through the same candleSnapshot path as every other fetch
+    assert [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+    # never persisted: main remains the sole store writer
+    assert st.count_bars("BTC", "5m") == stored_before
+
+
+def test_candles_range_fill_needs_fetch_posture(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(hole_start, 2))
+    _set_md(env, {"fetch": False})
+    r = _range(client, hole_start, hole_start + 10 * MS5, fill=1)
+    assert r.status_code == 503
+    assert "fetch:true" in r.json()["detail"]
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_candles_range_fill_reports_unrecoverable_old_hole(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    # 25 days back: past the 5m retention tier (17 days) => HL returns []
+    hole_start = base - 25 * 86_400_000
+    hole_end = hole_start + 100 * MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
+    _set_md(env, {"fetch": True})
+    body = _range(client, hole_start, hole_end + 5 * MS5, fill=1).json()
+    assert body["missing_bars"] == 100
+    assert body["unrecoverable"] == [[hole_start, hole_end]]
+    assert body["fill"]["chunks"] == 0 and body["fill"]["weight"] == 0
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_candles_range_fill_chunk_budget_refuses_loud(client, env):
+    now = int(time.time() * 1000)
+    base = (now // 60_000) * 60_000
+    # 1m retention = 3.5 days = 5,040 bars; full-tier hole needs 2 windows
+    hole_start = base - 5_040 * 60_000
+    hole_end = base - 60_000
+    _set_md(env, {"fetch": True, "max_fill_chunks": 1})
+    r = _range(client, hole_start, hole_end, interval="1m", fill=1)
+    assert r.status_code == 400
+    assert "max_fill_chunks" in r.json()["detail"]
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"
+                and c.get("req", {}).get("interval") == "1m"]

@@ -26,6 +26,10 @@ Postures (marketd-config JSON at HERMES_MARKETD_CONFIG, hot ~5s):
   max_range_bars per-request slot cap for GET /candles_range (exact-window
                  store reads: ZERO HL weight, posture-independent — the
                  backtest/replay surface; holes reported, never masked)
+  max_fill_chunks per-request ceiling on candles_range fill=1 windows (each
+                 window is a metered candleSnapshot passthrough at w20; past
+                 the cap the fill is refused, never burst-spent; fills are
+                 returned to the caller and never persisted)
 
 NEVER in scope: /exchange, signing, keys. Read-only market data, bound to
 llama-net; consumers are LAN-trusted (same posture as the llama-net seats).
@@ -62,6 +66,10 @@ _MD_DEFAULTS: Dict[str, Any] = {
     # one response so a replay cannot ask for a whole-store dump. Absent/0 =
     # use this default; malformed fails to the default (never a route 500).
     "max_range_bars": 50000,
+    # Per-request ceiling on fill candleSnapshot windows for candles_range
+    # (each window = weight 20): 8 => <=160 weight. Refused loudly (400) past
+    # this — a backtest must never burst an unbounded share of the fleet pool.
+    "max_fill_chunks": 8,
     # Per-consumer weight caps (t_04e1805c option B): {label: weight/min}.
     # Absent label or 0 = uncapped => SHIPS INERT; a cap exists only because
     # the hot config names one (same lever culture as fetch:false).
@@ -603,8 +611,92 @@ def serve_candles(coin: str, interval: str, count: int,
 
 # ── historical range reads (backtests / replays) ────────────────────────
 
+def _hole_scan(rows: List[Dict[str, Any]], t0_ms: int, dur: int,
+               t1_ms: int) -> Tuple[List[List[int]], int]:
+    """Holes in a bar series over [t0, t1): [[start_t, end_t]...], missing.
+
+    Bars are open-times on the interval grid; a missing slot is a real gap
+    (the store never holds a forming candle), never "flat".
+    """
+    holes: List[List[int]] = []
+    missing = 0
+    prev = t0_ms
+    for r in rows:
+        t = int(r["t"])
+        gap = (t - prev) // dur
+        if gap > 0:
+            missing += gap
+            holes.append([prev, t])
+        prev = t + dur
+    tail = (t1_ms - prev) // dur
+    if tail > 0:
+        missing += tail
+        holes.append([prev, t1_ms])
+    return holes, missing
+
+
+def _norm_fill_bars(raw: Any, cs: int, ce: int, dur: int,
+                    now_ms: int) -> List[Dict[str, Any]]:
+    """Normalize a candleSnapshot payload into confirmed bars inside [cs, ce).
+
+    HL passthrough payloads carry numeric STRINGS and the store carries
+    float32 — callers must never assume one shape, so normalize here. The
+    forming bar (t + dur > now) is dropped exactly as the store's upsert
+    guard drops it: a backtest may never see an unclosed bar as confirmed.
+    """
+    out: List[Dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return out
+    for b in raw:
+        if not isinstance(b, dict):
+            continue
+        try:
+            t = int(b["t"])
+            o, h, l, c = (float(b["o"]), float(b["h"]),
+                          float(b["l"]), float(b["c"]))
+            v = float(b.get("v") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (cs <= t < ce) or t + dur > now_ms:
+            continue
+        out.append({"t": t, "o": o, "h": h, "l": l, "c": c, "v": v})
+    return out
+
+
+def _fill_plan(holes: List[List[int]], dur: int, now_ms: int,
+               horizon_ms: float, max_bars: int) -> Tuple[List[Tuple[int, int]],
+                                                         List[List[int]]]:
+    """Chunk recoverable holes into candleSnapshot windows, newest-first.
+
+    Recoverable = inside HL's retention tier (older slots are silently [] at
+    HL, so they stay holes and are reported ``unrecoverable``). Windows are
+    <= MAX_BARS_PER_FETCH bars (HL truncates past the cap) and stop at the
+    last CONFIRMED bar boundary (never the forming candle).
+    """
+    lo_fill = now_ms - horizon_ms
+    confirmed_end = (now_ms // dur) * dur
+    plans: List[Tuple[int, int]] = []
+    unrecoverable: List[List[int]] = []
+    for s, e in holes:
+        s2 = max(int(s), int(lo_fill))
+        e2 = min(int(e), int(confirmed_end))
+        if e2 <= s2:
+            unrecoverable.append([int(s), int(e)])
+            continue
+        if s2 > int(s):
+            unrecoverable.append([int(s), s2])
+        if int(e) > e2:
+            unrecoverable.append([e2, int(e)])
+        hi = e2
+        while hi > s2:
+            start = max(s2, hi - max_bars * dur)
+            plans.append((int(start), int(hi)))
+            hi = start
+    return plans, unrecoverable
+
+
 def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
-                  consumer: str) -> Dict[str, Any]:
+                  consumer: str, fill: bool = False) -> Dict[str, Any]:
     """Confirmed bars over an EXACT [t0, t1) window, served from the store.
 
     Zero HL weight by construction (a store read never touches the bucket or
@@ -614,6 +706,17 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
     Holes are reported EXPLICITLY (the store's confirmed-bar guard means a
     missing slot is a real gap, not a forming candle), never masked as full
     coverage: a replay must be able to tell "no data" from "flat".
+
+    ``fill=True``: after the store read, recoverable holes are filled by
+    METERED candleSnapshot windows through marketd (the fleet's only HL
+    fetch path): weight 20/call, bucket wait, and the consumer's cap apply
+    exactly as for any other upstream fetch. Only holes inside HL's retention
+    tier for the interval are fillable; older slots stay in ``unrecoverable``
+    (HL silently returns [] there — the store is the only copy of that tape).
+    Fills are RETURNED, never persisted: the main container stays the sole
+    store writer (single-writer invariant). Per-request chunk budget
+    ``max_fill_chunks`` (default 8 => <=160 weight) refuses loudly rather
+    than spending an unbounded burst from a backtest.
     """
     cfg = marketd_config()
     if interval not in candlestore.MS_PER_INTERVAL:
@@ -648,24 +751,55 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                      "[%s,%s): %s", coin, interval, t0_ms, t1_ms, e)
         raise HTTPException(status_code=503,
                             detail="candlestore read failed (see marketd log)")
-    holes: List[List[int]] = []
-    missing = 0
-    prev = t0_ms
-    for r in rows:
-        gap = (int(r["t"]) - prev) // dur
-        if gap > 0:
-            missing += gap
-            holes.append([prev, int(r["t"])])
-        prev = int(r["t"]) + dur
-    tail = (t1_ms - prev) // dur
-    if tail > 0:
-        missing += tail
-        holes.append([prev, t1_ms])
     # Zero-weight accounting: never a weight row, never a cap reservation.
     STATS.record(consumer, "candleSnapshot", 0, "store_read")
+    holes, missing = _hole_scan(rows, t0_ms, dur, t1_ms)
+    fill_stats = {"requested": bool(fill), "chunks": 0, "weight": 0,
+                  "filled_bars": 0, "persisted": False}
+    unrecoverable: List[List[int]] = []
+    if fill and holes:
+        if not _fetch_on(cfg):
+            raise HTTPException(
+                status_code=503,
+                detail="fill needs marketd posture fetch:true — refusing to "
+                       "spend upstream weight under fetch:false")
+        now_ms = int(time.time() * 1000)
+        horizon_ms = candlestore.horizon_days(interval) * candlestore.DAY_MS
+        plans, unrecoverable = _fill_plan(
+            holes, dur, now_ms, horizon_ms, candlestore.MAX_BARS_PER_FETCH)
+        chunks_raw = cfg.get("max_fill_chunks",
+                             _MD_DEFAULTS["max_fill_chunks"])
+        try:
+            chunks_cap = int(chunks_raw)
+        except (TypeError, ValueError):
+            chunks_cap = int(_MD_DEFAULTS["max_fill_chunks"])
+        if chunks_cap > 0 and len(plans) > chunks_cap:
+            raise HTTPException(
+                status_code=400,
+                detail=f"fill needs {len(plans)} candleSnapshot windows > "
+                       f"max_fill_chunks={chunks_cap} — narrow the window or "
+                       f"raise the knob")
+        w = endpoint_weight("candleSnapshot")
+        fetched: Dict[int, Dict[str, Any]] = {}
+        for cs, ce in plans:
+            payload = {"type": "candleSnapshot",
+                       "req": {"coin": coin, "interval": interval,
+                               "startTime": int(cs), "endTime": int(ce)}}
+            raw = _historical_candles(payload, consumer)
+            fill_stats["chunks"] += 1
+            fill_stats["weight"] += w
+            for b in _norm_fill_bars(raw, int(cs), int(ce), dur, now_ms):
+                fetched[b["t"]] = b
+        if fetched:
+            existing = {int(r["t"]): r for r in rows}
+            new = [b for b in fetched.values() if b["t"] not in existing]
+            rows = sorted(list(existing.values()) + new, key=lambda r: r["t"])
+            fill_stats["filled_bars"] = len(new)
+    holes, missing = _hole_scan(rows, t0_ms, dur, t1_ms)
     return {"coin": coin, "interval": interval, "t0": t0_ms, "t1": t1_ms,
             "source": "store-range", "partial": False, "bars": rows,
-            "holes": holes, "missing_bars": missing}
+            "holes": holes, "missing_bars": missing,
+            "unrecoverable": unrecoverable, "fill": fill_stats}
 
 
 # ── app ─────────────────────────────────────────────────────────────────
@@ -797,14 +931,19 @@ def candles(request: Request, coin: str = Query(...), interval: str = "5m",
 @app.get("/candles_range")
 def candles_range_route(request: Request, coin: str = Query(...),
                         interval: str = "5m",
-                        t0: int = Query(...), t1: int = Query(...)
-                        ) -> Dict[str, Any]:
+                        t0: int = Query(...), t1: int = Query(...),
+                        fill: int = 0) -> Dict[str, Any]:
     """Confirmed bars over an exact [t0, t1) window (epoch ms), zero weight.
 
     Backtest/replay surface: never opens the store file itself, never spends
-    HL weight, reports holes explicitly. See candles_range() for semantics.
+    HL weight without ``fill=1``, reports holes explicitly. ``fill=1`` fills
+    recoverable holes via METERED candleSnapshot windows (w20/call, bucket
+    wait, consumer cap; capped by max_fill_chunks); only holes inside HL's
+    retention tier are fillable — older slots come back in ``unrecoverable``.
+    Fills are returned, never persisted (main stays the sole store writer).
     """
-    return candles_range(coin, interval, t0, t1, _consumer_of(request))
+    return candles_range(coin, interval, t0, t1, _consumer_of(request),
+                         fill=bool(fill))
 
 
 @app.get("/healthz")

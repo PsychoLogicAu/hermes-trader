@@ -5,6 +5,7 @@
   "writer_ack": null,
   "max_candle_bars": 5000,
   "max_range_bars": 50000,
+  "max_fill_chunks": 8,
   "candle_store": { "enabled": false },
   "consumer_caps": {}
 }

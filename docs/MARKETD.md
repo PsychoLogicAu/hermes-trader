@@ -88,7 +88,14 @@ public port; no auth (LAN-trust, same as llama-net seats).
   as flat; the store's confirmed-bar guard means no forming candle rides it).
   Per-request cap `max_range_bars` (default 50,000 slots) → 400 beyond; 400
   on `t1 <= t0` / unknown interval; 503 LOUD on a corrupt store read (never a
-  silent empty series). Zero-weight reads never reserve a consumer cap.
+  silent empty series. Zero-weight reads never reserve a consumer cap.
+  `fill=1` fills recoverable holes by METERED candleSnapshot windows through
+  marketd (w20/call, bucket wait, consumer cap; ceiling `max_fill_chunks`,
+  default 8 => <=160 weight, refused 400 past it). Only holes inside HL's
+  retention tier for the interval are fillable; older slots are returned in
+  `unrecoverable` (HL silently returns [] there — the store is the only copy
+  of that tape). Fills are RETURNED, never persisted (main remains the sole
+  store writer).
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
   cache hit/window_hit/store_read tallies.
