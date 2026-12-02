@@ -104,7 +104,12 @@ public port; no auth (LAN-trust, same as llama-net seats).
   (`windows × 20`) exceeds the consumer's remaining cap headroom is refused
   503 BEFORE any spend; if a late per-chunk refusal still lands, the fills
   already paid for are kept and served with `fill.aborted` set (metered data
-  is never discarded). `persist=1` (with fill) additionally upserts the fills
+  is never discarded). NOTE fill=1 is a SYNC route (anyio threadpool) that runs
+  up to `max_fill_chunks` sequential windows, each with a bounded bucket wait:
+  a worst-case fill can hold one pool thread for minutes (audit I10) — use it
+  for backtests/replays, not from the scan path.
+
+  `persist=1` (with fill) additionally upserts the fills
   into the shared store under the opt-in `store_write` writer posture AND the
   `writer_ack:"p2"` cutover ack (default false => 503, checked before weight
   is spent); fills are INSERT OR IGNORE / confirmed-only, and a write/open
