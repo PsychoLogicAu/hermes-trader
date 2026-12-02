@@ -235,6 +235,75 @@ def _consumer_name() -> str:
     return "main"
 
 
+_READ_ERR = {"n": 0, "last": None, "at": 0.0}
+
+
+def _marketd_reads_on() -> bool:
+    """STRICT lever parse: only an explicit truthy value routes series reads
+    through marketd. Unset/typo => legacy direct store read (shipped inert)."""
+    raw = os.environ.get("HERMES_MARKETD_READS")
+    return str(raw).strip().lower() in ("1", "true", "on", "yes") if raw else False
+
+
+def _direct_series(coin: str, interval: str) -> List[Dict[str, Any]]:
+    """Legacy posture: open the managed store file directly (in-process)."""
+    try:
+        return candlestore.series(coin, interval) or []
+    except Exception as e:  # fail-open, same contract as harvest
+        logger.warning("[hl] direct series read failed for %s %s "
+                       "(fail-open, no field): %s",
+                       coin, interval, e)
+        return []
+
+
+def fetch_confirmed_series(coin: str, interval: str,
+                           count: int = 160) -> List[Dict[str, Any]]:
+    """Confirmed 1h/other series for annotation consumers — marketd-first.
+
+    The two direct-store readers (decision_voice ext_position_fields,
+    chase_shadow coin/btc features) must stop opening candlestore/candles.db
+    once marketd owns the store. Under HERMES_MARKETD_READS this asks marketd's
+    ZERO-WEIGHT ``GET /candles_range`` for the last <=count confirmed bars.
+
+    Fail-open by contract: any marketd fault (transport, 5xx, bad payload) falls
+    back to the direct store read with a capped WARNING — a marketd hiccup must
+    never blank a decision field or a shadow annotation. The forming candle is
+    dropped on both paths (the store never holds it). Returns ascending dicts
+    ``{t,o,h,l,c,v}``.
+    """
+    if not _marketd_reads_on():
+        return _direct_series(coin, interval)
+    url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
+    if not url:
+        return _direct_series(coin, interval)
+    ms = _MS_PER_CANDLE.get(interval, 300_000)
+    t1 = int(time.time() * 1000)
+    t0 = t1 - ms * max(1, int(count))
+    try:
+        resp = _get_session().get(
+            f"{url}/candles_range",
+            params={"coin": coin, "interval": interval,
+                    "t0": t0, "t1": t1},
+            headers={"X-Consumer": _consumer_name()},
+            timeout=float(os.environ.get("HERMES_MARKETD_READ_TIMEOUT_S", "10")))
+        if resp.status_code != 200:
+            raise RuntimeError(f"marketd {resp.status_code}")
+        bars = resp.json().get("bars") or []
+    except Exception as e:  # fail-open: direct store read (legacy posture)
+        now = time.time()
+        _READ_ERR["n"] += 1
+        if _READ_ERR["last"] != str(e) or now - _READ_ERR["at"] > 60.0:
+            logger.warning("[hl] marketd series read failed (%s) for %s %s — "
+                           "direct store fallback (%d in window)",
+                           e, coin, interval, _READ_ERR["n"])
+            _READ_ERR["last"] = str(e)
+            _READ_ERR["at"] = now
+            _READ_ERR["n"] = 0
+        return _direct_series(coin, interval)
+    # confirmed-only on both paths: drop the forming candle
+    return [b for b in bars if int(b["t"]) + ms <= t1]
+
+
 def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
     """Returns (handled, result). handled=False => caller falls back direct."""
     url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")

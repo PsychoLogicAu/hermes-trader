@@ -166,7 +166,11 @@ def test_fail_open_on_broken_store(store, monkeypatch, caplog):
     monkeypatch.setattr(cs, "series", boom)
     caplog.set_level(logging.WARNING)
     log_chase_shadow("FOO", "short", {})  # must not raise
-    assert any("fail-open" in m for m in _lines(caplog))
+    # series reads now go through hl_client.fetch_confirmed_series, which owns
+    # the fail-open warning (any logger); the instrument itself must still log
+    # a CHASE-SHADOW nodata line with the denominators preserved.
+    assert any("fail-open" in r.getMessage() for r in caplog.records)
+    assert any("nodata" in m for m in _lines(caplog))
 
 
 def test_no_store_env_is_nodata_not_crash(monkeypatch, caplog):
