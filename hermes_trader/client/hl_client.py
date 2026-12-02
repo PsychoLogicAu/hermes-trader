@@ -237,6 +237,30 @@ def _consumer_name() -> str:
 
 _READ_ERR = {"n": 0, "last": None, "at": 0.0}
 
+# Failure latch (audit round-2 I8/F4): decision_voice calls fetch_confirmed_series
+# PER COIN (179-coin scan baseline) and chase_shadow twice per short eval. With
+# no breaker every call independently waited the full timeout before falling
+# back — at the old 10s default a marketd hang cost ~30 min of scan wall
+# (~1790s). After N consecutive failures, skip the HTTP attempt for K seconds
+# and read the store directly; the first success resets the latch. Thresholds
+# are env-overridable so a pin can drive them.
+_READ_LATCH = {"fails": 0, "until": 0.0}
+
+
+def _read_fail_threshold() -> int:
+    try:
+        return max(1, int(os.environ.get("HERMES_MARKETD_READ_FAILS", "3")))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _read_skip_s() -> float:
+    try:
+        v = float(os.environ.get("HERMES_MARKETD_READ_SKIP_S", "120"))
+    except (TypeError, ValueError):
+        v = 120.0
+    return v if v > 0 else 120.0
+
 
 def _marketd_reads_on() -> bool:
     """STRICT lever parse: only an explicit truthy value routes series reads
@@ -265,16 +289,25 @@ def fetch_confirmed_series(coin: str, interval: str,
     once marketd owns the store. Under HERMES_MARKETD_READS this asks marketd's
     ZERO-WEIGHT ``GET /candles_range`` for the last <=count confirmed bars.
 
-    Fail-open by contract: any marketd fault (transport, 5xx, bad payload) falls
-    back to the direct store read with a capped WARNING — a marketd hiccup must
-    never blank a decision field or a shadow annotation. The forming candle is
-    dropped on both paths (the store never holds it). Returns ascending dicts
-    ``{t,o,h,l,c,v}``.
+    Fail-open by contract: any marketd fault (transport, 5xx, malformed 200
+    payload) falls back to the direct store read with a capped WARNING — a
+    marketd hiccup must never blank a decision field or a shadow annotation,
+    and a malformed payload must never raise out of this helper. After
+    HERMES_MARKETD_READ_FAILS consecutive failures (default 3) the HTTP attempt
+    is SKIPPED for HERMES_MARKETD_READ_SKIP_S (default 120s) and the store is
+    read directly, so a scan cannot stall on per-call timeouts (default 4s).
+    The forming candle is dropped on both paths (the store never holds it).
+    Returns ascending dicts ``{t,o,h,l,c,v}``.
     """
     if not _marketd_reads_on():
         return _direct_series(coin, interval)
     url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
     if not url:
+        return _direct_series(coin, interval)
+    # Circuit breaker: after N consecutive failures skip the HTTP attempt for
+    # K seconds (no per-call timeout stall). A scan must never lose minutes to
+    # a hung marketd per coin (audit round-2 I8/F4).
+    if time.time() < _READ_LATCH["until"]:
         return _direct_series(coin, interval)
     ms = _MS_PER_CANDLE.get(interval, 300_000)
     t1 = int(time.time() * 1000)
@@ -285,10 +318,17 @@ def fetch_confirmed_series(coin: str, interval: str,
             params={"coin": coin, "interval": interval,
                     "t0": t0, "t1": t1},
             headers={"X-Consumer": _consumer_name()},
-            timeout=float(os.environ.get("HERMES_MARKETD_READ_TIMEOUT_S", "10")))
+            timeout=float(os.environ.get("HERMES_MARKETD_READ_TIMEOUT_S", "4")))
         if resp.status_code != 200:
             raise RuntimeError(f"marketd {resp.status_code}")
         bars = resp.json().get("bars") or []
+        # confirmed-only on the marketd path: drop the forming candle. The
+        # comprehension sits INSIDE the try (audit round-2 F5): a 200 body with
+        # malformed bars must fail open, never raise out of this helper.
+        confirmed = [b for b in bars if int(b["t"]) + ms <= t1]
+        _READ_LATCH["fails"] = 0
+        _READ_LATCH["until"] = 0.0
+        return confirmed
     except Exception as e:  # fail-open: direct store read (legacy posture)
         now = time.time()
         _READ_ERR["n"] += 1
@@ -299,9 +339,16 @@ def fetch_confirmed_series(coin: str, interval: str,
             _READ_ERR["last"] = str(e)
             _READ_ERR["at"] = now
             _READ_ERR["n"] = 0
+        threshold = _read_fail_threshold()
+        _READ_LATCH["fails"] += 1
+        if _READ_LATCH["fails"] >= threshold:
+            skip = _read_skip_s()
+            _READ_LATCH["fails"] = 0
+            _READ_LATCH["until"] = now + skip
+            logger.warning("[hl] marketd series reads failed %d in a row — "
+                           "skipping HTTP attempts for %.0fs (direct store)",
+                           threshold, skip)
         return _direct_series(coin, interval)
-    # confirmed-only on both paths: drop the forming candle
-    return [b for b in bars if int(b["t"]) + ms <= t1]
 
 
 def _proxy_info_post(payload: Dict[str, Any]) -> tuple:

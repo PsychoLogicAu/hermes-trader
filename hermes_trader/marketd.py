@@ -72,19 +72,22 @@ _MD_DEFAULTS: Dict[str, Any] = {
     "writer_ack": None,      # must be "p2" while candle_store.enabled
     "max_candle_bars": 5000,  # HL per-fetch cap guard
     # Per-request cap for GET /candles_range (zero-weight store read): bounds
-    # one response so a replay cannot ask for a whole-store dump. Absent/0 =
-    # use this default; malformed fails to the default (never a route 500).
+    # one response so a replay cannot ask for a whole-store dump. Absent,
+    # false, 0 or malformed => this default: a restrictive cap must never bind
+    # LOOSER than configured (audit round-2 F1: int(False)==0 once disabled it).
     "max_range_bars": 50000,
     # Per-request ceiling on fill candleSnapshot windows for candles_range
     # (each window = weight 20): 8 => <=160 weight. Refused loudly (400) past
     # this — a backtest must never burst an unbounded share of the fleet pool.
+    # Same parse rule: absent/false/0/malformed => 8, never "uncapped".
     "max_fill_chunks": 8,
     # Writer posture for bars marketd fetches. False (shipped default) => nothing
     # persisted. True => EVERY confirmed bar fetched/served by marketd is
     # upserted into the shared store (INSERT OR IGNORE / confirmed-only). The
     # "marketd is the sole candle writer" lever: flip only after main's
-    # candle_store harvest/backfill are OFF (config pairing; single-writer rule
-    # is hot-only within one process).
+    # candle_store harvest/backfill are OFF, and ONLY with writer_ack="p2" —
+    # the ack is what arms the writer role (audit round-2 F2: the store_write
+    # key alone used to bypass the single-writer rule into a second writer).
     "store_write": False,
     # Per-consumer weight caps (t_04e1805c option B): {label: weight/min}.
     # Absent label or 0 = uncapped => SHIPS INERT; a cap exists only because
@@ -122,22 +125,24 @@ def marketd_config() -> Dict[str, Any]:
 def check_writer_guard(md_cfg: Dict[str, Any]) -> None:
     """Double-writer pin (docs/MARKETD.md §5, t_4745c540).
 
-    If THIS container's agent-config has candle_store.enabled true, this
-    process would harvest + backfill into the shared store while the main
-    loop (which still has its own enabled block until the P2 cutover) also
-    fetches and harvests — two fleet fetchers on one egress IP = doubled
-    429s. Refuse to boot unless the operator explicitly acks the cutover.
+    The store-writer role is armed by EITHER candle_store.enabled true (which
+    would harvest/backfill) or marketd-config store_write true (which would
+    persist fetched bars). Both are writers on the shared SQLite store, so both
+    require the operator's explicit P2 cutover ack. Refuse to boot without it
+    (audit round-2 F2: store_write alone used to skip this guard).
     """
-    if not candlestore.enabled():
+    writer_role = candlestore.enabled() or md_cfg.get("store_write") is True
+    if not writer_role:
         return
     ack = str(md_cfg.get("writer_ack") or "").strip().lower()
     if ack != "p2":
         raise RuntimeError(
-            "marketd refuses to start: candle_store.enabled is TRUE in this "
-            "container's agent-config, but marketd-config writer_ack != 'p2'. "
-            "That means the main loop is still the fleet fetcher/writer — "
-            "running both doubles HL 429s on one egress IP. Set writer_ack "
-            "to \"p2\" only at the P2 cutover (docs/MARKETD.md)."
+            "marketd refuses to start: the store-writer role is ARMED "
+            "(candle_store.enabled true or marketd-config store_write true) "
+            "but marketd-config writer_ack != 'p2'. That means the main loop "
+            "may still be the fleet fetcher/writer — running both doubles HL "
+            "429s and breaks the single-writer rule on one SQLite store. Set "
+            "writer_ack to \"p2\" only at the P2 cutover (docs/MARKETD.md)."
         )
 
 
@@ -550,30 +555,87 @@ def _store_write_on(cfg: Dict[str, Any]) -> bool:
     return cfg.get("store_write") is True
 
 
+def _cap_int(raw: Any, default: int) -> int:
+    """Positive cap parse: absent/false/0/malformed => the compiled DEFAULT.
+
+    A restrictive cap must never bind LOOSER than configured (audit round-2
+    F1): int(False)==0 and int(0)==0 used to disable the cap entirely, so
+    {"max_range_bars": false} removed the whole-store dump ceiling and
+    {"max_fill_chunks": false} let a fill spend len(plans) chunks (probe: 10
+    chunks / 200 weight). Booleans are malformed here — only real numbers or
+    numeric strings count as an operator-supplied cap.
+    """
+    if isinstance(raw, bool):
+        return int(default)
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    return v if v > 0 else int(default)
+
+
+def _writer_ack_ok(cfg: Dict[str, Any]) -> bool:
+    return str(cfg.get("writer_ack") or "").strip().lower() == "p2"
+
+
+def _store_write_allowed(cfg: Dict[str, Any]) -> bool:
+    """store_write is armed ONLY with the P2 writer ack.
+
+    The single-writer rule cannot be enforced across containers (marketd cannot
+    see main's candle_store block), so the writer posture itself requires the
+    same explicit ack the boot guard demands. Without it a store_write typo
+    would silently become a SECOND writer next to main's harvest/backfill
+    (audit round-2 F2).
+    """
+    return _store_write_on(cfg) and _writer_ack_ok(cfg)
+
+
+def _cap_used(consumer: str) -> float:
+    """Weight already reserved for `consumer` in its current 60s window."""
+    now = time.time()
+    with _RESERVE_LOCK:
+        dq = _RESERVE.get(consumer)
+        if not dq:
+            return 0.0
+        return float(sum(w for t, w in dq if t >= now - 60.0))
+
+
 def _persist_confirmed(coin: str, interval: str, bars: List[Any],
                        consumer: str) -> int:
     """Write-through: persist confirmed bars a request made marketd fetch.
 
-    Only under the opt-in ``store_write`` writer posture (default false => 0).
-    Fail-open on purpose: a write failure must never withhold data the caller
-    already paid weight for — the serve response stands and the failure is
-    logged loudly. upsert_bars owns the confirmed-bar guard (never the forming
-    candle) and INSERT OR IGNORE immutability, so re-serving is idempotent.
+    Only under the opt-in ``store_write`` writer posture AND the P2 writer ack
+    (default false => 0). Fail-open on purpose: a write failure — including a
+    store-open failure — must never withhold data the caller already paid
+    weight for (audit round-2 F3: get_store() used to sit OUTSIDE the try and
+    could raise into the serve/decision path). upsert_bars owns the
+    confirmed-bar guard (never the forming candle) and INSERT OR IGNORE
+    immutability, so re-serving is idempotent.
     """
-    if not _store_write_on(marketd_config()):
+    cfg = marketd_config()
+    if not _store_write_on(cfg):
+        return 0
+    if not _writer_ack_ok(cfg):
+        logger.error("[marketd] store_write armed without writer_ack='p2' — "
+                     "NOT persisting (single-writer rule; boot guard "
+                     "semantics, serve path stays fail-open)")
         return 0
     if interval not in candlestore.MS_PER_INTERVAL or not coin:
         return 0
-    store = candlestore.get_store()
-    if store is None:
-        return 0
     try:
+        store = candlestore.get_store()
+        if store is None:
+            return 0
         stored = int(store.upsert_bars(coin, interval, bars))
     except Exception as e:  # fail-open: the serve path still answers
         logger.warning("[marketd] store write-through failed for %s %s: %s",
                        coin, interval, e)
         return 0
-    STATS.record(consumer, "candleSnapshot", 0, "store_write")
+    # Count ROWS actually inserted, not attempts (audit round-2 F10): every
+    # window hit under store_write re-upserts already-stored bars (INSERT OR
+    # IGNORE => 0 rows) and must not inflate /stats.
+    if stored > 0:
+        STATS.record(consumer, "candleSnapshot", 0, "store_write")
     return stored
 
 
@@ -757,6 +819,23 @@ def _fill_plan(holes: List[List[int]], dur: int, now_ms: int,
     return plans, unrecoverable
 
 
+def _grid_bounds(t0_ms: int, t1_ms: int, dur: int,
+                 now_ms: int) -> Tuple[int, int]:
+    """Align a requested [t0, t1) window to the interval grid for hole counting.
+
+    Bars are open-times ON the grid, but callers pass UNALIGNED bounds —
+    fetch_confirmed_series builds t0=t1-ms*count with t1=now, so off-grid
+    edges are the norm, not an exotic case. Scanning with the raw prev
+    inherited the offset and UNDERCOUNTED one leading slot (audit round-2
+    F11). Slot k is missing iff k*dur is inside the scan window and no bar has
+    t=k*dur; the forming candle boundary is excluded.
+    """
+    s0 = ((int(t0_ms) + dur - 1) // dur) * dur      # first grid slot >= t0
+    e_grid = ((int(t1_ms) + dur - 1) // dur) * dur  # first grid slot >= t1
+    confirmed_end = (int(now_ms) // dur) * dur      # start of the forming bar
+    return s0, max(s0, min(e_grid, confirmed_end))
+
+
 def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                   consumer: str, fill: bool = False,
                   persist: bool = False) -> Dict[str, Any]:
@@ -796,12 +875,9 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
         raise HTTPException(status_code=400, detail="t1 must be > t0")
     dur = candlestore.MS_PER_INTERVAL[interval]
     slots = max(0, (t1_ms - t0_ms) // dur)
-    cap_raw = cfg.get("max_range_bars", _MD_DEFAULTS["max_range_bars"])
-    try:
-        cap = int(cap_raw)
-    except (TypeError, ValueError):
-        cap = int(_MD_DEFAULTS["max_range_bars"])  # malformed fails to default
-    if cap > 0 and slots > cap:
+    cap = _cap_int(cfg.get("max_range_bars"),
+                   _MD_DEFAULTS["max_range_bars"])
+    if slots > cap:
         raise HTTPException(
             status_code=400,
             detail=f"window too wide: {slots} slots > max_range_bars={cap}")
@@ -822,7 +898,11 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                             detail="candlestore read failed (see marketd log)")
     # Zero-weight accounting: never a weight row, never a cap reservation.
     STATS.record(consumer, "candleSnapshot", 0, "store_read")
-    holes, missing = _hole_scan(rows, t0_ms, dur, t1_ms)
+    now_ms = int(time.time() * 1000)
+    # Hole counting is GRID-ALIGNED (audit round-2 F11): unaligned t0/t1 used
+    # to inherit the raw offset and undercount the leading slot.
+    s0, s1 = _grid_bounds(t0_ms, t1_ms, dur, now_ms)
+    holes, missing = _hole_scan(rows, s0, dur, s1)
     fill_stats = {"requested": bool(fill), "chunks": 0, "weight": 0,
                   "filled_bars": 0, "persisted": False}
     unrecoverable: List[List[int]] = []
@@ -832,37 +912,58 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                 status_code=503,
                 detail="fill needs marketd posture fetch:true — refusing to "
                        "spend upstream weight under fetch:false")
-        if persist and cfg.get("store_write") is not True:
-            # Writer posture is OPT-IN and STRICT (same fail-direction rule as
-            # _fetch_on): a typo must never turn marketd into a store writer.
-            # Checked BEFORE weight is spent.
+        if persist and not _store_write_allowed(cfg):
+            # Writer posture is OPT-IN, STRICT, and ACKED (same fail-direction
+            # rule as _fetch_on): a typo must never turn marketd into a store
+            # writer, and the writer role requires writer_ack='p2' (audit
+            # round-2 F2 — store_write alone used to bypass the single-writer
+            # rule). Checked BEFORE weight is spent.
             raise HTTPException(
                 status_code=503,
-                detail="persist needs marketd posture store_write:true — "
-                       "refusing to write the shared candle store")
-        now_ms = int(time.time() * 1000)
+                detail="persist needs marketd posture store_write:true AND "
+                       "writer_ack:'p2' — refusing to write the shared "
+                       "candle store")
         horizon_ms = candlestore.horizon_days(interval) * candlestore.DAY_MS
         plans, unrecoverable = _fill_plan(
             holes, dur, now_ms, horizon_ms, candlestore.MAX_BARS_PER_FETCH)
-        chunks_raw = cfg.get("max_fill_chunks",
-                             _MD_DEFAULTS["max_fill_chunks"])
-        try:
-            chunks_cap = int(chunks_raw)
-        except (TypeError, ValueError):
-            chunks_cap = int(_MD_DEFAULTS["max_fill_chunks"])
-        if chunks_cap > 0 and len(plans) > chunks_cap:
+        chunks_cap = _cap_int(cfg.get("max_fill_chunks"),
+                              _MD_DEFAULTS["max_fill_chunks"])
+        if len(plans) > chunks_cap:
             raise HTTPException(
                 status_code=400,
                 detail=f"fill needs {len(plans)} candleSnapshot windows > "
                        f"max_fill_chunks={chunks_cap} — narrow the window or "
                        f"raise the knob")
         w = endpoint_weight("candleSnapshot")
+        # Headroom precheck (audit round-2 F9): the chunk budget says "<=8
+        # windows" while a consumer cap below len(plans)*w refuses MID-loop
+        # after some weight is already reserved. Refuse loudly BEFORE any
+        # spend; per-chunk _cap_reserve stays the enforcement point.
+        cap = _cap_for(consumer, cfg)
+        if cap > 0 and plans:
+            used = _cap_used(consumer)
+            est = len(plans) * w
+            if used + est > cap:
+                _log_503(consumer, "candleSnapshot",
+                         f"consumer_cap(cap={cap:g}/min)")
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"fill needs {est} w/min ({len(plans)} windows) "
+                           f"> {consumer} cap {cap:g}/min (used {used:g}) — "
+                           f"refusing to spend then discard")
         fetched: Dict[int, Dict[str, Any]] = {}
         for cs, ce in plans:
             payload = {"type": "candleSnapshot",
                        "req": {"coin": coin, "interval": interval,
                                "startTime": int(cs), "endTime": int(ce)}}
-            raw = _historical_candles(payload, consumer, write_through=False)
+            try:
+                raw = _historical_candles(payload, consumer,
+                                          write_through=False)
+            except HTTPException as e:
+                # Late cap/budget refusal: keep the fills already paid for
+                # (audit round-2 F9: never discard metered data).
+                fill_stats["aborted"] = str(e.detail)[:200]
+                break
             fill_stats["chunks"] += 1
             fill_stats["weight"] += w
             for b in _norm_fill_bars(raw, int(cs), int(ce), dur, now_ms):
@@ -881,7 +982,7 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                     logger.error("[marketd] fill persist failed for %s %s: %s",
                                  coin, interval, e)
                     fill_stats["persist_error"] = str(e)[:200]
-    holes, missing = _hole_scan(rows, t0_ms, dur, t1_ms)
+    holes, missing = _hole_scan(rows, s0, dur, s1)
     return {"coin": coin, "interval": interval, "t0": t0_ms, "t1": t1_ms,
             "source": "store-range", "partial": False, "bars": rows,
             "holes": holes, "missing_bars": missing,
@@ -1056,9 +1157,13 @@ async def healthz() -> Dict[str, Any]:
         "ok": True,
         "fetch": _fetch_on(cfg),
         "writer_posture": candlestore.enabled(),
-        "writer_ack_ok": not (candlestore.enabled()
-                              and str(cfg.get("writer_ack") or "")
-                              .strip().lower() != "p2"),
+        "writer_ack_ok": not ((candlestore.enabled() or _store_write_on(cfg))
+                              and not _writer_ack_ok(cfg)),
+        # audit round-2 F10: write-through posture must be visible from /healthz
+        # (rows-inserted counter lives in /stats store_writes).
+        "store_write": _store_write_on(cfg),
+        "store_write_acked": _store_write_allowed(cfg) if _store_write_on(cfg)
+                             else None,
         "bucket_available": HL_LIMITER.available(),
         "upstream_max_inflight": UPSTREAM_MAX_INFLIGHT,
         "store_dir": sd,

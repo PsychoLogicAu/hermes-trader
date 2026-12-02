@@ -1043,7 +1043,8 @@ def test_candles_range_persist_stores_fill_under_store_write(client, env):
     st.upsert_bars("BTC", "5m", _anchored_bars(hole_start - 10 * MS5, 10))
     st.upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
     before = st.count_bars("BTC", "5m")
-    _set_md(env, {"fetch": True, "store_write": True})
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
     body = _range(client, hole_start - 10 * MS5, hole_end + 5 * MS5,
                   fill=1, persist=1).json()
     assert body["missing_bars"] == 0
@@ -1074,7 +1075,8 @@ def test_candles_write_through_off_by_default(client, env):
 
 
 def test_candles_write_through_persists_served_fetch(client, env):
-    _set_md(env, {"fetch": True, "store_write": True})
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
     st = cs.get_store()
     r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
                                        "count": 100},
@@ -1094,7 +1096,8 @@ def test_candles_write_through_persists_served_fetch(client, env):
 
 
 def test_candles_historical_passthrough_persists_under_store_write(client, env):
-    _set_md(env, {"fetch": True, "store_write": True})
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
     now = int(time.time() * 1000)
     end = now - 10 * MS5                       # historical => passthrough branch
     r = client.post("/info",
@@ -1105,3 +1108,150 @@ def test_candles_historical_passthrough_persists_under_store_write(client, env):
     assert r.status_code == 200
     assert r.headers["X-Marketd-Source"] == "passthrough"
     assert cs.get_store().count_bars("ETH", "5m") == 99
+
+
+# ── audit round-2 pins (F1 caps, F2 writer ack, F3 persist fail-open,
+#    F9 cap headroom, F10 healthz, F11 grid alignment) ──────────────────
+
+def test_caps_false_or_zero_fall_to_the_default_not_uncapped(client, env):
+    # F1: int(False)==0 used to DISABLE a restrictive cap (probe: 100,000
+    # slots served under {"max_range_bars": false}). A cap must never bind
+    # looser than configured.
+    now = int(time.time() * 1000)
+    t0 = (now // 60_000)*60_000 - 100_000*60_000
+    for val in (False, 0):
+        _set_md(env, {"fetch": False, "max_range_bars": val})
+        r = _range(client, t0, now, interval="1m")
+        assert r.status_code == 400, (val, r.text)
+        assert "max_range_bars=50000" in r.json()["detail"]
+
+    # max_fill_chunks: 20 one-slot holes => 20 windows > default 8.
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    grid = [base - 40*60_000 + i*60_000 for i in range(0, 40, 2)]
+    st.upsert_bars("BTC", "1m", [{"t": t, "o": 1.0, "h": 1.0, "l": 1.0,
+                                  "c": 1.0, "v": 1.0} for t in grid])
+    for val in (False, 0):
+        _set_md(env, {"fetch": True, "max_fill_chunks": val})
+        r = _range(client, base - 40*60_000, base, interval="1m", fill=1)
+        assert r.status_code == 400, (val, r.text)
+        assert "max_fill_chunks=8" in r.json()["detail"]
+        assert not [c for c in env["calls"]
+                    if c.get("type") == "candleSnapshot"]
+
+
+def test_store_write_strict_values_and_writer_ack(client, env):
+    # F2 + P8: only a real JSON true -- and the P2 writer ack -- arms the
+    # writer role. Typed/malformed values must refuse BEFORE any weight.
+    now = int(time.time() * 1000)
+    hole_start = (now // MS5)*MS5 - 40*MS5
+    cs.get_store().upsert_bars("BTC", "5m", _anchored_bars(hole_start, 3))
+    for sw in ("true", 1, "false", {}, True):
+        _set_md(env, {"fetch": True, "store_write": sw})       # no ack
+        r = _range(client, hole_start, hole_start + 10*MS5, fill=1, persist=1)
+        assert r.status_code == 503, (sw, r.text)
+        assert "writer_ack" in r.json()["detail"]
+    # store_write true + a wrong ack still refuses
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "yes"})
+    r = _range(client, hole_start, hole_start + 10*MS5, fill=1, persist=1)
+    assert r.status_code == 503
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_writer_guard_extends_to_store_write(env):
+    # F2: the boot guard now covers the store_write writer role too.
+    with pytest.raises(RuntimeError):
+        md.check_writer_guard({"store_write": True})
+    md.check_writer_guard({"store_write": True, "writer_ack": "p2"})
+    md.check_writer_guard({"store_write": False, "writer_ack": None})
+
+
+def test_write_through_store_open_failure_never_raises(client, env,
+                                                       monkeypatch):
+    # F3: candlestore.get_store() used to sit OUTSIDE _persist_confirmed's
+    # try and could raise into the serve/decision path.
+    _set_md(env, {"fetch": True, "store_write": True,
+                  "writer_ack": "p2"})
+
+    def boom():
+        raise RuntimeError("sqlite: disk I/O error")
+
+    monkeypatch.setattr(cs, "get_store", boom)
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200, r.text
+    assert r.json()["stored_bars"] == 0
+
+
+def test_healthz_exposes_store_write_posture(client, env):
+    # F10: write-through posture must be visible from /healthz.
+    _set_md(env, {"fetch": False})
+    body = client.get("/healthz").json()
+    assert body["store_write"] is False
+    assert body["store_write_acked"] is None
+    _set_md(env, {"fetch": False, "store_write": True})
+    body = client.get("/healthz").json()
+    assert body["store_write"] is True
+    assert body["store_write_acked"] is False
+    _set_md(env, {"fetch": False, "store_write": True, "writer_ack": "p2"})
+    body = client.get("/healthz").json()
+    assert body["store_write_acked"] is True
+
+
+def test_candles_range_corrupt_store_is_loud_503(client, env, monkeypatch):
+    # P12/I5: silent [] passed every marketd pin; corrupt reads must be loud.
+    now = int(time.time() * 1000)
+    _set_md(env, {"fetch": False})
+
+    class _Boom:
+        def series(self, *a, **k):
+            raise RuntimeError("database disk image is malformed")
+
+    monkeypatch.setattr(cs, "get_store", lambda: _Boom())
+    r = _range(client, now - 10*MS5, now)
+    assert r.status_code == 503
+    assert "read failed" in r.json()["detail"]
+
+
+def test_fill_cap_headroom_precheck_refuses_before_spend(client, env):
+    # F9: a consumer cap below len(plans)*20 used to refuse MID-loop after
+    # reserving weight; now it refuses loudly BEFORE any spend.
+    now = int(time.time() * 1000)
+    base = (now // 60_000)*60_000
+    st = cs.get_store()
+    slot = lambda i: base - 10*60_000 + i*60_000
+    st.upsert_bars("BTC", "1m",
+                   [{"t": slot(i), "o": 1.0, "h": 1.0, "l": 1.0,
+                     "c": 1.0, "v": 1.0} for i in (0, 5, 9)])
+    _set_md(env, {"fetch": True, "consumer_caps": {"analysis": 20}})
+    r = _range(client, slot(0), slot(9) + 60_000, interval="1m", fill=1)
+    assert r.status_code == 503, r.text
+    assert "refusing to spend" in r.json()["detail"]
+    assert not [c for c in env["calls"]
+                if c.get("type") == "candleSnapshot"]
+
+
+def test_range_holes_grid_aligned_for_unaligned_bounds(client, env):
+    # F11: unaligned t0 inherited the raw offset and undercounted the
+    # leading slot (probe: missing=5 vs 6 true grid slots).
+    now = int(time.time() * 1000)
+    origin = (now // 300_000)*300_000      # aligned grid origin
+    slot0 = origin - 4*300_000
+    st = cs.get_store()
+    # bars on slots 0 and 2 only; window starts 60s off-grid at slot1+
+    bars = [{"t": slot0 + i*300_000, "o": 1.0, "h": 1.0,
+             "l": 1.0, "c": 1.0, "v": 1.0} for i in (0, 2)]
+    st.upsert_bars("BTC", "5m", bars)
+    t0 = slot0 + 60_000                    # off-grid: slots 1..3 eligible
+    t1 = slot0 + 5*300_000                 # slot4 starts exactly at s1
+    _set_md(env, {"fetch": False})
+    body = _range(client, t0, t1).json()
+    slot1, slot2 = slot0 + 300_000, slot0 + 600_000
+    slot3 = slot0 + 900_000
+    # slots 1 and 3 are missing (slot2 has a bar); the raw-offset scan used
+    # to count only one.
+    assert body["missing_bars"] == 2
+    assert body["holes"] == [[slot1, slot2], [slot3, slot0 + 4*300_000]]
