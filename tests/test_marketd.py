@@ -1026,15 +1026,15 @@ def test_candles_range_persist_needs_writer_posture(client, env):
     hole_start = base - 40 * MS5
     st = cs.get_store()
     st.upsert_bars("BTC", "5m", _anchored_bars(hole_start, 3))
-    _set_md(env, {"fetch": True})            # fill_write absent => false
+    _set_md(env, {"fetch": True})            # store_write absent => false
     r = _range(client, hole_start, hole_start + 10 * MS5, fill=1, persist=1)
     assert r.status_code == 503
-    assert "fill_write" in r.json()["detail"]
+    assert "store_write" in r.json()["detail"]
     # posture is checked BEFORE weight is spent
     assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
 
 
-def test_candles_range_persist_stores_fill_under_fill_write(client, env):
+def test_candles_range_persist_stores_fill_under_store_write(client, env):
     now = int(time.time() * 1000)
     base = (now // MS5) * MS5
     hole_start = base - 40 * MS5
@@ -1043,7 +1043,7 @@ def test_candles_range_persist_stores_fill_under_fill_write(client, env):
     st.upsert_bars("BTC", "5m", _anchored_bars(hole_start - 10 * MS5, 10))
     st.upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
     before = st.count_bars("BTC", "5m")
-    _set_md(env, {"fetch": True, "fill_write": True})
+    _set_md(env, {"fetch": True, "store_write": True})
     body = _range(client, hole_start - 10 * MS5, hole_end + 5 * MS5,
                   fill=1, persist=1).json()
     assert body["missing_bars"] == 0
@@ -1054,3 +1054,54 @@ def test_candles_range_persist_stores_fill_under_fill_write(client, env):
     assert st.count_bars("BTC", "5m") == before + 4
     healed = st.series("BTC", "5m", t0_ms=hole_start, t1_ms=hole_end)
     assert [b["t"] for b in healed] == [hole_start + i * MS5 for i in range(4)]
+
+
+# ── store_write: marketd as the SOLE candle writer (t_ee05f12f / t_cf84c1a1) ──
+#   Intent: bot + backtest request marketd; marketd answers from cache, fetches
+#   missing chunks, FILLS THE CACHE, returns. The store must therefore grow from
+#   demand — not from a separate harvest pass inside the bot process.
+
+def test_candles_write_through_off_by_default(client, env):
+    _set_md(env, {"fetch": True})            # store_write absent => false
+    st = cs.get_store()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["source"] == "live"
+    assert r.json()["stored_bars"] == 0
+    assert st.count_bars("BTC", "5m") == 0
+
+
+def test_candles_write_through_persists_served_fetch(client, env):
+    _set_md(env, {"fetch": True, "store_write": True})
+    st = cs.get_store()
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["source"] == "live"
+    assert body["stored_bars"] == 99          # 100 fetched; forming dropped
+    assert st.count_bars("BTC", "5m") == 99
+    # idempotent re-serve: window hit persists nothing new
+    r2 = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                        "count": 100},
+                    headers={"X-Consumer": "main"})
+    assert r2.json()["source"] == "window"
+    assert r2.json()["stored_bars"] == 0
+    assert st.count_bars("BTC", "5m") == 99
+
+
+def test_candles_historical_passthrough_persists_under_store_write(client, env):
+    _set_md(env, {"fetch": True, "store_write": True})
+    now = int(time.time() * 1000)
+    end = now - 10 * MS5                       # historical => passthrough branch
+    r = client.post("/info",
+                    json={"type": "candleSnapshot",
+                          "req": {"coin": "ETH", "interval": "5m",
+                                  "startTime": end - 10 * MS5, "endTime": end}},
+                    headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.headers["X-Marketd-Source"] == "passthrough"
+    assert cs.get_store().count_bars("ETH", "5m") == 99

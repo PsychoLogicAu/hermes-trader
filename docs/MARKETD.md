@@ -95,12 +95,17 @@ public port; no auth (LAN-trust, same as llama-net seats).
   retention tier for the interval are fillable; older slots are returned in
   `unrecoverable` (HL silently returns [] there — the store is the only copy
   of that tape). `persist=1` (with fill) additionally upserts the fills into
-  the shared store under the opt-in `fill_write` writer posture (default
+  the shared store under the opt-in `store_write` writer posture (default
   false => 503, checked before weight is spent); fills are INSERT OR IGNORE /
   confirmed-only, and a write failure serves the metered fills with
   `persist_error` instead of discarding them. Persisting is the ONLY way
   interior holes ever heal: `candlestore.gap_plan` starts at `MAX(t)` (tail
   gap), so mid-history holes are invisible to main's backfill planner.
+  `store_write:true` also makes marketd persist EVERY confirmed bar it fetches
+  (served latest-N, historical passthrough, fill windows): the store grows from
+  real consumer demand. Flip it ONLY after main's `candle_store`
+  harvest/backfill are OFF — the single-writer rule is a config pairing across
+  containers, not hot-enforceable from one process.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
   cache hit/window_hit/store_read tallies.
@@ -164,9 +169,11 @@ container start) and `ws_client` (own limits; out of scope).
   worst-case internal hold → meter leak). DEVIATION from the original plan,
   deliberate: marketd stays a candlestore READER (`writer_ack` null) — main
   remains sole writer; harvest/backfill did NOT move behind marketd's config.
-  Sole exception now coded: `candles_range persist=1` under `fill_write:true`
-  (opt-in second writer for backtest fills only, INSERT OR IGNORE confirmed
-  bars — interior holes are never planned by main's backfill).
+  Sole exception now coded: `store_write:true` turns marketd from reader into
+  the SOLE candle writer (write-through of every confirmed bar it fetches +
+  fill persist), with main's harvest/backfill OFF (opt-in lever, default false;
+  INSERT OR IGNORE confirmed bars — interior holes are never planned by main's
+  backfill).
   Same-day incident + fix: fast-refusal on the candle preflight starved scan
   reads (18–39 data-gaps/scan vs 0 baseline); fixed by wait-parity on ALL
   upstream paths + historical-window passthrough (`fix/marketd-wait-parity`,
@@ -190,7 +197,8 @@ holds: `bucket_capacity` / `refill_per_sec`, `ttl_s` per interval,
 serve cap, 5000), `max_range_bars` (candles_range window cap, 50,000 slots;
 malformed fails to the default — a route must never 500 on a config typo),
 `max_fill_chunks` (candles_range fill window ceiling, default 8) and
-`fill_write` (opt-in second-writer posture for fill persist=1; default false). The live bot's
+`store_write` (opt-in sole-writer posture: write-through of every confirmed bar
+marketd fetches + fill persist=1; default false). The live bot's
 `candle_store.enabled` block stops owning harvest/backfill once P2 flips —
 until then the **main's posture wins** and marketd's writer stays off.
 

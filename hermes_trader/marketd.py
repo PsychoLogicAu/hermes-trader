@@ -29,13 +29,16 @@ Postures (marketd-config JSON at HERMES_MARKETD_CONFIG, hot ~5s):
   max_fill_chunks per-request ceiling on candles_range fill=1 windows (each
                  window is a metered candleSnapshot passthrough at w20; past
                  the cap the fill is refused, never burst-spent)
-  fill_write     opt-in WRITER posture for candles_range fills: false (default)
-                 => fills are returned only; true => filled bars are also
-                 upserted into the shared store (INSERT OR IGNORE, confirmed
-                 only) as a SECOND writer. Deliberate lever because interior
-                 holes never heal otherwise: the backfill planner starts at
-                 MAX(t) (tail gap), so mid-history holes are invisible to main's
-                 backfill — the only writer that could heal them is a fill.
+  store_write    opt-in WRITER posture for marketd's fetched bars: false (default)
+                 => nothing is persisted; true => EVERY confirmed bar marketd
+                 fetches (served latest-N, historical passthrough, fill windows)
+                 is upserted into the shared store (INSERT OR IGNORE, confirmed
+                 only). This is the "marketd is the sole candle writer" lever —
+                 flip it only AFTER main's candle_store harvest/backfill are OFF
+                 (single-writer rule is a config pairing, not hot-enforceable
+                 across containers). It is also why interior holes can heal:
+                 the backfill planner starts at MAX(t) (tail gap), so mid-history
+                 holes are invisible to main's backfill.
 
 NEVER in scope: /exchange, signing, keys. Read-only market data, bound to
 llama-net; consumers are LAN-trusted (same posture as the llama-net seats).
@@ -76,13 +79,13 @@ _MD_DEFAULTS: Dict[str, Any] = {
     # (each window = weight 20): 8 => <=160 weight. Refused loudly (400) past
     # this — a backtest must never burst an unbounded share of the fleet pool.
     "max_fill_chunks": 8,
-    # Writer posture for candles_range fills. False (shipped default) => fills
-    # RETURNED only. True => filled bars are persisted in the shared store by
-    # marketd (a second writer; bars are INSERT OR IGNORE / confirmed-only).
-    # Owner lever: interior holes are never planned by main's backfill (its
-    # planner starts at MAX(t)), so without a persisting fill the store keeps
-    # its mid-history holes forever and every replay re-pays weight.
-    "fill_write": False,
+    # Writer posture for bars marketd fetches. False (shipped default) => nothing
+    # persisted. True => EVERY confirmed bar fetched/served by marketd is
+    # upserted into the shared store (INSERT OR IGNORE / confirmed-only). The
+    # "marketd is the sole candle writer" lever: flip only after main's
+    # candle_store harvest/backfill are OFF (config pairing; single-writer rule
+    # is hot-only within one process).
+    "store_write": False,
     # Per-consumer weight caps (t_04e1805c option B): {label: weight/min}.
     # Absent label or 0 = uncapped => SHIPS INERT; a cap exists only because
     # the hot config names one (same lever culture as fetch:false).
@@ -167,6 +170,7 @@ class _Stats:
         self.hits = 0            # snapshot/account cache hits
         self.window_hits = 0     # candle window-cache reads (zero weight)
         self.store_reads = 0     # store-confirmed serves (zero weight)
+        self.store_writes = 0    # write-through bar persists (store_write posture)
         self.exhausted_503 = 0
         self.upstream_errors = 0
 
@@ -181,6 +185,8 @@ class _Stats:
                 self.window_hits += 1
             elif outcome == "store_read":
                 self.store_reads += 1
+            elif outcome == "store_write":
+                self.store_writes += 1
             elif outcome == "exhausted":
                 self.exhausted_503 += 1
             elif outcome == "upstream_error":
@@ -193,6 +199,7 @@ class _Stats:
             self.hits = 0
             self.window_hits = 0
             self.store_reads = 0
+            self.store_writes = 0
             self.exhausted_503 = 0
             self.upstream_errors = 0
 
@@ -205,6 +212,7 @@ class _Stats:
             totals = dict(
                 total_calls=self.total_calls, hits=self.hits,
                 window_hits=self.window_hits, store_reads=self.store_reads,
+                store_writes=self.store_writes,
                 exhausted_503=self.exhausted_503,
                 upstream_errors=self.upstream_errors)
         for _t, consumer, ptype, weight, outcome in live:
@@ -533,6 +541,42 @@ def _fetch_on(cfg: Dict[str, Any]) -> bool:
     return cfg.get("fetch") is True
 
 
+def _store_write_on(cfg: Dict[str, Any]) -> bool:
+    """STRICT writer posture: only a real JSON true may persist fetched bars.
+
+    Same fail-direction rule as _fetch_on: bool("false") == True would let an
+    operator typo turn marketd into a store writer against the owner's ruling.
+    """
+    return cfg.get("store_write") is True
+
+
+def _persist_confirmed(coin: str, interval: str, bars: List[Any],
+                       consumer: str) -> int:
+    """Write-through: persist confirmed bars a request made marketd fetch.
+
+    Only under the opt-in ``store_write`` writer posture (default false => 0).
+    Fail-open on purpose: a write failure must never withhold data the caller
+    already paid weight for — the serve response stands and the failure is
+    logged loudly. upsert_bars owns the confirmed-bar guard (never the forming
+    candle) and INSERT OR IGNORE immutability, so re-serving is idempotent.
+    """
+    if not _store_write_on(marketd_config()):
+        return 0
+    if interval not in candlestore.MS_PER_INTERVAL or not coin:
+        return 0
+    store = candlestore.get_store()
+    if store is None:
+        return 0
+    try:
+        stored = int(store.upsert_bars(coin, interval, bars))
+    except Exception as e:  # fail-open: the serve path still answers
+        logger.warning("[marketd] store write-through failed for %s %s: %s",
+                       coin, interval, e)
+        return 0
+    STATS.record(consumer, "candleSnapshot", 0, "store_write")
+    return stored
+
+
 def _assert_store_reader(cfg: Dict[str, Any]) -> None:
     """Single-writer rule at every store-serving call.
 
@@ -618,8 +662,13 @@ def serve_candles(coin: str, interval: str, count: int,
                  0 if source == "window" else w,
                  "window_hit" if source == "window" else "fetch")
     bars = [c.model_dump() for c in candles]
+    # Write-through (store_write posture): marketd persists what it fetched for
+    # this request — the store grows from real consumer demand, not a separate
+    # harvest pass. Confirmed-only + idempotent; fail-open.
+    stored = _persist_confirmed(coin, interval, bars, consumer)
     return {"coin": coin, "interval": interval, "source": source,
-            "partial": source in ("live", "window"), "bars": bars}
+            "partial": source in ("live", "window"), "bars": bars,
+            "stored_bars": stored}
 
 
 # ── historical range reads (backtests / replays) ────────────────────────
@@ -731,7 +780,7 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
     refuses loudly rather than spending an unbounded burst from a backtest.
 
     ``persist=True`` (only with fill): also upsert the filled bars into the
-    shared store, under the opt-in ``fill_write`` writer posture (default
+    shared store, under the opt-in ``store_write`` writer posture (default
     false => loud 503). This is the ONLY mechanism that can heal interior
     holes: candlestore.gap_plan starts at MAX(t) (the tail gap), so mid-history
     holes are invisible to main's backfill planner. Bars stay immutable and
@@ -783,13 +832,13 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                 status_code=503,
                 detail="fill needs marketd posture fetch:true — refusing to "
                        "spend upstream weight under fetch:false")
-        if persist and cfg.get("fill_write") is not True:
+        if persist and cfg.get("store_write") is not True:
             # Writer posture is OPT-IN and STRICT (same fail-direction rule as
-            # _fetch_on): a typo must never turn marketd into a second writer
-            # of the shared store. Checked BEFORE weight is spent.
+            # _fetch_on): a typo must never turn marketd into a store writer.
+            # Checked BEFORE weight is spent.
             raise HTTPException(
                 status_code=503,
-                detail="persist needs marketd posture fill_write:true — "
+                detail="persist needs marketd posture store_write:true — "
                        "refusing to write the shared candle store")
         now_ms = int(time.time() * 1000)
         horizon_ms = candlestore.horizon_days(interval) * candlestore.DAY_MS
@@ -813,7 +862,7 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
             payload = {"type": "candleSnapshot",
                        "req": {"coin": coin, "interval": interval,
                                "startTime": int(cs), "endTime": int(ce)}}
-            raw = _historical_candles(payload, consumer)
+            raw = _historical_candles(payload, consumer, write_through=False)
             fill_stats["chunks"] += 1
             fill_stats["weight"] += w
             for b in _norm_fill_bars(raw, int(cs), int(ce), dur, now_ms):
@@ -860,9 +909,16 @@ def _consumer_of(request: Request) -> str:
     return (request.headers.get("X-Consumer") or "unknown").strip()[:64]
 
 
-def _historical_candles(payload: dict, consumer: str) -> list:
+def _historical_candles(payload: dict, consumer: str,
+                        write_through: bool = True) -> list:
     """Historical candleSnapshot windows: exact pass-through to HL (metered +
-    waited). The store/window cache cannot serve these — see route comment."""
+    waited). The store/window cache cannot serve these — see route comment.
+
+    ``write_through`` persists the confirmed bars under ``store_write`` (the
+    proxy route's caching path). candles_range sets it False because IT owns
+    the persist decision (persist=1) and must report per-request fill counts —
+    one write point per bar, never two.
+    """
     if hl_client._hl_source() != "direct":
         # marketd consuming its own proxy = self-recursion. compose never
         # sets HERMES_HL_SOURCE for marketd; this fails LOUD if that changes.
@@ -903,6 +959,11 @@ def _historical_candles(payload: dict, consumer: str) -> list:
         raise HTTPException(status_code=503,
                             detail="upstream candleSnapshot(hist) failed")
     STATS.record(consumer, "candleSnapshot", w, "passthrough")
+    req = payload.get("req") if isinstance(payload, dict) else None
+    if write_through and isinstance(req, dict) and req.get("coin") \
+            and req.get("interval"):
+        _persist_confirmed(str(req["coin"]), str(req["interval"]), bars,
+                           consumer)
     return bars
 
 
@@ -978,7 +1039,7 @@ def candles_range_route(request: Request, coin: str = Query(...),
     wait, consumer cap; capped by max_fill_chunks); only holes inside HL's
     retention tier are fillable — older slots come back in ``unrecoverable``.
     ``persist=1`` (with fill) also stores the fills, but only under the opt-in
-    ``fill_write`` writer posture (default false => 503); without it fills are
+    ``store_write`` writer posture (default false => 503); without it fills are
     returned only and the store's interior holes stay unhealed.
     """
     return candles_range(coin, interval, t0, t1, _consumer_of(request),
