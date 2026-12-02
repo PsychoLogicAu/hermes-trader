@@ -850,10 +850,12 @@ def _anchored_bars(start_ms, n, interval_ms=MS5):
 
 
 def _range(client, t0, t1, coin="BTC", interval="5m", consumer="analysis",
-           fill=0):
+           fill=0, persist=0):
     params = {"coin": coin, "interval": interval, "t0": t0, "t1": t1}
     if fill:
         params["fill"] = fill
+    if persist:
+        params["persist"] = persist
     return client.get("/candles_range", params=params,
                       headers={"X-Consumer": consumer})
 
@@ -1016,3 +1018,39 @@ def test_candles_range_fill_chunk_budget_refuses_loud(client, env):
     assert "max_fill_chunks" in r.json()["detail"]
     assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"
                 and c.get("req", {}).get("interval") == "1m"]
+
+
+def test_candles_range_persist_needs_writer_posture(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_start, 3))
+    _set_md(env, {"fetch": True})            # fill_write absent => false
+    r = _range(client, hole_start, hole_start + 10 * MS5, fill=1, persist=1)
+    assert r.status_code == 503
+    assert "fill_write" in r.json()["detail"]
+    # posture is checked BEFORE weight is spent
+    assert not [c for c in env["calls"] if c.get("type") == "candleSnapshot"]
+
+
+def test_candles_range_persist_stores_fill_under_fill_write(client, env):
+    now = int(time.time() * 1000)
+    base = (now // MS5) * MS5
+    hole_start = base - 40 * MS5
+    hole_end = hole_start + 4 * MS5
+    st = cs.get_store()
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_start - 10 * MS5, 10))
+    st.upsert_bars("BTC", "5m", _anchored_bars(hole_end, 5))
+    before = st.count_bars("BTC", "5m")
+    _set_md(env, {"fetch": True, "fill_write": True})
+    body = _range(client, hole_start - 10 * MS5, hole_end + 5 * MS5,
+                  fill=1, persist=1).json()
+    assert body["missing_bars"] == 0
+    assert body["fill"]["persisted"] is True
+    assert body["fill"]["stored_bars"] == 4
+    # the interior hole is now HEALED in the shared store (main is not the
+    # only writer for these bars; INSERT OR IGNORE keeps existing rows)
+    assert st.count_bars("BTC", "5m") == before + 4
+    healed = st.series("BTC", "5m", t0_ms=hole_start, t1_ms=hole_end)
+    assert [b["t"] for b in healed] == [hole_start + i * MS5 for i in range(4)]

@@ -28,8 +28,14 @@ Postures (marketd-config JSON at HERMES_MARKETD_CONFIG, hot ~5s):
                  backtest/replay surface; holes reported, never masked)
   max_fill_chunks per-request ceiling on candles_range fill=1 windows (each
                  window is a metered candleSnapshot passthrough at w20; past
-                 the cap the fill is refused, never burst-spent; fills are
-                 returned to the caller and never persisted)
+                 the cap the fill is refused, never burst-spent)
+  fill_write     opt-in WRITER posture for candles_range fills: false (default)
+                 => fills are returned only; true => filled bars are also
+                 upserted into the shared store (INSERT OR IGNORE, confirmed
+                 only) as a SECOND writer. Deliberate lever because interior
+                 holes never heal otherwise: the backfill planner starts at
+                 MAX(t) (tail gap), so mid-history holes are invisible to main's
+                 backfill — the only writer that could heal them is a fill.
 
 NEVER in scope: /exchange, signing, keys. Read-only market data, bound to
 llama-net; consumers are LAN-trusted (same posture as the llama-net seats).
@@ -70,6 +76,13 @@ _MD_DEFAULTS: Dict[str, Any] = {
     # (each window = weight 20): 8 => <=160 weight. Refused loudly (400) past
     # this — a backtest must never burst an unbounded share of the fleet pool.
     "max_fill_chunks": 8,
+    # Writer posture for candles_range fills. False (shipped default) => fills
+    # RETURNED only. True => filled bars are persisted in the shared store by
+    # marketd (a second writer; bars are INSERT OR IGNORE / confirmed-only).
+    # Owner lever: interior holes are never planned by main's backfill (its
+    # planner starts at MAX(t)), so without a persisting fill the store keeps
+    # its mid-history holes forever and every replay re-pays weight.
+    "fill_write": False,
     # Per-consumer weight caps (t_04e1805c option B): {label: weight/min}.
     # Absent label or 0 = uncapped => SHIPS INERT; a cap exists only because
     # the hot config names one (same lever culture as fetch:false).
@@ -696,7 +709,8 @@ def _fill_plan(holes: List[List[int]], dur: int, now_ms: int,
 
 
 def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
-                  consumer: str, fill: bool = False) -> Dict[str, Any]:
+                  consumer: str, fill: bool = False,
+                  persist: bool = False) -> Dict[str, Any]:
     """Confirmed bars over an EXACT [t0, t1) window, served from the store.
 
     Zero HL weight by construction (a store read never touches the bucket or
@@ -713,10 +727,16 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
     exactly as for any other upstream fetch. Only holes inside HL's retention
     tier for the interval are fillable; older slots stay in ``unrecoverable``
     (HL silently returns [] there — the store is the only copy of that tape).
-    Fills are RETURNED, never persisted: the main container stays the sole
-    store writer (single-writer invariant). Per-request chunk budget
-    ``max_fill_chunks`` (default 8 => <=160 weight) refuses loudly rather
-    than spending an unbounded burst from a backtest.
+    Per-request chunk budget ``max_fill_chunks`` (default 8 => <=160 weight)
+    refuses loudly rather than spending an unbounded burst from a backtest.
+
+    ``persist=True`` (only with fill): also upsert the filled bars into the
+    shared store, under the opt-in ``fill_write`` writer posture (default
+    false => loud 503). This is the ONLY mechanism that can heal interior
+    holes: candlestore.gap_plan starts at MAX(t) (the tail gap), so mid-history
+    holes are invisible to main's backfill planner. Bars stay immutable and
+    confirmed-only (INSERT OR IGNORE); a write failure serves the fills with
+    ``persist_error`` set rather than discarding already-metered data.
     """
     cfg = marketd_config()
     if interval not in candlestore.MS_PER_INTERVAL:
@@ -763,6 +783,14 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                 status_code=503,
                 detail="fill needs marketd posture fetch:true — refusing to "
                        "spend upstream weight under fetch:false")
+        if persist and cfg.get("fill_write") is not True:
+            # Writer posture is OPT-IN and STRICT (same fail-direction rule as
+            # _fetch_on): a typo must never turn marketd into a second writer
+            # of the shared store. Checked BEFORE weight is spent.
+            raise HTTPException(
+                status_code=503,
+                detail="persist needs marketd posture fill_write:true — "
+                       "refusing to write the shared candle store")
         now_ms = int(time.time() * 1000)
         horizon_ms = candlestore.horizon_days(interval) * candlestore.DAY_MS
         plans, unrecoverable = _fill_plan(
@@ -795,6 +823,15 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
             new = [b for b in fetched.values() if b["t"] not in existing]
             rows = sorted(list(existing.values()) + new, key=lambda r: r["t"])
             fill_stats["filled_bars"] = len(new)
+            if persist and new:
+                try:
+                    fill_stats["stored_bars"] = int(store.upsert_bars(
+                        coin, interval, new, now_ms=now_ms))
+                    fill_stats["persisted"] = True
+                except Exception as e:  # weight already spent: serve the fill
+                    logger.error("[marketd] fill persist failed for %s %s: %s",
+                                 coin, interval, e)
+                    fill_stats["persist_error"] = str(e)[:200]
     holes, missing = _hole_scan(rows, t0_ms, dur, t1_ms)
     return {"coin": coin, "interval": interval, "t0": t0_ms, "t1": t1_ms,
             "source": "store-range", "partial": False, "bars": rows,
@@ -932,7 +969,7 @@ def candles(request: Request, coin: str = Query(...), interval: str = "5m",
 def candles_range_route(request: Request, coin: str = Query(...),
                         interval: str = "5m",
                         t0: int = Query(...), t1: int = Query(...),
-                        fill: int = 0) -> Dict[str, Any]:
+                        fill: int = 0, persist: int = 0) -> Dict[str, Any]:
     """Confirmed bars over an exact [t0, t1) window (epoch ms), zero weight.
 
     Backtest/replay surface: never opens the store file itself, never spends
@@ -940,10 +977,12 @@ def candles_range_route(request: Request, coin: str = Query(...),
     recoverable holes via METERED candleSnapshot windows (w20/call, bucket
     wait, consumer cap; capped by max_fill_chunks); only holes inside HL's
     retention tier are fillable — older slots come back in ``unrecoverable``.
-    Fills are returned, never persisted (main stays the sole store writer).
+    ``persist=1`` (with fill) also stores the fills, but only under the opt-in
+    ``fill_write`` writer posture (default false => 503); without it fills are
+    returned only and the store's interior holes stay unhealed.
     """
     return candles_range(coin, interval, t0, t1, _consumer_of(request),
-                         fill=bool(fill))
+                         fill=bool(fill), persist=bool(persist))
 
 
 @app.get("/healthz")
