@@ -98,6 +98,85 @@ class TestEmitTags:
         assert "lane_priority=short_first#1 — NOT admitting" in line
 
 
+class TestCeilingLegsTag:
+    """Ceiling-legs re-open tag (t_6cea2cf8): record-only label on the
+    SHADOW WOULD ADMIT line, scoped to deep tape, aligned_short SHORT. The
+    measured rule: stale front (age>=60) OR fresh (age<=15) with drift<=-8
+    AND net6h<=-2. Never a live gate; shallow tape stays byte-identical."""
+
+    cfg = {"enabled": True, "live": {"btc24_min_pct": -4.5}}
+
+    def _line(self, monkeypatch, caplog, tape_extra, lane_cfg=None, cands=None):
+        _n, line = _emit(monkeypatch, caplog, tape_extra=tape_extra,
+                         lane_cfg=lane_cfg if lane_cfg is not None else self.cfg,
+                         cands=cands)
+        return line
+
+    def test_stale_front_allows_at_any_6h_depth(self, monkeypatch, caplog):
+        # stale arm needs no net6h condition (the rule is stale OR fresh-legs)
+        for n6, lab in ((-4.0, "allow(stale)"), (None, "allow(stale)")):
+            caplog.clear()
+            extra = {"drift": -9.0, "low4h_age_min": 70}
+            if n6 is not None:
+                extra["net6h"] = n6
+            line = self._line(monkeypatch, caplog, extra)
+            assert f"ceiling_legs={lab}" in line, line
+        caplog.clear()
+        line = self._line(monkeypatch, caplog,
+                          {"drift": -9.0, "low4h_age_min": 60})
+        assert "ceiling_legs=allow(stale)" in line   # boundary inclusive
+
+    def test_fresh_legs_allow_only_deep_dump(self, monkeypatch, caplog):
+        for drift, n6, age, expect in (
+                (-8.0, -2.0, 0, "allow(fresh@-8)"),      # all boundaries in
+                (-8.0, -2.0, 15, "allow(fresh@-8)"),
+                (-7.99, -2.0, 10, "deny"),                # shallower than legs
+                (-9.0, -1.99, 10, "deny"),                # 6h has flattened
+                (-9.0, -3.0, 16, "deny"),                 # mid front, not fresh
+                (-9.0, -3.0, 30, "deny"),):
+            caplog.clear()
+            line = self._line(monkeypatch, caplog,
+                              {"drift": drift, "net6h": n6,
+                               "low4h_age_min": age})
+            assert f"ceiling_legs={expect}" in line, (drift, n6, age, line)
+
+    def test_missing_age_degrades_to_deny(self, monkeypatch, caplog):
+        caplog.clear()
+        line = self._line(monkeypatch, caplog, {"drift": -9.0, "net6h": -3.0})
+        assert "ceiling_legs=deny" in line
+
+    def test_shallow_tape_stays_byte_identical(self, monkeypatch, caplog):
+        caplog.clear()
+        line = self._line(monkeypatch, caplog,
+                          {"drift": -4.0, "low4h_age_min": 70, "net6h": -3.0})
+        assert "ceiling_legs" not in line
+
+    def test_absent_or_malformed_ceiling_stays_byte_identical(self, monkeypatch, caplog):
+        for cfg in ({"enabled": True},
+                    {"enabled": True, "live": {"btc24_min_pct": "n/a"}}):
+            caplog.clear()
+            line = self._line(monkeypatch, caplog,
+                              {"drift": -9.0, "low4h_age_min": 70},
+                              lane_cfg=cfg)
+            assert "ceiling_legs" not in line
+
+    def test_knob_off_is_byte_clean(self, monkeypatch, caplog):
+        cfg = dict(self.cfg, ceiling_legs_tag=False)
+        caplog.clear()
+        line = self._line(monkeypatch, caplog,
+                          {"drift": -9.0, "low4h_age_min": 70}, lane_cfg=cfg)
+        assert "ceiling_legs" not in line
+
+    def test_long_lines_untouched(self, monkeypatch, caplog):
+        long_cand = dict(CAND[0], coin="LNG", side="LONG", lane="early_long",
+                         mom6h_net=2.1)
+        caplog.clear()
+        line = self._line(monkeypatch, caplog,
+                          {"drift": -9.0, "low4h_age_min": 70},
+                          cands=[long_cand])
+        assert "ceiling_legs" not in line
+
+
 class TestFlipTracker:
     def test_transition_semantics(self):
         perception._dn_arm_prev.clear()

@@ -3941,6 +3941,57 @@ def _front_age_tag(tape: Optional[Dict[str, Any]],
     return f"front_age_m={age:.0f} front={lab}"
 
 
+# ── Ceiling-legs re-open tag (board t_6cea2cf8, 2026-12-04) ──────────────
+# Candidate rule measured on the lane accrual (532 cell admits / 222 deep
+# fills, 10-21..12-03, including the 12-03 legs dump): keep the live depth
+# ceiling at -4.5, but mark a ceiling-blocked deep tape as WOULD-re-open when
+# the front is stale (low4h_age_min >= 60m) OR fresh (<= 15m) with drift
+# <= -8% AND net6h <= -2% (the legs-continuation band, not the shallow fresh
+# band that lost -$231 on 10-30). Book walk (cap 5, lane selection):
+# deployed ceiling -4.5 = +$164.76 (82 fills, 4/5 episodes, OOS +$51.42);
+# this rule = +$251.73 (112 fills, 5/5, OOS +$108.77). The fresh leg is
+# FIT -$7.6 / OOS +$20.6 (Dec legs only), so it accrues in SHADOW ONLY —
+# this tag NEVER changes LIVE admission (the live path still returns [] on
+# depth_exceeded). Missing/malformed tape -> 'deny', never a raise; hot
+# rollback key aligned_short_lane.ceiling_legs_tag=false removes the tag
+# byte-clean. The tag rides every deep-drift WOULD ADMIT line, so the next
+# episode prices the rule natively via `grep ceiling_legs=allow`.
+_CEILING_LEGS_DRIFT = -8.0
+_CEILING_LEGS_NET6H = -2.0
+
+
+def _ceiling_legs_tag(tape: Optional[Dict[str, Any]], lane: Optional[str],
+                      side: str, lane_cfg: Dict[str, Any]) -> str:
+    """Record-only re-open tag: 'ceiling_legs=allow(stale|fresh@-8)|deny'.
+
+    Scoped to aligned_short SHORT and to tapes DEEPER than the configured
+    live ceiling (a shallow tape stays byte-identical — no tag). Reads only
+    the same tape dict as the front-clock stamp; malformed/missing inputs
+    degrade to 'deny' (never a raise, never an opinion). The two allow arms
+    reproduce the measured candidate exactly: stale front at any 6h depth, or
+    fresh front with drift <= -8% AND net6h <= -2%. This is a label for the
+    shadow book, not a live gate.
+    """
+    if lane != "aligned_short" or side.upper() != "SHORT" or not tape:
+        return ""
+    live = (lane_cfg or {}).get("live")
+    if not isinstance(live, dict):
+        return ""
+    ceil = _as_finite_float(live.get("btc24_min_pct"))
+    drift = _as_finite_float(tape.get("drift"))
+    if ceil is None or drift is None or drift >= ceil:
+        return ""
+    age = _as_finite_float(tape.get("low4h_age_min"))
+    n6 = _as_finite_float(tape.get("net6h"))
+    if age is not None and age >= _FRONT_STALE_MIN:
+        return "ceiling_legs=allow(stale)"
+    if (age is not None and age <= _FRONT_FRESH_MIN
+            and drift <= _CEILING_LEGS_DRIFT
+            and n6 is not None and n6 <= _CEILING_LEGS_NET6H):
+        return "ceiling_legs=allow(fresh@-8)"
+    return "ceiling_legs=deny"
+
+
 def whip_guard_tags(lane: Optional[str],
                     tape: Optional[Dict[str, Any]]) -> List[str]:
     """Whipsaw guard tags for one candidate — the single source of truth.
@@ -4145,6 +4196,9 @@ def aligned_short_lane_emit(
                             f"(drift{_d:+.2f}%)")
             else:
                 upgate_s = "upgate=-"
+        legs_s = ""
+        if bool(lane_cfg.get("ceiling_legs_tag", True)):
+            legs_s = _ceiling_legs_tag(tape, cand.get("lane"), side, lane_cfg)
         logger.warning(
             f"[aligned-short-lane][SHADOW] WOULD ADMIT {coin} {side} "
             f"ts={cand.get('ts')} mid={cand.get('mid')} comp={cand.get('comp')} "
@@ -4159,6 +4213,7 @@ def aligned_short_lane_emit(
             f"btc_tape_drift={drift_s} anti={','.join(antis) or '-'} "
             f"lane_priority={mode}#{rank} "
             + (f"{breadth_s} " if breadth_s else "")
+            + (f"{legs_s} " if legs_s else "")
             + (f"{upgate_s} " if upgate_s else "") +
             f"— NOT admitting (shadow v1; exit mirror max_loss 5 / protect 1 / "
             f"retrace .25 / breach 2 / stale 720m priced off-line)")
