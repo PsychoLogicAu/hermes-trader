@@ -1302,6 +1302,12 @@ async def stats(window_s: float = 60.0) -> Dict[str, Any]:
 
 def main() -> None:
     import uvicorn
+    # Ops visibility: module loggers ("marketd") have no handlers of their own,
+    # and uvicorn's log config only covers uvicorn.* — without this our INFO
+    # lines (boot, "[marketd] retention: …") are suppressed by lastResort at
+    # WARNING. Verify with `docker logs marketd | grep retention`.
+    logging.basicConfig(level=logging.INFO,
+                        format="%(levelname)s:%(name)s:%(message)s")
     # Round-4 correction: the P0-era "never block 30s" posture became the
     # P2 incident (fast-refusal starved scan reads on saturated days).
     # One knob: HERMES_HL_RATE_MAX_WAIT_S = the PREFLIGHT patience
