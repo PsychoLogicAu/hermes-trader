@@ -3970,9 +3970,13 @@ def _ceiling_legs_tag(tape: Optional[Dict[str, Any]], lane: Optional[str],
     degrade to 'deny' (never a raise, never an opinion). The two allow arms
     reproduce the measured candidate exactly: stale front at any 6h depth, or
     fresh front with drift <= -8% AND net6h <= -2%. This is a label for the
-    shadow book, not a live gate.
+    shadow book, not a live gate. Rule boundary note: this rule counts age
+    == 60 as stale (>=60), while the pre-existing ``front=`` label treats
+    <=60 as mid; price accrual on ``ceiling_legs=``, not ``front=stale``.
+    Hot rollback accepts JSON ``false``, numeric 0, or the string 'false'.
     """
-    if lane != "aligned_short" or side.upper() != "SHORT" or not tape:
+    if lane != "aligned_short" or side.upper() != "SHORT" or not tape \
+            or not isinstance(tape, dict):
         return ""
     live = (lane_cfg or {}).get("live")
     if not isinstance(live, dict):
@@ -4197,7 +4201,12 @@ def aligned_short_lane_emit(
             else:
                 upgate_s = "upgate=-"
         legs_s = ""
-        if bool(lane_cfg.get("ceiling_legs_tag", True)):
+        _ceiling_tag_raw = lane_cfg.get("ceiling_legs_tag", True)
+        # Rollback must survive both JSON boolean false and the hot-reload
+        # string shapes ('false'/'FALSE'); _as_shadow is the repo's central
+        # explicit-false parser. Numeric 0 stays off via bool().
+        if (bool(_ceiling_tag_raw) if not isinstance(_ceiling_tag_raw, str)
+                else _as_shadow(_ceiling_tag_raw)):
             legs_s = _ceiling_legs_tag(tape, cand.get("lane"), side, lane_cfg)
         logger.warning(
             f"[aligned-short-lane][SHADOW] WOULD ADMIT {coin} {side} "

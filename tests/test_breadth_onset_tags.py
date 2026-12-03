@@ -113,8 +113,10 @@ class TestCeilingLegsTag:
         return line
 
     def test_stale_front_allows_at_any_6h_depth(self, monkeypatch, caplog):
-        # stale arm needs no net6h condition (the rule is stale OR fresh-legs)
-        for n6, lab in ((-4.0, "allow(stale)"), (None, "allow(stale)")):
+        # stale arm needs no net6h condition (the rule is stale OR fresh-legs):
+        # pin a POSITIVE net6h too — the 12-03 tape hit drift -9.27/n6 +0.23.
+        for n6, lab in ((-4.0, "allow(stale)"), (None, "allow(stale)"),
+                        (3.0, "allow(stale)"), (0.0, "allow(stale)")):
             caplog.clear()
             extra = {"drift": -9.0, "low4h_age_min": 70}
             if n6 is not None:
@@ -151,6 +153,20 @@ class TestCeilingLegsTag:
                           {"drift": -4.0, "low4h_age_min": 70, "net6h": -3.0})
         assert "ceiling_legs" not in line
 
+    def test_drift_at_ceiling_is_out_of_scope(self, monkeypatch, caplog):
+        # 'deeper than btc24_min_pct' is strict: drift == ceiling is shallow.
+        caplog.clear()
+        line = self._line(monkeypatch, caplog,
+                          {"drift": -4.5, "low4h_age_min": 70, "net6h": -3.0})
+        assert "ceiling_legs" not in line
+
+    def test_non_dict_tape_is_inert(self):
+        # Docstring contract: malformed tape degrades to no tag, never raises.
+        assert risk_gates._ceiling_legs_tag(
+            "not-a-dict", "aligned_short", "SHORT", self.cfg) == ""  # type: ignore[arg-type]
+        assert risk_gates._ceiling_legs_tag(
+            ["x"], "aligned_short", "SHORT", self.cfg) == ""  # type: ignore[arg-type]
+
     def test_absent_or_malformed_ceiling_stays_byte_identical(self, monkeypatch, caplog):
         for cfg in ({"enabled": True},
                     {"enabled": True, "live": {"btc24_min_pct": "n/a"}}):
@@ -161,11 +177,14 @@ class TestCeilingLegsTag:
             assert "ceiling_legs" not in line
 
     def test_knob_off_is_byte_clean(self, monkeypatch, caplog):
-        cfg = dict(self.cfg, ceiling_legs_tag=False)
-        caplog.clear()
-        line = self._line(monkeypatch, caplog,
-                          {"drift": -9.0, "low4h_age_min": 70}, lane_cfg=cfg)
-        assert "ceiling_legs" not in line
+        # Hot rollback shapes: JSON false, numeric 0, string 'false'/'FALSE'.
+        for off in (False, 0, "false", "FALSE"):
+            cfg = dict(self.cfg, ceiling_legs_tag=off)
+            caplog.clear()
+            line = self._line(monkeypatch, caplog,
+                              {"drift": -9.0, "low4h_age_min": 70},
+                              lane_cfg=cfg)
+            assert "ceiling_legs" not in line, (off, line)
 
     def test_long_lines_untouched(self, monkeypatch, caplog):
         long_cand = dict(CAND[0], coin="LNG", side="LONG", lane="early_long",
