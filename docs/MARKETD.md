@@ -130,6 +130,18 @@ public port; no auth (LAN-trust, same as llama-net seats).
   nothing (loud ERROR). Flip it ONLY after main's `candle_store`
   harvest/backfill are OFF — the cross-container pairing is not code-enforced,
   so the ack is the deliberate cutover signal.
+  **Retention ownership moves with the writer:** main's candle_store cycle
+  (`prune_hard_caps`/`prune_to_size`) stops with harvest/backfill OFF, so under
+  `store_write:true` marketd runs the SAME pruning itself after each
+  write-through/fill upsert — throttled to one pass per 300s, reading
+  `candle_store.prune_max_days`/`max_store_mb` from its own config (defaults
+  1m@7d / 1024MB, same defaults as candlestore; the size cap converts MB with
+  `× 1,000,000` for candlestore parity, not MiB), fail-open (a prune fault logs
+  `[marketd] retention prune failed (fail-open)` and still serves the paid
+  data). marketd logs its own `[marketd] retention: hard=… sized=…` line on
+  every pass; `prune_to_size`'s `[candlestore] pruned …` line can appear in the
+  marketd log post-flip (same helper), attribute by container, not prefix.
+  Reader posture (`store_write` off) never prunes.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
   cache hit/window_hit/store_read tallies; `capped` counts consumer-cap
@@ -233,7 +245,10 @@ default too),
 `max_fill_chunks` (candles_range fill window ceiling, default 8, sane ceiling
 100; same parse rule), `store_write` (opt-in sole-writer posture: write-through of every
 confirmed bar marketd fetches + fill persist=1; default false) and its required
-`writer_ack` (`"p2"`). The writer role is armed by EITHER `candle_store.enabled`
+`writer_ack` (`"p2"`). Under `store_write:true` marketd ALSO owns store
+retention: `candle_store.prune_max_days` (hard day caps, default 1m@7d) and
+`candle_store.max_store_mb` (size cap, default 1024) are enforced from the same
+config block by the throttled maintenance pass above. The writer role is armed by EITHER `candle_store.enabled`
 OR `store_write:true`; both refuse to boot without `writer_ack:"p2"` — the ack
 is the deliberate P2 cutover signal because the cross-container config pairing
 (main harvest/backfill OFF) cannot be enforced from inside marketd. The live

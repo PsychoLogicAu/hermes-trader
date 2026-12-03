@@ -36,7 +36,9 @@ Postures (marketd-config JSON at HERMES_MARKETD_CONFIG, hot ~5s):
                  only). This is the "marketd is the sole candle writer" lever —
                  flip it only AFTER main's candle_store harvest/backfill are OFF
                  (single-writer rule is a config pairing, not hot-enforceable
-                 across containers). It is also why interior holes can heal:
+                 across containers). With the writer role, marketd ALSO owns
+                 store retention (prune_hard_caps + prune_to_size after each
+                 upsert, throttled/fail-open). It is also why interior holes can heal:
                  the backfill planner starts at MAX(t) (tail gap), so mid-history
                  holes are invisible to main's backfill.
 
@@ -47,6 +49,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -602,6 +605,65 @@ _CAP_CEILING_RANGE = 1_000_000   # max_range_bars sane upper bound (slots)
 _CAP_CEILING_CHUNKS = 100        # max_fill_chunks sane upper bound (<=2000 w/min)
 
 
+# ── retention (sole-writer posture only) ────────────────────────────────
+# Once main's candle_store harvest/backfill are OFF, marketd is the ONLY candle
+# writer — and main's cycle (which owned prune_hard_caps/prune_to_size) no
+# longer runs, so marketd must own retention or the demand-fed store grows
+# unbounded. Knobs mirror candlestore's names (candle_store block) so ops muscle
+# memory holds; the pass is throttled (one per window) and FAIL-OPEN: the caller
+# already paid weight, a prune fault must never withhold served data.
+_RETENTION_INTERVAL_S = 300.0
+_RETENTION_AT: Dict[str, float] = {"at": 0.0}
+_RETENTION_LOCK = threading.Lock()
+_RETENTION_DEFAULTS: Dict[str, Any] = {"prune_max_days": {"1m": 7.0},
+                                       "max_store_mb": 1024.0}
+
+
+def _retention_caps(cfg: Dict[str, Any]) -> Any:
+    """(prune_max_days, max_store_mb) from the candle_store block or defaults."""
+    cs = cfg.get("candle_store")
+    if not isinstance(cs, dict):        # malformed block shape -> defaults
+        cs = {}
+    days = cs.get("prune_max_days")
+    if not isinstance(days, dict) or not days:
+        days = dict(_RETENTION_DEFAULTS["prune_max_days"])
+    mb = cs.get("max_store_mb")
+    if isinstance(mb, bool):
+        mb = None
+    try:
+        mb = float(mb) if mb is not None else float(_RETENTION_DEFAULTS["max_store_mb"])
+    except (TypeError, ValueError):
+        mb = float(_RETENTION_DEFAULTS["max_store_mb"])
+    if mb <= 0 or not math.isfinite(mb):   # NaN/inf would wipe or stall
+        mb = float(_RETENTION_DEFAULTS["max_store_mb"])
+    return days, mb
+
+
+def _maybe_prune(store: Any, cfg: Dict[str, Any]) -> int:
+    """One throttled retention pass after a write-through upsert (rows freed)."""
+    if not _store_write_allowed(cfg):
+        return 0
+    now = time.time()
+    with _RETENTION_LOCK:
+        if now - _RETENTION_AT["at"] < _RETENTION_INTERVAL_S:
+            return 0
+        _RETENTION_AT["at"] = now      # claim the slot: one pass per window
+    days, mb = _retention_caps(cfg)
+    now_ms = int(now * 1000)
+    hard = sized = 0
+    try:
+        hard = int(store.prune_hard_caps(now_ms, days))
+        sized = int(store.prune_to_size(mb * 1_000_000.0, now_ms=now_ms))
+    except Exception as e:  # fail-open: retention is maintenance, not serving
+        logger.warning("[marketd] retention prune failed (fail-open): %s", e)
+        return 0
+    # Log EVERY pass (one line / 300s): ops must be able to attribute prunes
+    # to marketd, not to main's stopped candle_store cycle.
+    logger.info("[marketd] retention: hard=%d sized=%d (max=%sMB)",
+                hard, sized, mb)
+    return hard + sized
+
+
 def _writer_ack_ok(cfg: Dict[str, Any]) -> bool:
     return str(cfg.get("writer_ack") or "").strip().lower() == "p2"
 
@@ -664,6 +726,9 @@ def _persist_confirmed(coin: str, interval: str, bars: List[Any],
     # IGNORE => 0 rows) and must not inflate /stats.
     if stored > 0:
         STATS.record(consumer, "candleSnapshot", stored, "store_write")
+    # marketd owns retention under the sole-writer posture (main's candle_store
+    # cycle is OFF after the flip): throttled, fail-open maintenance pass.
+    _maybe_prune(store, cfg)
     return stored
 
 
@@ -1028,6 +1093,10 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                     logger.error("[marketd] fill persist failed for %s %s: %s",
                                  coin, interval, e)
                     fill_stats["persist_error"] = str(e)[:200]
+        # Sole-writer retention also runs on fill persists — even when no NEW
+        # rows landed (a replay-only workload must not pause pruning).
+        if persist and _store_write_allowed(cfg):
+            _maybe_prune(store, cfg)
     holes, missing = _hole_scan(rows, s0, dur, s1)
     return {"coin": coin, "interval": interval, "t0": t0_ms, "t1": t1_ms,
             "source": "store-range", "partial": False, "bars": rows,
