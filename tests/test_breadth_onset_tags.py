@@ -24,7 +24,8 @@ CAND = [{"coin": "APT", "ts": 1792600000000, "mid": 8.12, "comp": 34.0,
          "ema4h_bucket": "deep"}]
 
 
-def _emit(monkeypatch, caplog, tape_extra=None, lane_cfg=None, pre=None):
+def _emit(monkeypatch, caplog, tape_extra=None, lane_cfg=None, pre=None,
+          cands=None):
     from hermes_trader.agents import market_regime
     _t = {"vol": 3.1, "drift": -4.2}
     _t.update(tape_extra or {})
@@ -38,7 +39,8 @@ def _emit(monkeypatch, caplog, tape_extra=None, lane_cfg=None, pre=None):
     if pre:
         pre()
     n = risk_gates.aligned_short_lane_emit(
-        list(CAND), lane_cfg if lane_cfg is not None else {"enabled": True},
+        list(CAND if cands is None else cands),
+        lane_cfg if lane_cfg is not None else {"enabled": True},
         open_coins=set(), slots_used=2, max_slots=8,
         conf_by_coin={"APT": 0.72})
     line = next(r.message for r in caplog.records
@@ -51,11 +53,31 @@ class TestEmitTags:
         n, line = _emit(monkeypatch, caplog)
         assert n == 1
         assert "burstcnt=0 flip_age_m=- retrace_pp=-" in line
+        # front-clock stamp (t_bd66da2e): missing low4h_age_min -> dash/n/a
+        assert "front_age_m=- front=n/a" in line
 
     def test_retrace_from_tape(self, monkeypatch, caplog):
         _n, line = _emit(monkeypatch, caplog,
                          tape_extra={"drift_min12": -4.35})
         assert "retrace_pp=+0.15" in line and "anti=-" in line
+
+    def test_front_age_label_fresh_mid_stale(self, monkeypatch, caplog):
+        for age, lab in ((0, "fresh"), (15, "fresh"), (16, "mid"),
+                         (60, "mid"), (61, "stale"), (95, "stale")):
+            caplog.clear()
+            _n, line = _emit(monkeypatch, caplog,
+                             tape_extra={"low4h_age_min": age})
+            assert f"front_age_m={age} front={lab}" in line
+
+    def test_front_age_long_lines_untouched(self, monkeypatch, caplog):
+        # The stamp is scoped to aligned_short SHORT — the early_long door's
+        # line must stay byte-identical.
+        long_cand = dict(CAND[0], coin="LNG", side="LONG",
+                         lane="early_long", mom6h_net=2.1)
+        _n, line = _emit(monkeypatch, caplog, tape_extra={"low4h_age_min": 5},
+                         cands=[long_cand])
+        assert "front_age_m" not in line and "front=" not in line
+
 
     def test_burst_and_age_rendered(self, monkeypatch, caplog):
         def pre():

@@ -3910,6 +3910,36 @@ _as_lane_last_emit: Dict[str, float] = {}
 _WHIP_EXTREME_PP = 0.10
 _WHIP_BOUNCE_PP = 0.50
 
+# Front-clock freshness stamp for the SHADOW emit (t_bd66da2e, 2026-12-03).
+# Pricing of the ceiling-blocked deep-drift cohort (drift < btc24_min_pct)
+# split by the 5m local-low clock: fresh-front entries (low4h_age_min <= 15)
+# measured -$3.45/trade (56% WR, n=94) while stale-front entries (>= 60m)
+# measured +$2.52/trade (74% WR, n=38; fit-era only, OOS n=0). The stamp lets
+# the next deep-drift episode accrue BOTH cells natively instead of rebuilding
+# the clock offline. RECORD-ONLY, rides breadth_tags (like retrace_pp), and a
+# missing age degrades to '-'/'n/a' — never a signal, never a block.
+_FRONT_FRESH_MIN = 15.0
+_FRONT_STALE_MIN = 60.0
+
+
+def _front_age_tag(tape: Optional[Dict[str, Any]],
+                   lane: Optional[str], side: str) -> str:
+    """Record-only front-clock tag: 'front_age_m=<n> front=<label>'.
+
+    Scoped to aligned_short SHORT (the lane cohort the ceiling cell prices).
+    ``low4h_age_min`` lives on the same tape dict as vol/drift/net6h — no new
+    fetch. Missing/None/non-finite age -> 'front_age_m=- front=n/a', never a
+    raise and never an opinion; this never changes admission.
+    """
+    if lane != "aligned_short" or side.upper() != "SHORT" or not tape:
+        return ""
+    age = _as_finite_float(tape.get("low4h_age_min"))
+    if age is None:
+        return "front_age_m=- front=n/a"
+    lab = ("fresh" if age <= _FRONT_FRESH_MIN
+           else "mid" if age <= _FRONT_STALE_MIN else "stale")
+    return f"front_age_m={age:.0f} front={lab}"
+
 
 def whip_guard_tags(lane: Optional[str],
                     tape: Optional[Dict[str, Any]]) -> List[str]:
@@ -4075,6 +4105,13 @@ def aligned_short_lane_emit(
                     and tape.get("drift_min12") is not None):
                 _rp = tape["drift"] - tape["drift_min12"]
             breadth_s += f" retrace_pp={'-' if _rp is None else f'{_rp:+.2f}'}"
+            # Front-clock stamp (t_bd66da2e): low4h_age_min rides the same
+            # tape read; record-only, so the deep-drift ceiling cell accrues
+            # fresh-vs-stale entries natively (grep front=fresh|stale).
+            _fa = _front_age_tag(tape, cand.get("lane"),
+                                 str(cand.get("side") or ""))
+            if _fa:
+                breadth_s += f" {_fa}"
         # probe records carry lowercase short/long; the line + every
         # downstream parse (test LINE_RE, review script) is UPPERCASE.
         side = str(cand.get("side") or "short").upper()
@@ -4313,8 +4350,10 @@ def aligned_short_lane_live_admit(
         logger.info(
             f"[aligned-short-lane][LIVE] idle: tape deeper than btc24_min_pct "
             f"{_fmt(arm_cfg.get('btc24_min_pct'))} — drift {drift:+.2f}%, "
-            f"net6h {net6h_s} (a deep 24h drift means the dump is already "
-            f"old; the squeeze stops measured sat at −4.78/−4.94/−5.02)")
+            f"net6h {net6h_s} (depth ceiling: the squeeze stops measured at "
+            f"−4.78/−4.94/−5.02 were fresh-front entries, and the day-old "
+            f"grind idles here too; it re-opens once drift recovers above "
+            f"the bound)")
         return []
     # ONSET arm (t_d8b728bb follow-through, t_6fb2c227 full-read 2026-11-18,
     # scratch/_whipsaw_live_key_read_20261118.py): arm on a breadth THRUST

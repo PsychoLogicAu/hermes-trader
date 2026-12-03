@@ -1483,7 +1483,13 @@ class TestLiveAdmitOnsetArm:
                           cfg=_live_cfg(live={"onset_arm": True,
                                               "btc24_min_pct": -4.5}))
         assert got == []
-        assert "tape deeper than btc24_min_pct" in _msgs(caplog)[0]
+        msg = _msgs(caplog)[0]
+        assert "tape deeper than btc24_min_pct" in msg
+        # t_bd66da2e wording fix: the idle line now names the MEASURED
+        # reason (fresh-front squeeze stops + day-old grind), not the
+        # false "dump is already old" story.
+        assert "fresh-front" in msg and "day-old grind" in msg
+        assert "dump is already old" not in msg
 
     def test_bounce_tag_annotates_on_onset(self, monkeypatch, caplog):
         # bounce tag never blocks (skip retired 2026-11-22) — an onset
