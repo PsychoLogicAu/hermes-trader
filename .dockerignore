@@ -23,6 +23,15 @@ hf-cache/
 scratch/
 trader-logs/
 
+# Runtime bind-mount dirs (docker-compose mounts these from the host; baking
+# them bloats the image — candlestore alone is 275MB — and the bind hides the
+# baked copy at runtime anyway)
+candlestore/
+duel-logs/
+dv-logs/
+agent-state/
+copilot_audit/
+
 # Git / editor / OS
 .git/
 .gitignore

@@ -144,6 +144,9 @@ hf-cache/
 # Local agent notes (PROJECT.md) — not part of the project
 .hermes/
 
+# Copilot audit artifacts (agent-generated reports/strategies; host-only)
+copilot_audit/
+
 # Sizing-monitor state (daily cap/revert watchdog) — machine-managed
 .ratchet-state.json
 
