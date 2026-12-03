@@ -63,6 +63,7 @@ def env(tmp_path, monkeypatch):
     md._MD_CACHE.update(at=0.0, val=None)
     md._LOG503_STATE.clear()
     md._RESERVE.clear()
+    md._RETENTION_AT["at"] = 0.0
     md.STATS.reset()
 
     calls = []
@@ -1514,3 +1515,77 @@ def test_cap_used_counts_exact_window_boundary(client, env, monkeypatch):
         [(fixed - 60.0, 40.0), (fixed - 59.999, 20.0)])
     assert md._cap_used("analysis") == 60.0          # boundary counted
     md._RESERVE.clear()
+
+
+# ── retention: marketd owns pruning under the sole-writer posture (flip prep) ──
+
+def test_retention_caps_defaults_and_malformed(env):
+    assert md._retention_caps({}) == ({"1m": 7.0}, 1024.0)
+    days, mb = md._retention_caps({"candle_store": {"prune_max_days": {"15m": 30}}})
+    assert days == {"15m": 30} and mb == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": "bad"}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": True}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": 512}})[1] == 512.0
+
+
+def test_store_write_owns_retention_hard_caps(client, env):
+    # Flip prep: main's candle_store cycle (the prune owner) is OFF once
+    # store_write is armed — marketd must prune or the store grows unbounded.
+    now = int(time.time() * 1000)
+    st = cs.get_store()
+    old = now - 8*86_400_000
+    assert st.upsert_bars("BTC", "1m",
+                          [{"t": old + i*60_000, "o": 1.0, "h": 1.0,
+                            "l": 1.0, "c": 1.0, "v": 1.0} for i in range(10)]) == 10
+    assert st.count_bars("BTC", "1m") == 10
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2",
+                  "candle_store": {"prune_max_days": {"1m": 7}}})
+    md._RETENTION_AT["at"] = 0.0
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 99
+    assert st.count_bars("BTC", "1m") == 0     # hard 1m@7d cap enforced
+
+
+def test_retention_gated_by_store_write_and_throttled(client, env, monkeypatch):
+    st = cs.get_store()
+    calls = {"n": 0}
+    real = st.prune_hard_caps
+
+    def spy(now_ms, days):
+        calls["n"] += 1
+        return real(now_ms, days)
+
+    monkeypatch.setattr(st, "prune_hard_caps", spy)
+    _set_md(env, {"fetch": True, "store_write": False, "writer_ack": "p2"})
+    md._RETENTION_AT["at"] = 0.0
+    client.get("/candles", params={"coin": "BTC", "interval": "5m", "count": 100},
+               headers={"X-Consumer": "main"})
+    assert calls["n"] == 0                    # reader posture never prunes
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    md._RETENTION_AT["at"] = 0.0
+    client.get("/candles", params={"coin": "BTC", "interval": "5m", "count": 100},
+               headers={"X-Consumer": "main"})
+    client.get("/candles", params={"coin": "BTC", "interval": "5m", "count": 100},
+               headers={"X-Consumer": "main"})
+    assert calls["n"] == 1                    # ONE pass per 300s window
+
+
+def test_retention_failure_fails_open(client, env, monkeypatch, caplog):
+    st = cs.get_store()
+
+    def boom(*a, **k):
+        raise RuntimeError("sqlite disk I/O")
+
+    monkeypatch.setattr(st, "prune_hard_caps", boom)
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    md._RETENTION_AT["at"] = 0.0
+    with caplog.at_level(logging.WARNING):
+        r = client.get("/candles",
+                       params={"coin": "BTC", "interval": "5m", "count": 100},
+                       headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 99       # paid data still served
+    assert "retention prune failed (fail-open)" in caplog.text
