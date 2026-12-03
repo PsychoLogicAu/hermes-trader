@@ -135,9 +135,13 @@ public port; no auth (LAN-trust, same as llama-net seats).
   `store_write:true` marketd runs the SAME pruning itself after each
   write-through/fill upsert — throttled to one pass per 300s, reading
   `candle_store.prune_max_days`/`max_store_mb` from its own config (defaults
-  1m@7d / 1024MB, same as candlestore's defaults), fail-open (a prune fault logs
+  1m@7d / 1024MB, same defaults as candlestore; the size cap converts MB with
+  `× 1,000,000` for candlestore parity, not MiB), fail-open (a prune fault logs
   `[marketd] retention prune failed (fail-open)` and still serves the paid
-  data). Reader posture (`store_write` off) never prunes.
+  data). marketd logs its own `[marketd] retention: hard=… sized=…` line on
+  every pass; `prune_to_size`'s `[candlestore] pruned …` line can appear in the
+  marketd log post-flip (same helper), attribute by container, not prefix.
+  Reader posture (`store_write` off) never prunes.
 - `GET /stats` — per-consumer (header `X-Consumer: main|variant|analysis`),
   per-endpoint weight/min (zero-weight reads suppressed), bucket counters,
   cache hit/window_hit/store_read tallies; `capped` counts consumer-cap

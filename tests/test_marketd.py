@@ -1526,6 +1526,14 @@ def test_retention_caps_defaults_and_malformed(env):
     assert md._retention_caps({"candle_store": {"max_store_mb": "bad"}})[1] == 1024.0
     assert md._retention_caps({"candle_store": {"max_store_mb": True}})[1] == 1024.0
     assert md._retention_caps({"candle_store": {"max_store_mb": 512}})[1] == 512.0
+    # round-4 F1/F2/F4/F6 matrix: bad block shape, 0/-5, 'nan', NaN, inf
+    assert md._retention_caps({"candle_store": "on"}) == ({"1m": 7.0}, 1024.0)
+    assert md._retention_caps({"candle_store": {"max_store_mb": 0}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": -5}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": "nan"}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": float("nan")}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"max_store_mb": float("inf")}})[1] == 1024.0
+    assert md._retention_caps({"candle_store": {"prune_max_days": ["1m"]}})[0] == {"1m": 7.0}
 
 
 def test_store_write_owns_retention_hard_caps(client, env):
@@ -1589,3 +1597,62 @@ def test_retention_failure_fails_open(client, env, monkeypatch, caplog):
     assert r.status_code == 200
     assert r.json()["stored_bars"] == 99       # paid data still served
     assert "retention prune failed (fail-open)" in caplog.text
+
+
+class _SpyStore:
+    """Retention spy: records call order and the size-cap argument."""
+    def __init__(self):
+        self.calls = []
+
+    def prune_hard_caps(self, now_ms, days):
+        self.calls.append("hard")
+        return 0
+
+    def prune_to_size(self, max_bytes, now_ms=None, batch_rows=50_000):
+        self.calls.append(("size", max_bytes))
+        return 0
+
+
+def test_retention_gate_both_halves_at_function_layer(env):
+    # Round-4 F3: deleting _maybe_prune's gate (or dropping the ack half) kept
+    # every route-level retention pin green. Pin the FUNCTION layer: reader
+    # posture and no-ack must prune nothing; armed posture must prune.
+    spy = _SpyStore()
+    md._RETENTION_AT["at"] = 0.0
+    assert md._maybe_prune(spy, {"store_write": True, "writer_ack": None}) == 0
+    md._RETENTION_AT["at"] = 0.0
+    assert md._maybe_prune(spy, {"store_write": False, "writer_ack": "p2"}) == 0
+    assert spy.calls == []
+    md._RETENTION_AT["at"] = 0.0
+    md._maybe_prune(spy, {"store_write": True, "writer_ack": "p2"})
+    assert spy.calls == ["hard", ("size", 1_024_000_000.0)]   # candlestore MB units
+
+
+def test_malformed_candle_store_block_fails_open(client, env):
+    # Round-4 F1: candle_store:"on" made _retention_caps raise OUTSIDE the
+    # fail-open try -> every paid /candles serve 500'd once store_write armed.
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2",
+                  "candle_store": "on"})
+    md._RETENTION_AT["at"] = 0.0
+    r = client.get("/candles", params={"coin": "BTC", "interval": "5m",
+                                       "count": 100},
+                   headers={"X-Consumer": "main"})
+    assert r.status_code == 200
+    assert r.json()["stored_bars"] == 99
+
+
+def test_fill_persist_prunes_even_with_no_new_rows(client, env, monkeypatch):
+    # Round-4 F8: the fill hook lived inside `if persist and new:`, so a
+    # replay-only persist=1 workload with duplicate fills paused retention.
+    t0, t1, _ = _two_hole_range(client, env, monkeypatch)
+    _set_md(env, {"fetch": True, "store_write": True, "writer_ack": "p2"})
+    monkeypatch.setattr(md, "_historical_candles", lambda *a, **k: [])
+    st = cs.get_store()
+    calls = []
+    monkeypatch.setattr(st, "prune_hard_caps",
+                        lambda now_ms, days: calls.append("hard") or 0)
+    md._RETENTION_AT["at"] = 0.0
+    body = _range(client, t0, t1, interval="1m", fill=1, persist=1).json()
+    assert body["fill"]["persisted"] is False
+    assert body["fill"].get("stored_bars", 0) == 0
+    assert calls == ["hard"]

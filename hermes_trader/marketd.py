@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -620,7 +621,9 @@ _RETENTION_DEFAULTS: Dict[str, Any] = {"prune_max_days": {"1m": 7.0},
 
 def _retention_caps(cfg: Dict[str, Any]) -> Any:
     """(prune_max_days, max_store_mb) from the candle_store block or defaults."""
-    cs = cfg.get("candle_store") or {}
+    cs = cfg.get("candle_store")
+    if not isinstance(cs, dict):        # malformed block shape -> defaults
+        cs = {}
     days = cs.get("prune_max_days")
     if not isinstance(days, dict) or not days:
         days = dict(_RETENTION_DEFAULTS["prune_max_days"])
@@ -631,7 +634,7 @@ def _retention_caps(cfg: Dict[str, Any]) -> Any:
         mb = float(mb) if mb is not None else float(_RETENTION_DEFAULTS["max_store_mb"])
     except (TypeError, ValueError):
         mb = float(_RETENTION_DEFAULTS["max_store_mb"])
-    if mb <= 0:
+    if mb <= 0 or not math.isfinite(mb):   # NaN/inf would wipe or stall
         mb = float(_RETENTION_DEFAULTS["max_store_mb"])
     return days, mb
 
@@ -650,13 +653,14 @@ def _maybe_prune(store: Any, cfg: Dict[str, Any]) -> int:
     hard = sized = 0
     try:
         hard = int(store.prune_hard_caps(now_ms, days))
-        sized = int(store.prune_to_size(mb * 1024.0 * 1024.0, now_ms=now_ms))
+        sized = int(store.prune_to_size(mb * 1_000_000.0, now_ms=now_ms))
     except Exception as e:  # fail-open: retention is maintenance, not serving
         logger.warning("[marketd] retention prune failed (fail-open): %s", e)
         return 0
-    if hard or sized:
-        logger.info("[marketd] retention: hard=%d sized=%d (max=%sMB)",
-                    hard, sized, mb)
+    # Log EVERY pass (one line / 300s): ops must be able to attribute prunes
+    # to marketd, not to main's stopped candle_store cycle.
+    logger.info("[marketd] retention: hard=%d sized=%d (max=%sMB)",
+                hard, sized, mb)
     return hard + sized
 
 
@@ -1085,13 +1089,14 @@ def candles_range(coin: str, interval: str, t0_ms: int, t1_ms: int,
                     if stored > 0:
                         STATS.record(consumer, "candleSnapshot", stored,
                                      "store_write")
-                    # Sole-writer retention also runs on fill persists (same
-                    # throttled pass as the serve path; fail-open).
-                    _maybe_prune(store, cfg)
                 except Exception as e:  # weight already spent: serve the fill
                     logger.error("[marketd] fill persist failed for %s %s: %s",
                                  coin, interval, e)
                     fill_stats["persist_error"] = str(e)[:200]
+        # Sole-writer retention also runs on fill persists — even when no NEW
+        # rows landed (a replay-only workload must not pause pruning).
+        if persist and _store_write_allowed(cfg):
+            _maybe_prune(store, cfg)
     holes, missing = _hole_scan(rows, s0, dur, s1)
     return {"coin": coin, "interval": interval, "t0": t0_ms, "t1": t1_ms,
             "source": "store-range", "partial": False, "bars": rows,
