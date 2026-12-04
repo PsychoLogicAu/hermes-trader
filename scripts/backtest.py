@@ -90,13 +90,13 @@ class DSL:
         if bar_idx - self.entry_bar >= self.hard_timeout_bars:
             return True, bar.c, "hard_timeout"
 
-        # Max-loss stop
+        # Max-loss stop (conservative fill: worse of stop level / bar open)
         max_loss_px = (self.entry_px * (1 - self.max_loss_pct / 100) if is_long
                        else self.entry_px * (1 + self.max_loss_pct / 100))
         if is_long and bar.l <= max_loss_px:
-            return True, max_loss_px, f"max_loss {self.max_loss_pct}%"
+            return True, min(max_loss_px, bar.o), f"max_loss {self.max_loss_pct}%"
         if not is_long and bar.h >= max_loss_px:
-            return True, max_loss_px, f"max_loss {self.max_loss_pct}%"
+            return True, max(max_loss_px, bar.o), f"max_loss {self.max_loss_pct}%"
 
         # Phase-2 trailing floor (only active once protect_pct profit reached)
         if is_long:
@@ -105,14 +105,14 @@ class DSL:
                 profit_range = self.peak_px - self.entry_px
                 floor = self.entry_px + profit_range * (1 - self.retrace_threshold)
                 if bar.l <= floor:
-                    return True, floor, "trailing_stop"
+                    return True, min(floor, bar.o), "trailing_stop"
         else:
             peak_profit_pct = (self.entry_px - self.peak_px) / self.entry_px * 100
             if peak_profit_pct >= self.protect_pct:
                 profit_range = self.entry_px - self.peak_px
                 ceiling = self.entry_px - profit_range * (1 - self.retrace_threshold)
                 if bar.h >= ceiling:
-                    return True, ceiling, "trailing_stop"
+                    return True, max(ceiling, bar.o), "trailing_stop"
 
         return False, 0.0, ""
 

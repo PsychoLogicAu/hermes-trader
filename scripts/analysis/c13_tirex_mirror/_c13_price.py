@@ -202,9 +202,12 @@ def sim_exit(coin, entry_t, entry_px, side):
             hit_sl = (l <= stop) if sgn == 1 else (h >= stop)
             hit_fl = (l < floor) if sgn == 1 else (h > floor)
         if hit_sl:
-            return stop, t, "max_loss"
+            # CA-10 conservative fill: worse of stop level / bar open (entry bar: its close)
+            op = o if j > i else c
+            return (min(stop, op) if sgn == 1 else max(stop, op)), t, "max_loss"
         if armed and hit_fl:
-            return floor, t, "floor_breach"
+            op = o if j > i else c
+            return (min(floor, op) if sgn == 1 else max(floor, op)), t, "floor_breach"
         el = (t - entry_t) / 60_000
         if el >= STALE_MIN and up < PROTECT:
             return c, t, "stale_flat"
