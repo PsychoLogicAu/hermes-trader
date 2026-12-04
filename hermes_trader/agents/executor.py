@@ -571,7 +571,12 @@ def _attach_llm_context_to_result(result: Dict[str, Any], analysis: Dict[str, An
     timestamp. Applied at every trade-result path (execute blocked,
     executed, no-action PASS/VETO). Output shape:
       llm_confidence: float | null — model conviction (null = no real verdict,
-                                     e.g. a failure-PASS)
+                                     e.g. a failure-PASS). On structural
+                                     PASS->LONG override rows this is the seat's
+                                     RAW verdict (pre-floor upgrade): maybe_execute
+                                     mutates only its local analysis copy, so the
+                                     OPEN ledger snapshot separately carries the
+                                     effective gate value plus seat_confidence.
       llm_model: str | null        — the LLM that produced it (model-switch
                                      forensics without triangulating logs)
       ai_down: bool                — research call failed (402/timeout): the
@@ -651,7 +656,10 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
     is the value the gates read (4dp, prompt-log precision); `seat_confidence`
     is written only when the structural PASS->LONG override raised the gate
     value to its floor — a floor is NOT the seat's opinion, so both are kept
-    and the message can state the seat's own number.
+    and the message can state the seat's own number. Non-finite or
+    non-castable values are dropped rather than raised on, so a malformed
+    verdict can never lose the OPEN row; the snapshot then keeps the
+    only-when-set shape.
     """
     _live = read_agent_config()
     snap = {
@@ -670,14 +678,31 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
         snap["sl_basis"] = str(sl_basis)
     if sl_stop_pct is not None:
         snap["sl_stop_pct"] = round(float(sl_stop_pct), 4)
+    # Non-finite / non-castable values are DROPPED, never raised on: the OPEN
+    # row is written by record_open inside the same try, and a raise here would
+    # silently lose the whole row while the trade is already on the book.
+    # math.isfinite (not v == v) also catches +/-inf, which json would serialize
+    # as the non-standard Infinity/-Infinity literals.
     if llm_confidence is not None:
-        _gate = round(float(llm_confidence), 4)
-        # v == v guards NaN: never write a non-JSON number into the ledger.
-        if _gate == _gate:
+        try:
+            _gate = round(float(llm_confidence), 4)
+        except (TypeError, ValueError, OverflowError):
+            logger.warning(
+                "open snapshot: unusable llm_confidence %r (%s) — confidence "
+                "keys omitted", llm_confidence, type(llm_confidence).__name__)
+            _gate = None
+        if _gate is not None and math.isfinite(_gate):
             snap["llm_confidence"] = _gate
             if seat_confidence is not None:
-                _seat = round(float(seat_confidence), 4)
-                if _seat == _seat and _seat != _gate:
+                try:
+                    _seat = round(float(seat_confidence), 4)
+                except (TypeError, ValueError, OverflowError):
+                    logger.warning(
+                        "open snapshot: unusable seat_confidence %r (%s) — "
+                        "seat value omitted", seat_confidence,
+                        type(seat_confidence).__name__)
+                    _seat = None
+                if _seat is not None and math.isfinite(_seat) and _seat != _gate:
                     snap["seat_confidence"] = _seat
     return snap
 

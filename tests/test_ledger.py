@@ -14,6 +14,7 @@ writes never touch the live /app/log/trades.jsonl.
 
 import json
 import os
+from typing import Any
 
 import pytest
 
@@ -169,6 +170,44 @@ def test_open_config_snapshot_seat_confidence(ledger_file, monkeypatch):
     round4 = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0,
                                            llm_confidence=0.123456)
     assert round4["llm_confidence"] == 0.1235
+
+
+def test_open_config_snapshot_seat_confidence_malformed_never_raises(ledger_file,
+                                                                   monkeypatch):
+    # t_6ebe591f review round: non-finite values (inf/-inf) used to be written
+    # as the non-standard JSON literals Infinity/-Infinity, and a non-castable
+    # value raised inside the record_open try, silently losing the WHOLE OPEN
+    # row while the trade is already on the book. Both now degrade to an absent
+    # confidence key and the snapshot stays byte-identical.
+    from hermes_trader.agents import executor as ex
+    monkeypatch.setattr(ex, "read_agent_config", lambda: {})
+
+    base = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0)
+    bad_finite: tuple[Any, ...] = (float("nan"), float("inf"), float("-inf"))
+    for bad in bad_finite:
+        assert ex.build_open_config_snapshot(
+            "up", "scalp", 1.5, 1.0, llm_confidence=bad) == base
+        seat_bad = ex.build_open_config_snapshot(
+            "up", "scalp", 1.5, 1.0, llm_confidence=0.30,
+            seat_confidence=bad)
+        assert seat_bad == {**base, "llm_confidence": 0.30}
+
+    bad_malformed: tuple[Any, ...] = ("oops", {}, [0.3], object())
+    for bad in bad_malformed:
+        assert ex.build_open_config_snapshot(
+            "up", "scalp", 1.5, 1.0, llm_confidence=bad) == base
+        assert ex.build_open_config_snapshot(
+            "up", "scalp", 1.5, 1.0, llm_confidence=0.30,
+            seat_confidence=bad) == {**base, "llm_confidence": 0.30}
+
+    # Castable inputs keep working (numeric strings; bool is a float subclass).
+    numeric: Any = "0.5"
+    assert ex.build_open_config_snapshot(
+        "up", "scalp", 1.5, 1.0, llm_confidence=numeric
+    )["llm_confidence"] == 0.5
+    assert ex.build_open_config_snapshot(
+        "up", "scalp", 1.5, 1.0, llm_confidence=True
+    )["llm_confidence"] == 1.0
 
 
 def test_close_row_carries_perception_id(ledger_file):
