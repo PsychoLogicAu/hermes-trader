@@ -2586,6 +2586,44 @@ def test_maybe_execute_success_path(monkeypatch):
     assert abs(captured["size"] - 10.0) < 1e-6
 
 
+def test_open_ledger_row_carries_gate_confidence(monkeypatch):
+    """Wiring pin (board t_6ebe591f): the Telegram OPENED line renders the
+    ledger OPEN row only, so `maybe_execute` must pass the seat's decision
+    confidence into the snapshot at the ONE record_open call site — a helper
+    tested in isolation misses a dropped kwarg here (skill lesson: pins below
+    a call site miss wiring)."""
+    ex, _, _ = _exec_baseline(monkeypatch)
+    rows = []
+    monkeypatch.setattr(ex, "record_open", lambda **kw: rows.append(kw))
+    r = ex.maybe_execute(_analysis(confidence=0.42))
+    assert r["executed"] is True, r
+    assert len(rows) == 1
+    snap = rows[0]["config_snapshot"]
+    assert snap["llm_confidence"] == 0.42
+    # No override -> the gate value IS the seat's number; the raw key is absent.
+    assert "seat_confidence" not in snap
+
+
+def test_open_ledger_row_carries_raw_seat_confidence_on_override(monkeypatch):
+    """Structural PASS->LONG override rows must carry BOTH numbers: the gate
+    floor (llm_confidence) and what the seat actually said (seat_confidence).
+    A floor labelled as the seat's confidence would misreport a 0.05 abstention
+    as a 0.30 conviction."""
+    ex, _, _ = _exec_baseline(
+        monkeypatch,
+        {"composite_force_execute": True, "force_execute_composite": 40,
+         "min_ai_confidence": 0.30},
+    )
+    rows = []
+    monkeypatch.setattr(ex, "record_open", lambda **kw: rows.append(kw))
+    r = ex.maybe_execute(_analysis(verdict="PASS", confidence=0.05,
+                                   composite_score=40))
+    assert r["executed"] is True, r
+    snap = rows[0]["config_snapshot"]
+    assert snap["llm_confidence"] == 0.30   # gate value after floor upgrade
+    assert snap["seat_confidence"] == 0.05  # what the seat actually said
+
+
 def test_maybe_execute_primary_stop_sizing_uses_dsl_risk(monkeypatch):
     ex, captured, _ = _exec_baseline(
         monkeypatch,
