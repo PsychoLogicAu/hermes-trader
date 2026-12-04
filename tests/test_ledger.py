@@ -133,6 +133,44 @@ def test_open_config_snapshot_path_markers(ledger_file, monkeypatch):
         {"model": "mammoth-1"}
 
 
+def test_open_config_snapshot_seat_confidence(ledger_file, monkeypatch):
+    # OPEN-row seat confidence (board t_6ebe591f): the Telegram OPENED line
+    # renders the ledger row only, so the primary seat's decision confidence
+    # must live in the snapshot. Only-when-set contract, same as lane/path:
+    # an entry with no confidence keeps the snapshot byte-identical (pinned by
+    # the exact-equality test above), and the raw seat value is written only
+    # when the structural PASS->LONG override raised the gate value (a floor
+    # is not the seat's opinion).
+    from hermes_trader.agents import executor as ex
+    monkeypatch.setattr(ex, "read_agent_config", lambda: {})
+
+    plain = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0)
+    assert "llm_confidence" not in plain
+    assert "seat_confidence" not in plain
+
+    snap = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0,
+                                         llm_confidence=0.3036)
+    assert snap["llm_confidence"] == 0.3036
+    assert "seat_confidence" not in snap          # identical -> not re-written
+
+    # Structural override: gate floor 0.30, seat said PASS conf 0.05.
+    over = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0,
+                                         llm_confidence=0.30,
+                                         seat_confidence=0.05)
+    assert over["llm_confidence"] == 0.30
+    assert over["seat_confidence"] == 0.05
+
+    same = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0,
+                                         llm_confidence=0.30,
+                                         seat_confidence=0.30)
+    assert "seat_confidence" not in same
+
+    # 4dp, matching the prompt-log parsed-confidence precision.
+    round4 = ex.build_open_config_snapshot("up", "scalp", 1.5, 1.0,
+                                           llm_confidence=0.123456)
+    assert round4["llm_confidence"] == 0.1235
+
+
 def test_close_row_carries_perception_id(ledger_file):
     ledger.record_close(
         coin="SOL", side="long", entry_px=101.6, exit_px=103.1,
