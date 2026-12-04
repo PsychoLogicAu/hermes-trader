@@ -622,7 +622,9 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
                                lane: str | None = None,
                                path: Dict[str, str] | None = None,
                                sl_basis: str | None = None,
-                               sl_stop_pct: float | None = None) -> Dict[str, Any]:
+                               sl_stop_pct: float | None = None,
+                               llm_confidence: float | None = None,
+                               seat_confidence: float | None = None) -> Dict[str, Any]:
     """Build the OPEN-row config snapshot for the append-only ledger.
 
     Cooldown windows are read FRESH from .agent-config.json (not a cached
@@ -642,6 +644,14 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
     study had to reconstruct the trigger level from `sl_atr_mult` and the
     candle ATR after the fact; from now on the row states it. `sl_atr_mult`
     stays as-is for back-compat with every existing reader.
+
+    `llm_confidence`/`seat_confidence` (board t_6ebe591f) follow the same
+    only-when-set convention and are what the Telegram OPENED line renders
+    (`hermes-trade-notify` reads the ledger row, nothing else). `llm_confidence`
+    is the value the gates read (4dp, prompt-log precision); `seat_confidence`
+    is written only when the structural PASS->LONG override raised the gate
+    value to its floor — a floor is NOT the seat's opinion, so both are kept
+    and the message can state the seat's own number.
     """
     _live = read_agent_config()
     snap = {
@@ -660,6 +670,15 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
         snap["sl_basis"] = str(sl_basis)
     if sl_stop_pct is not None:
         snap["sl_stop_pct"] = round(float(sl_stop_pct), 4)
+    if llm_confidence is not None:
+        _gate = round(float(llm_confidence), 4)
+        # v == v guards NaN: never write a non-JSON number into the ledger.
+        if _gate == _gate:
+            snap["llm_confidence"] = _gate
+            if seat_confidence is not None:
+                _seat = round(float(seat_confidence), 4)
+                if _seat == _seat and _seat != _gate:
+                    snap["seat_confidence"] = _seat
     return snap
 
 
@@ -1162,7 +1181,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         analysis = dict(analysis)
         analysis["verdict"] = "LONG"
         analysis["side"] = "long"
-        analysis["confidence"] = max(_conf_floor, float(analysis.get("confidence", 0) or 0))
+        # Raw seat confidence BEFORE the floor upgrade (board t_6ebe591f): the
+        # upgraded value is what the gates read, not what the seat said, so
+        # keep the seat's own number for the OPEN ledger row / Telegram line.
+        analysis["_seat_confidence"] = float(analysis.get("confidence", 0) or 0)
+        analysis["confidence"] = max(_conf_floor, analysis["_seat_confidence"])
         if ta_sidestep_strong:
             analysis["sidestep_override"] = True
         analysis["reasoning"] = (
@@ -2523,6 +2546,12 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 _regime, _ex_label, _sl_mult, TP_ATR_MULT,
                 lane=str(analysis.get("_lane_tag") or "") or None,
                 path=open_path_markers(analysis),
+                # Seat confidence for the Telegram OPENED line (t_6ebe591f):
+                # llm_confidence is the value the gates read; seat_confidence
+                # is the raw verdict confidence, only present (and only written
+                # when different) after a structural PASS->LONG floor upgrade.
+                llm_confidence=analysis.get("confidence"),
+                seat_confidence=analysis.get("_seat_confidence"),
                 # CA-12 (t_fd8e13ed): the stop width we are about to ask the exchange to
                 # hold, in spot % — produced by backup_sl_planned_pct(), i.e. the SAME
                 # decision function place_backup_stop() uses below (review F3), so the
