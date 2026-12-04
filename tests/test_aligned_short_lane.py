@@ -1045,6 +1045,22 @@ class TestLaneDepthCeiling:
         assert len(_live_admit(monkeypatch, caplog, tape_drift=-9.0,
                                tape_vol=9.0, tape_net6h=-9.0)) == 1
 
+    def test_legs_tag_never_reopens_live(self, monkeypatch, caplog):
+        # t_6cea2cf8: the SHADOW tag may allow(stale/fresh@-8) on this tape,
+        # but the LIVE path stays byte-identical — depth_exceeded still idles.
+        _cfg = _live_cfg(live={"btc24_min_pct": -4.5})
+        tape = {"drift": -9.0, "vol": 3.1, "net6h": -4.0,
+                "low4h_age_min": 70, "drift_min12": -8.6}
+        assert risk_gates._ceiling_legs_tag(
+            tape, "aligned_short", "SHORT", _cfg) == \
+            "ceiling_legs=allow(stale)"
+        got = _live_admit(monkeypatch, caplog, tape_drift=-9.0, tape_vol=3.1,
+                          tape_net6h=-4.0, cfg=_cfg,
+                          tape_extra={"low4h_age_min": 70,
+                                      "drift_min12": -8.6})
+        assert got == []
+        assert any("deeper than btc24_min_pct" in m for m in _msgs(caplog))
+
 
 class TestTapeNet6h:
     """`btc_tape_activity` must carry net6h — the lane's fast arm reads it,
