@@ -1581,3 +1581,210 @@ class TestLiveAdmitOnsetArm:
                            last_ts={"APT": now - 60_000}) == []
         # ...while the identical setup with nothing in the way admits.
         assert len(_live_admit(monkeypatch, caplog, tape_drift=+0.5, cfg=cfg)) == 1
+
+
+class TestSolidarityShadowLane:
+    """Shorter-timeline solidarity shadow lane (board CEILING-SOLIDARITY
+    t_6c8beaa5): a LABEL on the [aligned-short-lane][SHADOW] WOULD ADMIT line,
+    never an admission input. Rule (measured on the lane accrual; dump-window
+    cell +2.75%/trade vs baseline on the earlier record):
+      BTC 1h <= -0.4 AND coin 1h <= min(BTC 1h, -0.5) AND low4h_age <= 15m
+      AND coin BELOW its 15m VWAP (dist < 0, the no-bounce arm).
+    allow -> 'shadow_lane=solidarity_short solidarity=allow(...)', miss ->
+    'solidarity=deny(...)', any missing read -> 'solidarity=n/a'.
+    """
+
+    ATTRS = {"coin1h_net_pct": -1.42, "low4h_age_min": 0.0,
+             "vwap15_dist_pct": -1.84}
+
+    def setup_method(self):
+        # The per-coin emit guard dedupes within a cycle; clear it per test so
+        # APT's earlier emission does not mask the arm under test.
+        risk_gates._as_lane_last_emit.clear()
+
+    def _cand(self, **kw):
+        c = dict(CAND[0])
+        c.update(self.ATTRS)
+        c.update(kw)
+        return [c]
+
+    def _patch_tf(self, monkeypatch, c4h=None, c1d=None):
+        def fake(coin, interval, count, ttl):
+            if interval == "4h":
+                return _closes_candles(c4h or [200.0 - i for i in range(40)],
+                                       step=14_400_000)
+            if interval == "1d":
+                return _closes_candles(c1d or [100.0 + i for i in range(40)],
+                                       step=86_400_000)
+            return None
+        monkeypatch.setattr(perception, "_fetch_candles_sync", fake)
+
+    # ── probe half: the SHORTER-TIMELINE inputs ride SHORT records only ──
+    def test_probe_records_short_horizon_attrs(self, monkeypatch):
+        self._patch_tf(monkeypatch)
+        # 99 flat bars then the knife: 1h -5%, new 4h low (front 0) and the
+        # close BELOW the 15m mean (the V-bounce has not reclaimed it).
+        p = perception._aligned_short_probe(
+            "TESTC", _closes_candles([100.0] * 99 + [95.0]), 95.0, 35.0,
+            [_dn_hit(-5.0)], {"enabled": True}, _scan_config())
+        assert p is not None
+        assert p["coin1h_net_pct"] == pytest.approx(-5.0, abs=0.01)
+        assert p["low4h_age_min"] == 0.0
+        assert p["vwap15_dist_pct"] == pytest.approx(-3.39, abs=0.05)
+
+    def test_early_long_record_has_no_solidarity_keys(self, monkeypatch):
+        # The attrs are SHORT-only: the early-long accrual stays byte-identical
+        # (same reason the 1d branch never pays the 5m read twice).
+        self._patch_tf(monkeypatch)
+        p = perception._aligned_short_probe(
+            "TESTC", _closes_candles([100.0] * 99 + [107.0]), 107.0, 35.0,
+            [_up_hit(7.0)], {"enabled": True, "early_long_enabled": True},
+            _scan_config())
+        assert p is not None and p["lane"] == "early_long"
+        assert not any(k in p for k in ("coin1h_net_pct", "low4h_age_min",
+                                        "vwap15_dist_pct"))
+
+    def test_attrs_degrade_to_none_never_raise(self):
+        # A zero-volume / unreadable slice is a no-opinion, not a crash.
+        out = perception._solidarity_short_attrs(
+            [Candle(t=0, o=1.0, h=1.0, l=1.0, c=1.0, v=0.0)])
+        assert out["coin1h_net_pct"] is None
+        assert out["low4h_age_min"] is None
+        assert out["vwap15_dist_pct"] is None
+
+        class _Bad:
+            c, h, l, v = "x", None, None, None
+        out2 = perception._solidarity_short_attrs([_Bad()] * 60)
+        assert out2["coin1h_net_pct"] is None
+        assert out2["vwap15_dist_pct"] is None
+
+    def test_non_finite_candle_columns_degrade_to_none(self):
+        # Reviewer F2: bare float() lets inf/nan ride the probe record; the
+        # producer must filter them (the tag's finite parse then masks n/a).
+        base = [Candle(t=i * 300_000, o=100.0, h=100.0, l=100.0, c=100.0,
+                       v=1.0) for i in range(72)]
+        inf_last = list(base[:-1]) + [Candle(
+            t=71 * 300_000, o=100.0, h=100.0, l=100.0, c=float("inf"), v=1.0)]
+        out = perception._solidarity_short_attrs(inf_last)
+        assert out["coin1h_net_pct"] is None      # last close inf -> no read
+        assert out["vwap15_dist_pct"] is None     # 15m mean poisoned by inf
+        nan_vwap = list(base[:-1]) + [Candle(
+            t=71 * 300_000, o=100.0, h=float("nan"), l=100.0, c=99.0, v=1.0)]
+        out2 = perception._solidarity_short_attrs(nan_vwap)
+        assert out2["vwap15_dist_pct"] is None
+
+    # ── emitter half: the label ──
+    def test_allow_tags_the_shadow_lane_cell(self, monkeypatch, caplog):
+        assert _emit_lane(monkeypatch, caplog, cands=self._cand(),
+                          tape_extra={"btc1h": -0.52}) == 1
+        line = _msgs(caplog)[0]
+        assert "shadow_lane=solidarity_short" in line
+        assert ("solidarity=allow(btc1h:-0.52,coin1h:-1.42,"
+                "front:0,vwap:-1.84)") in line
+        assert line.index("shadow_lane=solidarity_short") < line.index(
+            "— NOT admitting")
+
+    def test_inclusive_boundaries_still_allow(self, monkeypatch, caplog):
+        # BTC 1h == -0.4, coin 1h == min(BTC, -0.5) == -0.5, front == 15m:
+        # all three at their inclusive edges; VWAP strictly below 0.
+        c = self._cand(coin1h_net_pct=-0.50, low4h_age_min=15.0,
+                       vwap15_dist_pct=-0.01)
+        assert _emit_lane(monkeypatch, caplog, cands=c,
+                          tape_extra={"btc1h": -0.40}) == 1
+        assert "shadow_lane=solidarity_short" in _msgs(caplog)[0]
+
+    @pytest.mark.parametrize("attrs,btc1h", [
+        # BTC leg not deep enough (the lane's 24h band would be the only read)
+        ({"coin1h_net_pct": -1.42, "low4h_age_min": 0.0,
+          "vwap15_dist_pct": -1.84}, -0.35),
+        # coin is NOT falling at least as hard as BTC (no solidarity)
+        ({"coin1h_net_pct": -0.30, "low4h_age_min": 0.0,
+          "vwap15_dist_pct": -1.84}, -0.52),
+        # stale front: low4h_age > 15m — what is left is the rebound
+        ({"coin1h_net_pct": -1.42, "low4h_age_min": 120.0,
+          "vwap15_dist_pct": -1.84}, -0.52),
+        # bounce already reclaimed the 15m mean
+        ({"coin1h_net_pct": -1.42, "low4h_age_min": 0.0,
+          "vwap15_dist_pct": 0.40}, -0.52),
+        # strict below-VWAP: exactly the mean is the bounce, not the knife
+        ({"coin1h_net_pct": -1.42, "low4h_age_min": 0.0,
+          "vwap15_dist_pct": 0.0}, -0.52),
+    ])
+    def test_deny_arms(self, monkeypatch, caplog, attrs, btc1h):
+        c = self._cand(**attrs)
+        assert _emit_lane(monkeypatch, caplog, cands=c,
+                          tape_extra={"btc1h": btc1h}) == 1
+        line = _msgs(caplog)[0]
+        assert "solidarity=deny(" in line
+        assert "shadow_lane=solidarity_short" not in line
+        assert line.index("solidarity=deny(") < line.index("— NOT admitting")
+
+    def test_absent_attrs_are_byte_clean(self, monkeypatch, caplog):
+        # Records that never carry the shorter-timeline reads (pre-deploy lane
+        # rows, synthetic fixtures) stay byte-clean: no tag at all, so the
+        # breadth/front tag-off pins keep their exact line layout.
+        assert _emit_lane(monkeypatch, caplog, cands=list(CAND),
+                          tape_extra={"btc1h": -0.52}) == 1
+        assert "solidarity=" not in _msgs(caplog)[0]
+
+    def test_unreadable_attrs_are_na_not_allow(self, monkeypatch, caplog):
+        # A PRESENT-but-unreadable read is a no-opinion and says so: n/a.
+        c = self._cand(coin1h_net_pct=None, low4h_age_min=None,
+                       vwap15_dist_pct=None)
+        assert _emit_lane(monkeypatch, caplog, cands=c,
+                          tape_extra={"btc1h": -0.52}) == 1
+        assert "solidarity=n/a" in _msgs(caplog)[0]
+
+    def test_malformed_reads_are_na_never_raise(self, monkeypatch, caplog):
+        c = self._cand(coin1h_net_pct="x")
+        assert _emit_lane(monkeypatch, caplog, cands=c,
+                          tape_extra={"btc1h": -0.52}) == 1
+        assert "solidarity=n/a" in _msgs(caplog)[0]
+
+    def test_tape_infinity_is_na(self, monkeypatch, caplog):
+        assert _emit_lane(monkeypatch, caplog, cands=self._cand(),
+                          tape_extra={"btc1h": "-Infinity"}) == 1
+        assert "solidarity=n/a" in _msgs(caplog)[0]
+        # Same malformed tape must not crash the OTHER tape tags either: the
+        # whip guard degrades to untagged (no-opinion), never a TypeError.
+        assert risk_gates.whip_guard_tags(
+            "aligned_short",
+            {"drift": "-Infinity", "drift_min12": "x", "btc1h": "-Infinity"}) == []
+        assert "whip_bounce" in risk_gates.whip_guard_tags(
+            "aligned_short", {"drift": 0.0, "btc1h": 0.8})
+
+    @pytest.mark.parametrize("off", [False, "false", "FALSE"])
+    def test_rollback_key_drops_tag_byte_clean(self, monkeypatch, caplog, off):
+        cfg = {"enabled": True, "solidarity_tag": off}
+        assert _emit_lane(monkeypatch, caplog, cands=self._cand(), cfg=cfg,
+                          tape_extra={"btc1h": -0.52}) == 1
+        line = _msgs(caplog)[0]
+        assert "solidarity=" not in line
+        assert "shadow_lane=solidarity_short" not in line
+
+    def test_side_guard_alone_rejects_long_short_lane(self):
+        # M6 survivor: CAND_L exercises the LANE gate (early_long), not the
+        # SIDE gate. Pin the side check directly with lane=aligned_short +
+        # side=LONG so deleting it turns this RED.
+        assert risk_gates._solidarity_tag(
+            dict(self.ATTRS), {"btc1h": -0.52}, {},
+            "aligned_short", "LONG") == ""
+
+    def test_long_side_never_tagged(self, monkeypatch, caplog):
+        c = dict(CAND_L[0])
+        c.update({"coin1h_net_pct": -1.42, "low4h_age_min": 0.0,
+                  "vwap15_dist_pct": -1.84})
+        assert _emit_lane(monkeypatch, caplog, cands=[c],
+                          tape_extra={"btc1h": -0.52}) == 1
+        assert "solidarity=" not in _msgs(caplog)[0]
+
+    def test_label_never_reaches_live_admission(self, monkeypatch, caplog):
+        # The live lane on the same tape still idles on the depth ceiling:
+        # the shorter-timeline label is accrual-only by design.
+        cfg = _live_cfg(live={"btc24_min_pct": -4.5})
+        got = _live_admit(monkeypatch, caplog, cands=self._cand(),
+                          cfg=cfg, tape_drift=-9.0, tape_net6h=-4.0,
+                          tape_extra={"btc1h": -0.52, "low4h_age_min": 0,
+                                      "drift_min12": -8.6})
+        assert got == []
+        assert any("deeper than btc24_min_pct" in m for m in _msgs(caplog))

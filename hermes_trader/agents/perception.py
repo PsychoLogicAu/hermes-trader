@@ -215,6 +215,77 @@ def _note_lane_candidate(cand: Dict[str, Any]) -> None:
         _lane_candidates.append(cand)
 
 
+# ── Shorter-timeline SHORT attributes (board CEILING-SOLIDARITY t_6c8beaa5) ──
+# The 24h tape band is blind during a multi-day plummet; the probe records the
+# SHORT-horizon legs the solidarity shadow lane prices, from the SAME 5m candle
+# slice it already holds (no new fetch):
+#   coin1h_net_pct   close-to-close net over 12 bars (~1h), %.
+#   low4h_age_min    minutes since the lowest 5m LOW of the trailing 4h (48
+#                    bars) — the front clock, same math as the regime tape.
+#   vwap15_dist_pct  last close vs the 15m (3-bar) volume-weighted typical
+#                    price, % — >= 0 means the bounce has already reclaimed
+#                    the mean (the no-bounce arm wants it below 0).
+# Missing/unreadable candle columns degrade each key to None (no-opinion),
+# never a raise; attributes ride SHORT records only (early_long byte-identical).
+_SOL_VWAP_BARS = 3   # 15m of 5m bars
+_SOL_LOW_BARS = 48   # 4h of 5m bars
+
+
+def _finite(raw: Any) -> Optional[float]:
+    """Candle column -> finite float, anything else -> None.
+
+    Bare float() accepts inf/nan (json and a poisoned feed both carry them),
+    and those values poison comparisons/ratios downstream; the tag's own
+    _as_finite_float would mask them as n/a, so filter here at the producer.
+    """
+    try:
+        v = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _solidarity_short_attrs(candles: List[Candle]) -> Dict[str, Any]:
+    """Record-only SHORT-horizon attributes for the solidarity shadow lane."""
+    out: Dict[str, Any] = {"coin1h_net_pct": None, "low4h_age_min": None,
+                           "vwap15_dist_pct": None}
+    last_c = _finite(candles[-1].c) if candles else None
+    try:
+        closes = [v for v in (_finite(c.c) for c in candles)
+                  if v is not None and v > 0]
+        if last_c is not None and len(closes) >= 13 and closes[-13] > 0:
+            out["coin1h_net_pct"] = round(
+                (closes[-1] / closes[-13] - 1) * 100, 3)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        seg = [v for v in (_finite(c.l) for c in candles[-_SOL_LOW_BARS:])
+               if v is not None]
+        if len(seg) >= _SOL_LOW_BARS:
+            k = min(range(len(seg)), key=lambda j: seg[j])
+            out["low4h_age_min"] = float((len(seg) - 1 - k) * 5)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    if last_c is not None:
+        try:
+            bars = []
+            for c in candles[-_SOL_VWAP_BARS:]:
+                h, l, cl, v = _finite(c.h), _finite(c.l), _finite(c.c), _finite(c.v)
+                if None in (h, l, cl, v) or v <= 0:
+                    bars = None
+                    break
+                bars.append((h, l, cl, v))
+            if bars and len(bars) == _SOL_VWAP_BARS:
+                den = sum(b[3] for b in bars)
+                tp = sum(((b[0] + b[1] + b[2]) / 3.0) * b[3] for b in bars)
+                vwap = tp / den
+                if vwap > 0:
+                    out["vwap15_dist_pct"] = round((last_c / vwap - 1) * 100, 3)
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return out
+
+
 def _aligned_short_probe(
     coin: str,
     candles: List[Candle],
@@ -328,6 +399,7 @@ def _aligned_short_probe(
             return None  # 4h trend not aligned down — not this lane
         rec["lane"] = "aligned_short"
         rec["variant"] = ["aligned_dn4h"]
+        rec.update(_solidarity_short_attrs(candles))
         return rec
 
     # early_long: 1d EMAs decide the variant cells (this branch pays the fetch)

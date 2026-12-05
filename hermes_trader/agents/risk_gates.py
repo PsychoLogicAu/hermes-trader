@@ -3941,6 +3941,72 @@ def _front_age_tag(tape: Optional[Dict[str, Any]],
     return f"front_age_m={age:.0f} front={lab}"
 
 
+# ── Solidarity shadow lane tag (board CEILING-SOLIDARITY, t_6c8beaa5) ──────
+# SHORTER-TIMELINE label for the multi-day plummet, where both the lane's
+# btc24_min_pct depth ceiling and the state_admit [-2,0) band sit outside the
+# tape for days: BTC 1h leg <= -0.4%, the candidate's own 1h leg <=
+# min(BTC 1h, -0.5%) (coins falling in solidarity), front fresh
+# (low4h_age_min <= 15m) and the coin BELOW its 15m VWAP (the bounce has not
+# Accrual basis (re-priced 2026-12-06 with the SHIPPED 3-bar HLC3 VWAP — the
+# original scratch artifact used a 15-bar OHLC4 (75m) VWAP, so its +2.75%
+# figure described the artifact cohort, not this tag's): 1,228 episode-deduped
+# / 1,060 priced lane records: current dump (>=2026-12-03) SOLID+FRESH+belowVWAP
+# n=41 mean +2.33% WR 90% maxloss 5%; earlier record n=63 mean +0.48% WR 79%.
+# The cell is dump-specific (earlier = lane baseline), so it ships SHADOW-ONLY:
+# this is a LABEL, no admission path reads it, and LIVE still idles on
+# depth_exceeded. Bounce danger unchanged (current dump lane cell: median MFE6
+# +6.75% vs realized +1.18%, 83% banked <half). Rollback key
+# aligned_short_lane.solidarity_tag=false drops it byte-clean (string 'false'
+# honored). Records with none of the three keys at all stay byte-clean (no
+# tag); present-but-unreadable reads -> solidarity=n/a, never a raise.
+_SOL_BTC1H_MAX = -0.4
+_SOL_COIN1H_MAX = -0.5
+_SOL_FRESH_MAX_MIN = 15.0
+_SOL_VWAP_MAX = 0.0
+
+
+def _solidarity_tag(cand: Dict[str, Any], tape: Optional[Dict[str, Any]],
+                    lane_cfg: Dict[str, Any], lane: Optional[str],
+                    side: str) -> str:
+    """Record-only shorter-timeline tag for the solidarity shadow lane.
+
+    Scoped to aligned_short SHORT. Returns ''
+    for every other lane/side and when the hot rollback key is explicit
+    false. The rule is the measured candidate:
+      BTC 1h <= -0.4 AND coin 1h <= min(BTC 1h, -0.5) AND low4h_age <= 15m
+      AND coin below its 15m VWAP (distance < 0).
+    allow -> 'shadow_lane=solidarity_short solidarity=allow(...)';
+    miss -> 'solidarity=deny(...)'; a record carrying ANY of the three keys
+    with an unreadable value -> 'solidarity=n/a'; a record with none of the
+    keys at all -> '' (byte-clean: pre-deploy rows / synthetic fixtures).
+    Never raises; never changes admission.
+    """
+    if lane != "aligned_short" or str(side or "").upper() != "SHORT":
+        return ""
+    raw = (lane_cfg or {}).get("solidarity_tag", True)
+    on = _as_shadow(raw) if isinstance(raw, str) else bool(raw)
+    if not on:
+        return ""
+    # Records that never carry the shorter-timeline reads (pre-deploy lane rows,
+    # synthetic fixtures) stay BYTE-CLEAN — no tag at all. A present-but-
+    # unreadable read (None / malformed) is a no-opinion and says so: n/a.
+    if not any(k in cand for k in ("coin1h_net_pct", "low4h_age_min",
+                                   "vwap15_dist_pct")):
+        return ""
+    b1 = _as_finite_float(tape.get("btc1h")) if isinstance(tape, dict) else None
+    c1 = _as_finite_float(cand.get("coin1h_net_pct"))
+    age = _as_finite_float(cand.get("low4h_age_min"))
+    vd = _as_finite_float(cand.get("vwap15_dist_pct"))
+    if b1 is None or c1 is None or age is None or vd is None:
+        return "solidarity=n/a"
+    allow = (b1 <= _SOL_BTC1H_MAX and c1 <= min(b1, _SOL_COIN1H_MAX)
+             and age <= _SOL_FRESH_MAX_MIN and vd < _SOL_VWAP_MAX)
+    body = (f"btc1h:{b1:+.2f},coin1h:{c1:+.2f},"
+            f"front:{age:.0f},vwap:{vd:+.2f}")
+    return (f"shadow_lane=solidarity_short solidarity=allow({body})"
+            if allow else f"solidarity=deny({body})")
+
+
 # ── Ceiling-legs re-open tag (board t_6cea2cf8, 2026-12-04) ──────────────
 # Candidate rule measured on the lane accrual (532 cell admits / 222 deep
 # fills, 10-21..12-03, including the 12-03 legs dump): keep the live depth
@@ -4011,11 +4077,16 @@ def whip_guard_tags(lane: Optional[str],
     tags: List[str] = []
     if lane != "aligned_short" or not tape:
         return tags
-    _d24, _dmin = tape.get("drift"), tape.get("drift_min12")
+    # Hot-reload JSON can hand these keys back as strings ('-Infinity' parses
+    # through float() but poisons comparisons): cast+finite-guard EVERY scalar
+    # this function compares, else a malformed tape crashes the emit instead
+    # of degrading to untagged (no-opinion).
+    _d24 = _as_finite_float(tape.get("drift"))
+    _dmin = _as_finite_float(tape.get("drift_min12"))
     if (_d24 is not None and _dmin is not None
             and _d24 <= _dmin + _WHIP_EXTREME_PP):
         tags.append("whip_extreme")
-    _b1h = tape.get("btc1h")
+    _b1h = _as_finite_float(tape.get("btc1h"))
     if _b1h is not None and _b1h >= _WHIP_BOUNCE_PP:
         tags.append("whip_bounce")
     return tags
@@ -4208,6 +4279,7 @@ def aligned_short_lane_emit(
         if (bool(_ceiling_tag_raw) if not isinstance(_ceiling_tag_raw, str)
                 else _as_shadow(_ceiling_tag_raw)):
             legs_s = _ceiling_legs_tag(tape, cand.get("lane"), side, lane_cfg)
+        sol_s = _solidarity_tag(cand, tape, lane_cfg, cand.get("lane"), side)
         logger.warning(
             f"[aligned-short-lane][SHADOW] WOULD ADMIT {coin} {side} "
             f"ts={cand.get('ts')} mid={cand.get('mid')} comp={cand.get('comp')} "
@@ -4223,6 +4295,7 @@ def aligned_short_lane_emit(
             f"lane_priority={mode}#{rank} "
             + (f"{breadth_s} " if breadth_s else "")
             + (f"{legs_s} " if legs_s else "")
+            + (f"{sol_s} " if sol_s else "")
             + (f"{upgate_s} " if upgate_s else "") +
             f"— NOT admitting (shadow v1; exit mirror max_loss 5 / protect 1 / "
             f"retrace .25 / breach 2 / stale 720m priced off-line)")
