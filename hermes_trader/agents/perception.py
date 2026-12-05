@@ -231,36 +231,58 @@ _SOL_VWAP_BARS = 3   # 15m of 5m bars
 _SOL_LOW_BARS = 48   # 4h of 5m bars
 
 
+def _finite(raw: Any) -> Optional[float]:
+    """Candle column -> finite float, anything else -> None.
+
+    Bare float() accepts inf/nan (json and a poisoned feed both carry them),
+    and those values poison comparisons/ratios downstream; the tag's own
+    _as_finite_float would mask them as n/a, so filter here at the producer.
+    """
+    try:
+        v = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def _solidarity_short_attrs(candles: List[Candle]) -> Dict[str, Any]:
     """Record-only SHORT-horizon attributes for the solidarity shadow lane."""
     out: Dict[str, Any] = {"coin1h_net_pct": None, "low4h_age_min": None,
                            "vwap15_dist_pct": None}
+    last_c = _finite(candles[-1].c) if candles else None
     try:
-        closes = [float(c.c) for c in candles if float(c.c) > 0]
-        if len(closes) >= 13 and closes[-13] > 0:
+        closes = [v for v in (_finite(c.c) for c in candles)
+                  if v is not None and v > 0]
+        if last_c is not None and len(closes) >= 13 and closes[-13] > 0:
             out["coin1h_net_pct"] = round(
                 (closes[-1] / closes[-13] - 1) * 100, 3)
     except (AttributeError, TypeError, ValueError):
         pass
     try:
-        seg = [float(c.l) for c in candles[-_SOL_LOW_BARS:] if float(c.c) > 0]
+        seg = [v for v in (_finite(c.l) for c in candles[-_SOL_LOW_BARS:])
+               if v is not None]
         if len(seg) >= _SOL_LOW_BARS:
             k = min(range(len(seg)), key=lambda j: seg[j])
             out["low4h_age_min"] = float((len(seg) - 1 - k) * 5)
     except (AttributeError, TypeError, ValueError):
         pass
-    try:
-        segv = candles[-_SOL_VWAP_BARS:]
-        den = sum(float(c.v) for c in segv)
-        if den > 0 and len(segv) >= _SOL_VWAP_BARS:
-            tp = sum(((float(c.h) + float(c.l) + float(c.c)) / 3.0) * float(c.v)
-                     for c in segv)
-            vwap = tp / den
-            last = float(segv[-1].c)
-            if vwap > 0:
-                out["vwap15_dist_pct"] = round((last / vwap - 1) * 100, 3)
-    except (AttributeError, TypeError, ValueError):
-        pass
+    if last_c is not None:
+        try:
+            bars = []
+            for c in candles[-_SOL_VWAP_BARS:]:
+                h, l, cl, v = _finite(c.h), _finite(c.l), _finite(c.c), _finite(c.v)
+                if None in (h, l, cl, v) or v <= 0:
+                    bars = None
+                    break
+                bars.append((h, l, cl, v))
+            if bars and len(bars) == _SOL_VWAP_BARS:
+                den = sum(b[3] for b in bars)
+                tp = sum(((b[0] + b[1] + b[2]) / 3.0) * b[3] for b in bars)
+                vwap = tp / den
+                if vwap > 0:
+                    out["vwap15_dist_pct"] = round((last_c / vwap - 1) * 100, 3)
+        except (AttributeError, TypeError, ValueError):
+            pass
     return out
 
 

@@ -1658,6 +1658,21 @@ class TestSolidarityShadowLane:
         assert out2["coin1h_net_pct"] is None
         assert out2["vwap15_dist_pct"] is None
 
+    def test_non_finite_candle_columns_degrade_to_none(self):
+        # Reviewer F2: bare float() lets inf/nan ride the probe record; the
+        # producer must filter them (the tag's finite parse then masks n/a).
+        base = [Candle(t=i * 300_000, o=100.0, h=100.0, l=100.0, c=100.0,
+                       v=1.0) for i in range(72)]
+        inf_last = list(base[:-1]) + [Candle(
+            t=71 * 300_000, o=100.0, h=100.0, l=100.0, c=float("inf"), v=1.0)]
+        out = perception._solidarity_short_attrs(inf_last)
+        assert out["coin1h_net_pct"] is None      # last close inf -> no read
+        assert out["vwap15_dist_pct"] is None     # 15m mean poisoned by inf
+        nan_vwap = list(base[:-1]) + [Candle(
+            t=71 * 300_000, o=100.0, h=float("nan"), l=100.0, c=99.0, v=1.0)]
+        out2 = perception._solidarity_short_attrs(nan_vwap)
+        assert out2["vwap15_dist_pct"] is None
+
     # ── emitter half: the label ──
     def test_allow_tags_the_shadow_lane_cell(self, monkeypatch, caplog):
         assert _emit_lane(monkeypatch, caplog, cands=self._cand(),
@@ -1666,6 +1681,8 @@ class TestSolidarityShadowLane:
         assert "shadow_lane=solidarity_short" in line
         assert ("solidarity=allow(btc1h:-0.52,coin1h:-1.42,"
                 "front:0,vwap:-1.84)") in line
+        assert line.index("shadow_lane=solidarity_short") < line.index(
+            "— NOT admitting")
 
     def test_inclusive_boundaries_still_allow(self, monkeypatch, caplog):
         # BTC 1h == -0.4, coin 1h == min(BTC, -0.5) == -0.5, front == 15m:
@@ -1700,6 +1717,7 @@ class TestSolidarityShadowLane:
         line = _msgs(caplog)[0]
         assert "solidarity=deny(" in line
         assert "shadow_lane=solidarity_short" not in line
+        assert line.index("solidarity=deny(") < line.index("— NOT admitting")
 
     def test_absent_attrs_are_byte_clean(self, monkeypatch, caplog):
         # Records that never carry the shorter-timeline reads (pre-deploy lane
@@ -1743,6 +1761,14 @@ class TestSolidarityShadowLane:
         line = _msgs(caplog)[0]
         assert "solidarity=" not in line
         assert "shadow_lane=solidarity_short" not in line
+
+    def test_side_guard_alone_rejects_long_short_lane(self):
+        # M6 survivor: CAND_L exercises the LANE gate (early_long), not the
+        # SIDE gate. Pin the side check directly with lane=aligned_short +
+        # side=LONG so deleting it turns this RED.
+        assert risk_gates._solidarity_tag(
+            dict(self.ATTRS), {"btc1h": -0.52}, {},
+            "aligned_short", "LONG") == ""
 
     def test_long_side_never_tagged(self, monkeypatch, caplog):
         c = dict(CAND_L[0])

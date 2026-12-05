@@ -3947,11 +3947,15 @@ def _front_age_tag(tape: Optional[Dict[str, Any]],
 # tape for days: BTC 1h leg <= -0.4%, the candidate's own 1h leg <=
 # min(BTC 1h, -0.5%) (coins falling in solidarity), front fresh
 # (low4h_age_min <= 15m) and the coin BELOW its 15m VWAP (the bounce has not
-# reclaimed the mean). Accrual basis (scratch/_lane_solidarity_cf.py over 1,200
-# episode-deduped lane records / 1,033 priced): the cell paid +2.75%/trade in
-# the 12-03..12-05 continuation dump but only the lane baseline on the earlier
-# 893-episode record, so it ships SHADOW-ONLY: this is a LABEL, no admission
-# path reads it, and LIVE still idles on depth_exceeded. Rollback key
+# Accrual basis (re-priced 2026-12-06 with the SHIPPED 3-bar HLC3 VWAP — the
+# original scratch artifact used a 15-bar OHLC4 (75m) VWAP, so its +2.75%
+# figure described the artifact cohort, not this tag's): 1,228 episode-deduped
+# / 1,060 priced lane records: current dump (>=2026-12-03) SOLID+FRESH+belowVWAP
+# n=41 mean +2.33% WR 90% maxloss 5%; earlier record n=63 mean +0.48% WR 79%.
+# The cell is dump-specific (earlier = lane baseline), so it ships SHADOW-ONLY:
+# this is a LABEL, no admission path reads it, and LIVE still idles on
+# depth_exceeded. Bounce danger unchanged (current dump lane cell: median MFE6
+# +6.75% vs realized +1.18%, 83% banked <half). Rollback key
 # aligned_short_lane.solidarity_tag=false drops it byte-clean (string 'false'
 # honored). Records with none of the three keys at all stay byte-clean (no
 # tag); present-but-unreadable reads -> solidarity=n/a, never a raise.
