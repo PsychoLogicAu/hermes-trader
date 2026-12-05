@@ -1701,9 +1701,19 @@ class TestSolidarityShadowLane:
         assert "solidarity=deny(" in line
         assert "shadow_lane=solidarity_short" not in line
 
-    def test_missing_attrs_are_na_not_allow(self, monkeypatch, caplog):
-        # Pre-deploy / partial-candle records carry no attrs: no-opinion.
+    def test_absent_attrs_are_byte_clean(self, monkeypatch, caplog):
+        # Records that never carry the shorter-timeline reads (pre-deploy lane
+        # rows, synthetic fixtures) stay byte-clean: no tag at all, so the
+        # breadth/front tag-off pins keep their exact line layout.
         assert _emit_lane(monkeypatch, caplog, cands=list(CAND),
+                          tape_extra={"btc1h": -0.52}) == 1
+        assert "solidarity=" not in _msgs(caplog)[0]
+
+    def test_unreadable_attrs_are_na_not_allow(self, monkeypatch, caplog):
+        # A PRESENT-but-unreadable read is a no-opinion and says so: n/a.
+        c = self._cand(coin1h_net_pct=None, low4h_age_min=None,
+                       vwap15_dist_pct=None)
+        assert _emit_lane(monkeypatch, caplog, cands=c,
                           tape_extra={"btc1h": -0.52}) == 1
         assert "solidarity=n/a" in _msgs(caplog)[0]
 

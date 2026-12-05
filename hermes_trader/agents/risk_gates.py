@@ -3953,7 +3953,8 @@ def _front_age_tag(tape: Optional[Dict[str, Any]],
 # 893-episode record, so it ships SHADOW-ONLY: this is a LABEL, no admission
 # path reads it, and LIVE still idles on depth_exceeded. Rollback key
 # aligned_short_lane.solidarity_tag=false drops it byte-clean (string 'false'
-# honored). Missing/malformed inputs -> solidarity=n/a, never a raise.
+# honored). Records with none of the three keys at all stay byte-clean (no
+# tag); present-but-unreadable reads -> solidarity=n/a, never a raise.
 _SOL_BTC1H_MAX = -0.4
 _SOL_COIN1H_MAX = -0.5
 _SOL_FRESH_MAX_MIN = 15.0
@@ -3971,7 +3972,9 @@ def _solidarity_tag(cand: Dict[str, Any], tape: Optional[Dict[str, Any]],
       BTC 1h <= -0.4 AND coin 1h <= min(BTC 1h, -0.5) AND low4h_age <= 15m
       AND coin below its 15m VWAP (distance < 0).
     allow -> 'shadow_lane=solidarity_short solidarity=allow(...)';
-    miss -> 'solidarity=deny(...)'; any missing read -> 'solidarity=n/a'.
+    miss -> 'solidarity=deny(...)'; a record carrying ANY of the three keys
+    with an unreadable value -> 'solidarity=n/a'; a record with none of the
+    keys at all -> '' (byte-clean: pre-deploy rows / synthetic fixtures).
     Never raises; never changes admission.
     """
     if lane != "aligned_short" or str(side or "").upper() != "SHORT":
@@ -3979,6 +3982,12 @@ def _solidarity_tag(cand: Dict[str, Any], tape: Optional[Dict[str, Any]],
     raw = (lane_cfg or {}).get("solidarity_tag", True)
     on = _as_shadow(raw) if isinstance(raw, str) else bool(raw)
     if not on:
+        return ""
+    # Records that never carry the shorter-timeline reads (pre-deploy lane rows,
+    # synthetic fixtures) stay BYTE-CLEAN — no tag at all. A present-but-
+    # unreadable read (None / malformed) is a no-opinion and says so: n/a.
+    if not any(k in cand for k in ("coin1h_net_pct", "low4h_age_min",
+                                   "vwap15_dist_pct")):
         return ""
     b1 = _as_finite_float(tape.get("btc1h")) if isinstance(tape, dict) else None
     c1 = _as_finite_float(cand.get("coin1h_net_pct"))
