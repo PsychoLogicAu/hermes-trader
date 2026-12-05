@@ -215,6 +215,55 @@ def _note_lane_candidate(cand: Dict[str, Any]) -> None:
         _lane_candidates.append(cand)
 
 
+# ── Shorter-timeline SHORT attributes (board CEILING-SOLIDARITY t_6c8beaa5) ──
+# The 24h tape band is blind during a multi-day plummet; the probe records the
+# SHORT-horizon legs the solidarity shadow lane prices, from the SAME 5m candle
+# slice it already holds (no new fetch):
+#   coin1h_net_pct   close-to-close net over 12 bars (~1h), %.
+#   low4h_age_min    minutes since the lowest 5m LOW of the trailing 4h (48
+#                    bars) — the front clock, same math as the regime tape.
+#   vwap15_dist_pct  last close vs the 15m (3-bar) volume-weighted typical
+#                    price, % — >= 0 means the bounce has already reclaimed
+#                    the mean (the no-bounce arm wants it below 0).
+# Missing/unreadable candle columns degrade each key to None (no-opinion),
+# never a raise; attributes ride SHORT records only (early_long byte-identical).
+_SOL_VWAP_BARS = 3   # 15m of 5m bars
+_SOL_LOW_BARS = 48   # 4h of 5m bars
+
+
+def _solidarity_short_attrs(candles: List[Candle]) -> Dict[str, Any]:
+    """Record-only SHORT-horizon attributes for the solidarity shadow lane."""
+    out: Dict[str, Any] = {"coin1h_net_pct": None, "low4h_age_min": None,
+                           "vwap15_dist_pct": None}
+    try:
+        closes = [float(c.c) for c in candles if float(c.c) > 0]
+        if len(closes) >= 13 and closes[-13] > 0:
+            out["coin1h_net_pct"] = round(
+                (closes[-1] / closes[-13] - 1) * 100, 3)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        seg = [float(c.l) for c in candles[-_SOL_LOW_BARS:] if float(c.c) > 0]
+        if len(seg) >= _SOL_LOW_BARS:
+            k = min(range(len(seg)), key=lambda j: seg[j])
+            out["low4h_age_min"] = float((len(seg) - 1 - k) * 5)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    try:
+        segv = candles[-_SOL_VWAP_BARS:]
+        den = sum(float(c.v) for c in segv)
+        if den > 0 and len(segv) >= _SOL_VWAP_BARS:
+            tp = sum(((float(c.h) + float(c.l) + float(c.c)) / 3.0) * float(c.v)
+                     for c in segv)
+            vwap = tp / den
+            last = float(segv[-1].c)
+            if vwap > 0:
+                out["vwap15_dist_pct"] = round((last / vwap - 1) * 100, 3)
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return out
+
+
 def _aligned_short_probe(
     coin: str,
     candles: List[Candle],
@@ -328,6 +377,7 @@ def _aligned_short_probe(
             return None  # 4h trend not aligned down — not this lane
         rec["lane"] = "aligned_short"
         rec["variant"] = ["aligned_dn4h"]
+        rec.update(_solidarity_short_attrs(candles))
         return rec
 
     # early_long: 1d EMAs decide the variant cells (this branch pays the fetch)
