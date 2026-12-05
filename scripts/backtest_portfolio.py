@@ -31,6 +31,7 @@ from backtest_logged import (  # reuse validated primitives
     fetch_candles_at, detect_regime_at, passes_counter_regime,
     _load_disk_cache, _save_disk_cache,
 )
+from hermes_trader.backtest_fill import exit_fill_px
 from hermes_trader.agents.config_store import read_agent_config
 from hermes_trader.agents.executor import _runner_entry_block_reason
 from hermes_trader.models.types import Candle
@@ -59,19 +60,21 @@ class Position:
         if loss >= self.max_loss:
             px = self.entry_px * (1 - self.max_loss / 100) if is_long \
                 else self.entry_px * (1 + self.max_loss / 100)
-            return px, "max_loss"
+            # CA-10 conservative fill: gap-through fills at the worse of the
+            # stop level and the bar open.
+            return exit_fill_px(px, bar.o, self.side), "max_loss"
         if is_long and bar.h > self.peak: self.peak = bar.h
         elif not is_long and bar.l < self.peak: self.peak = bar.l
         if is_long:
             if (self.peak - self.entry_px) / self.entry_px * 100 >= self.protect:
                 floor = self.peak - (self.peak - self.entry_px) * self.retrace
                 if bar.l <= floor:
-                    return floor, "floor_breach"
+                    return exit_fill_px(floor, bar.o, self.side), "floor_breach"
         else:
             if (self.entry_px - self.peak) / self.entry_px * 100 >= self.protect:
                 ceil = self.peak + (self.entry_px - self.peak) * self.retrace
                 if bar.h >= ceil:
-                    return ceil, "floor_breach"
+                    return exit_fill_px(ceil, bar.o, self.side), "floor_breach"
         return None
 
     def pnl_usd(self, exit_px):

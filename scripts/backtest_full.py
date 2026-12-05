@@ -44,6 +44,7 @@ from hermes_trader.client.hl_client import _http_post
 from hermes_trader.client.universe import get_universe
 from hermes_trader.indicators import triggers as trigger_mod
 from hermes_trader.indicators.math import ema
+from hermes_trader.backtest_fill import exit_fill_px, exit_spot_pct
 from hermes_trader.models.types import Candle
 
 logging.basicConfig(level=logging.WARNING, format="%(message)s")
@@ -167,9 +168,11 @@ def simulate_dsl_exit(entry_px: float, side: str, leverage: int,
         else:
             loss_pct = (bar.h - entry_px) / entry_px * 100
         if loss_pct >= effective_max:
-            # Stop at the effective_max — approximating intra-bar fill
+            # Conservative fill: a bar that gapped through the stop fills at the
+            # worse of the stop level and the bar open (CA-10).
             stop_px = entry_px * (1 - effective_max / 100) if is_long else entry_px * (1 + effective_max / 100)
-            return (-effective_max * lev, "max_loss", i, stop_px)
+            spot_pct = exit_spot_pct(entry_px, stop_px, bar.o, side)
+            return (spot_pct * lev, "max_loss", i, exit_fill_px(stop_px, bar.o, side))
 
         if is_long and bar.h > peak:
             peak = bar.h
@@ -181,15 +184,17 @@ def simulate_dsl_exit(entry_px: float, side: str, leverage: int,
             if profit_pct >= protect_pct:
                 floor_px = peak - (peak - entry_px) * retrace
                 if bar.l <= floor_px:
-                    spot_pct = (floor_px - entry_px) / entry_px * 100
-                    return (spot_pct * lev, "floor_breach", i, floor_px)
+                    spot_pct = exit_spot_pct(entry_px, floor_px, bar.o, side)
+                    return (spot_pct * lev, "floor_breach", i,
+                            exit_fill_px(floor_px, bar.o, side))
         else:
             profit_pct = (entry_px - peak) / entry_px * 100
             if profit_pct >= protect_pct:
                 floor_px = peak + (entry_px - peak) * retrace
                 if bar.h >= floor_px:
-                    spot_pct = (entry_px - floor_px) / entry_px * 100
-                    return (spot_pct * lev, "floor_breach", i, floor_px)
+                    spot_pct = exit_spot_pct(entry_px, floor_px, bar.o, side)
+                    return (spot_pct * lev, "floor_breach", i,
+                            exit_fill_px(floor_px, bar.o, side))
 
     # Ran out of data
     if not forward_5m:

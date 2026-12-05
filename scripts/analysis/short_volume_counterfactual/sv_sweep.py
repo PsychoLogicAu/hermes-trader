@@ -114,7 +114,10 @@ def simulate(bars, t0_ms, side, stale_ok):
         upct = ((c-entry)/entry*100) if is_long else ((entry-c)/entry*100)
         stop_px = entry*(1-MAXLOSS/100) if is_long else entry*(1+MAXLOSS/100)
         if (is_long and l <= stop_px) or (not is_long and h >= stop_px):
-            return pnl(-MAXLOSS), "max_loss", bars[j][0]
+            # CA-10 conservative fill: worse of stop level / bar open
+            fill = min(stop_px, o) if is_long else max(stop_px, o)
+            upct = ((fill-entry)/entry*100) if is_long else ((entry-fill)/entry*100)
+            return pnl(upct), "max_loss", bars[j][0]
         if pp >= PROTECT:
             retrace = DEFAULT_RETRACE
             for tp, tr in TIERS:

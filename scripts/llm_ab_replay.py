@@ -967,9 +967,13 @@ def cmd_counterfactual(args):
             if b["t"] < entry_ms:
                 continue
             px = float(b["c"])
+            op = float(b["o"])
             spot = (px / entry_px - 1) * 100 * sgn
             if spot <= -MAX_LOSS:
-                return -MAX_LOSS, "max_loss"
+                # CA-10 conservative fill: worse of stop level / bar open
+                spot_at_open = (op / entry_px - 1) * 100 * sgn
+                worst = spot_at_open if spot_at_open < -MAX_LOSS else -MAX_LOSS
+                return worst, "max_loss"
             peak = max(peak, spot)
             retrace = RETRACE
             for tp, tr in TIERS:

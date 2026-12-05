@@ -297,8 +297,10 @@ def simulate_dsl_exit(coin: str, side: str, entry_i: int, entry_px: float,
             if sl_px is not None and remaining > 0 and (
                     (side == "long" and bar.l <= sl_px)
                     or (side == "short" and bar.h >= sl_px)):
-                realized += remaining * move(sl_px)
-                exit_i, exit_px, remaining = j, sl_px, 0.0
+                # CA-10 conservative fill: worse of stop level / bar open
+                fill = min(sl_px, bar.o) if side == "long" else max(sl_px, bar.o)
+                realized += remaining * move(fill)
+                exit_i, exit_px, remaining = j, fill, 0.0
                 exit_reason = f"server_sl ({sl_mult:g}x ATR4h)"
                 break
 
@@ -332,7 +334,12 @@ def simulate_dsl_exit(coin: str, side: str, entry_i: int, entry_px: float,
                 if v1.reason.startswith(("stale_flat_timeout", "hard_timeout")):
                     px = bar.c  # timeout closes at the current mark
                 else:
-                    px = v1.floor_price if v1.floor_price else adv
+                    if v1.floor_price:
+                        # CA-10 conservative fill: worse of floor level / bar open
+                        px = (min(v1.floor_price, bar.o) if side == "long"
+                              else max(v1.floor_price, bar.o))
+                    else:
+                        px = adv
                 realized += remaining * move(px)
                 exit_i, exit_px, remaining = j, px, 0.0
                 exit_reason = v1.reason

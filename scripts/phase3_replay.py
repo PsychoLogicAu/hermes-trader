@@ -134,8 +134,10 @@ def replay(coin, entry_px, leverage):
         if liq_hit is None and c.l <= liq_px:
             liq_hit = (c.t, c.l)
         if exit_rec is None and c.l <= hard_stop_px:
-            exit_rec = {"ts": c.t, "px": hard_stop_px, "reason": f"hard_stop@{hard_stop_px:.6g} (wick low {c.l:.6g})",
-                        "unrl_pct": round((hard_stop_px - entry_px) / entry_px * 100, 2),
+            # CA-10 conservative fill: worse of stop level / bar open
+            fill = min(hard_stop_px, c.o)
+            exit_rec = {"ts": c.t, "px": fill, "reason": f"hard_stop@{hard_stop_px:.6g} (wick low {c.l:.6g})",
+                        "unrl_pct": round((fill - entry_px) / entry_px * 100, 2),
                         "bars_after_entry": i - entry_i, "kind": "wick_stop"}
             break
         # trailing engine on the close, in time order
