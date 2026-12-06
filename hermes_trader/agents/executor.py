@@ -538,9 +538,9 @@ def _attach_chronos_panel_to_result(result: Dict[str, Any], coin: str, side: str
     the field to watch: band width is a gate input
     (`chronos_tail_trigger_gate.min_adv_path_pct`, `tail_spread_comparator`), so
     a +2.6% shift re-sites every width-thresholded gate without moving a single
-    constant. Direction accuracy is UNMEASURED — the probe's first `dir` figure
-    was a bug (it compared signs of always-positive prices) and the corrected
-    re-run has not landed. See the module docstring for the full table.
+    constant. Direction accuracy is now MEASURED and does NOT clear significance
+    (solo 51.44% vs panel 53.16%, +1.72pp, z=1.38, p=0.17, n=3200/arm) — it is
+    not a reason to adopt this feed. See the module docstring for the full table.
 
     CACHE-FIRST PEEK, NOT A SYNC COMPUTE (deliberate deviation from
     _attach_chronos_to_result): the panel compute is basket-wide — one aligned

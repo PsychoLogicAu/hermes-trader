@@ -26,10 +26,19 @@ WHY THIS EXISTS (2026-12-06, board C.01 / t_ea55b577)
     the band wider rather than narrower. The chronos-3 calibration story belongs
     to chronos-3 and must not be carried over as a justification here.
 
-    DIRECTION ACCURACY IS UNMEASURED. The probe's first `dir` figure was wrong —
-    it compared the signs of price-as-%-of-last, which are always positive, and
-    so read 100.0% in both arms. The corrected re-run has not completed. Do not
-    cite a direction number for this feed until a valid one exists.
+    DIRECTION ACCURACY IS MEASURED — AND IT DOES NOT CLEAR SIGNIFICANCE. The
+    probe's first `dir` figure was wrong: it compared the signs of
+    price-as-%-of-last, which are always positive, so it read 100.0% in BOTH
+    arms. Re-measured off-box on an idle GPU with corrected move-vs-move logic
+    (`scripts/analysis/c01_panel_dir/`, chronos-2, 200 windows, n=3200 per arm):
+    solo 51.44% vs panel 53.16% — +1.72pp, but z=1.38, p=0.17, 95% CI
+    [-0.73pp, +4.17pp]. That is NOT an edge; do not quote a direction gain for
+    this feed. The same run reproduces the point-accuracy SHAPE at smaller
+    magnitude (MAE -1.2%, band +1.7% WIDER, coverage 72.3 -> 73.5, still under
+    nominal 80), so the SIGN of every effect replicates across two independent
+    datasets even though the magnitude does not. Its solo arm also lands on the
+    earlier `mv_solo.py` chronos-2 baseline (MAE 0.563, dir 51.4, cov 72.3,
+    band 1.520), which is the cross-check that the corrected `dir` logic is right.
 
     Band width still matters even though the calibration story changed:
     `chronos_tail_trigger_gate.min_adv_path_pct` and `tail_spread_comparator`
