@@ -988,6 +988,20 @@ def _process_coin_run(perception, ctx):
                 _tx2.get_tirex2_signal_async(coin, analysis.get("side", "long"))
         except Exception as _e:
             logger.debug(f"[tirex2] async fire skipped for {coin}: {_e}")
+        # Chronos PANEL-feed shadow signal: same fire-and-forget pattern, but the
+        # compute is basket-wide (one aligned store read + ONE predict() for the
+        # whole variate set), so the module caches the pass on (anchor, variates)
+        # and every candidate in this scan shares it. The attach is a peek (never
+        # a compute), so this fire is what puts a warm row on the `Trade result:`
+        # line. Logs one `[chronos-panel]` accrual line per real compute;
+        # disabled config or any failure is a no-op (worker self-guards).
+        try:
+            if (startup_agent_config.get("chronos_panel_signal", {}) or {}).get("enabled", False) or \
+               (read_agent_config().get("chronos_panel_signal", {}) or {}).get("enabled", False):
+                from hermes_trader.agents import chronos_panel as _cp
+                _cp.get_chronos_panel_signal_async(coin, analysis.get("side", "long"))
+        except Exception as _e:
+            logger.debug(f"[chronos-panel] async fire skipped for {coin}: {_e}")
         routed = route_verdict(analysis)
         action = routed["action"]
         result = routed["result"] or {}
