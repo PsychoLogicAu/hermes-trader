@@ -517,73 +517,6 @@ def _attach_timestral_to_result(result: Dict[str, Any], coin: str, side: str) ->
         result["timestral_error"] = str(e)
 
 
-def _attach_chronos_panel_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
-    """Attach compact Chronos PANEL-feed shadow fields to a trade result dict.
-
-    SHADOW ONLY (multivariate basket feed on the incumbent chronos-2 checkpoint,
-    2026-12-06, board C.01 / t_ea55b577): logged next to the Chronos, TimesFM,
-    TiRex and Timestral fields so a panel row and a solo row are directly
-    comparable on the identical 5m context with ONE variable changed — the feed.
-    Never gates, never sizes, never enters the verdict prompt.
-
-    WHY IT EXISTS (re-scoped 2026-12-06 after measurement): the C.01 chronos-3
-    replay read the multivariate gain as a CALIBRATION win — a solo band ~34%
-    over-wide (90.9% coverage vs nominal 80) narrowing ~32% under the basket
-    feed. THAT DID NOT TRANSFER TO chronos-2. On our own candlestore bars, n=860
-    per arm, the incumbent's solo band is already UNDER-wide (73.4% coverage) and
-    the panel nudges it to 75.7% — still short of nominal — while making the band
-    +2.6% WIDER. What the panel does buy on chronos-2 is a small point-accuracy
-    edge (MAE -2.5%, RMSE -2.2%) and ~5.9x cheaper per coin, since one basket
-    pass serves every candidate in the scan. `chronos_panel_spread_pct` is worth
-    watching, but NOT as a live-gate hazard: audited 2026-12-06, it is read by no
-    gate at all (only log/ledger fields), `chronos_tail_trigger_gate` is
-    enabled=false, and `tail_spread_comparator` never blocks by contract. The one
-    blocking tail gate reads the TIREX path. A band shift therefore re-sites
-    nothing today — the hazard is prospective, and only if a panel tail gate is
-    wired, in which case x must be re-derived against the panel's own path
-    distribution rather than copied from the incumbent. Direction accuracy is
-    now MEASURED and does NOT clear significance
-    (solo 51.44% vs panel 53.16%, +1.72pp, z=1.38, p=0.17, n=3200/arm) — it is
-    not a reason to adopt this feed. See the module docstring for the full table.
-
-    CACHE-FIRST PEEK, NOT A SYNC COMPUTE (deliberate deviation from
-    _attach_chronos_to_result): the panel compute is basket-wide — one aligned
-    store read per variate plus one forward pass over every candidate — so
-    computing it here would put that cost on the exec path. The loop fire owns
-    the compute (scripts/trading_loop.py); the attach reads the warm entry and a
-    cold one yields None fields, exactly like the expert_select attach. Config
-    is gated off by default (chronos_panel_signal.enabled: false). Wrapped in
-    try/except so it never breaks the trade path. Output shape:
-      chronos_panel_median_pct: float | null
-      chronos_panel_aligned: bool | null (True if median move agrees with side)
-      chronos_panel_spread_pct: float | null (the band-width calibration signal)
-      chronos_panel_variates: int (how many coins were actually fed)
-      chronos_panel_error: str | null
-    """
-    result["chronos_panel_median_pct"] = None
-    result["chronos_panel_aligned"] = None
-    result["chronos_panel_spread_pct"] = None
-    result["chronos_panel_variates"] = 0
-    result["chronos_panel_error"] = None
-    try:
-        from hermes_trader.agents.chronos_panel import peek_chronos_panel
-        sig = peek_chronos_panel(coin)
-        if sig is None:
-            return
-        if sig.median_pct is not None:
-            result["chronos_panel_median_pct"] = round(sig.median_pct * 10) / 10
-            result["chronos_panel_aligned"] = (
-                (side == "long" and sig.median_pct > 0) or
-                (side == "short" and sig.median_pct < 0)
-            )
-        if sig.spread_pct is not None:
-            result["chronos_panel_spread_pct"] = round(sig.spread_pct * 10) / 10
-        result["chronos_panel_variates"] = int(sig.n_variates or 0)
-        result["chronos_panel_error"] = sig.error
-    except Exception as e:
-        result["chronos_panel_error"] = str(e)
-
-
 def _attach_expert_select_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
     """Attach compact MoiraiAgent expert-selection shadow fields to a trade
     result dict.
@@ -1347,7 +1280,6 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             _attach_tirex_to_result(result, coin, side)
             _attach_tirex2_to_result(result, coin, side)
             _attach_timestral_to_result(result, coin, side)
-            _attach_chronos_panel_to_result(result, coin, side)
             _attach_expert_select_to_result(result, coin, side)
             return result
 
@@ -1368,7 +1300,6 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _attach_tirex_to_result(result, coin, side)
         _attach_tirex2_to_result(result, coin, side)
         _attach_timestral_to_result(result, coin, side)
-        _attach_chronos_panel_to_result(result, coin, side)
         _attach_expert_select_to_result(result, coin, side)
         return result
 
@@ -2466,7 +2397,6 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _attach_tirex_to_result(result, coin, side)
         _attach_tirex2_to_result(result, coin, side)
         _attach_timestral_to_result(result, coin, side)
-        _attach_chronos_panel_to_result(result, coin, side)
         _attach_expert_select_to_result(result, coin, side)
         return result
 
@@ -2484,7 +2414,6 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _attach_tirex_to_result(_res, coin, _side)
         _attach_tirex2_to_result(_res, coin, _side)
         _attach_timestral_to_result(_res, coin, _side)
-        _attach_chronos_panel_to_result(_res, coin, _side)
         _attach_expert_select_to_result(_res, coin, _side)
         return _res
 
@@ -2829,7 +2758,6 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _attach_tirex_to_result(result, coin, trade_side)
     _attach_tirex2_to_result(result, coin, trade_side)
     _attach_timestral_to_result(result, coin, trade_side)
-    _attach_chronos_panel_to_result(result, coin, trade_side)
     _attach_expert_select_to_result(result, coin, trade_side)
     return result
 
@@ -3354,37 +3282,6 @@ def route_verdict(analysis: Dict[str, Any], *, execute_fn=None, close_fn=None) -
             _res["expert_aligned_if_short"] = None
             _res["expert_selected_model"] = None
             _res["expert_error"] = str(e)
-        # Chronos PANEL-feed shadow read, same PASS shape (direction-agnostic:
-        # one median + both-side alignment flags). Separate try/except so a
-        # panel outage can never blank the fields above.
-        #
-        # PEEK, NOT A SYNC COMPUTE — unlike the five reads above, which compute
-        # on a cache miss. This branch runs on EVERY non-action verdict, which is
-        # a far larger population than the execute paths, and a panel read is
-        # basket-wide (one aligned store read per variate + one forward pass over
-        # the whole set). Computing it here would put that cost on the highest-
-        # frequency forecast path in the module. The loop fire warms the row; a
-        # cold one yields None fields, exactly like the expert_select read.
-        try:
-            from hermes_trader.agents.chronos_panel import peek_chronos_panel
-            _psig = peek_chronos_panel(coin or "unknown")
-            _pm = _psig.median_pct if (_psig and _psig.median_pct is not None) else None
-            _res["chronos_panel_median_pct"] = round(_pm * 10) / 10 if _pm is not None else None
-            _res["chronos_panel_aligned_if_long"] = bool(_pm is not None and _pm > 0)
-            _res["chronos_panel_aligned_if_short"] = bool(_pm is not None and _pm < 0)
-            _res["chronos_panel_spread_pct"] = (
-                round(_psig.spread_pct * 10) / 10
-                if (_psig and _psig.spread_pct is not None) else None)
-            _res["chronos_panel_variates"] = int(_psig.n_variates or 0) if _psig else 0
-            if _psig and _psig.error:
-                _res["chronos_panel_error"] = _psig.error
-        except Exception as e:
-            _res["chronos_panel_median_pct"] = None
-            _res["chronos_panel_aligned_if_long"] = None
-            _res["chronos_panel_aligned_if_short"] = None
-            _res["chronos_panel_spread_pct"] = None
-            _res["chronos_panel_variates"] = 0
-            _res["chronos_panel_error"] = str(e)
         # The LLM's own conviction next to the forecast, so a no-action
         # PASS/VETO line shows what the model believed (not just why the
         # router abstained). Same field as the execute paths attach.
