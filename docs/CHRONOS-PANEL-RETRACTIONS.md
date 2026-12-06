@@ -46,9 +46,12 @@ was pruned from this branch; what remains is the measurement evidence under
 | panel | 3200 | 0.5567 | 0.8790 | **53.16%** | 73.47 | 1.5450 | 11.48 |
 
 Direction +1.72pp, **z=1.376, p=0.1687, CI [−0.73pp, +4.17pp] — NOT significant.**
-Solo arm reproduces the independent `mv_solo.py` baseline to 3 decimals
-(MAE 0.563, dir 51.4, cov 72.3, band 1.520), which is the cross-check that the
-corrected direction logic is right.
+(z/p/CI are recomputed from the artifact's `n` and `dir` counts; they are NOT
+stored as fields in the JSON. Recomputed values agree within rounding.)
+Solo arm reproduces an earlier independent chronos-2 baseline to 3 decimals
+(MAE 0.563, dir 51.4, cov 72.3, band 1.520). That cross-check script is external
+and NOT retained on this branch — treat the 3-decimal matchup as a reported check,
+not a re-runnable one.
 
 ### Tail-gate quantity — n=9600 coin-windows per arm (600 windows, chronos-2, cuda fp16)
 
@@ -76,8 +79,10 @@ SHORT +0.573 vs +0.574. **Nothing significant at 95%.**
   `shadow_mode: false`, x=4.0, k=6) and it reads the **TIREX** adverse path, not
   this one. At x=4.0 / k=6 it is nearly inert: ~7 vetoable samples per 9600
   coin-windows (0.073%).
-- `chronos_panel_spread_pct` is written by `executor.py` and read by **NO gate** —
-  only log/ledger fields.
+- `chronos_panel_spread_pct` was written by `executor.py` only on the pre-prune
+  commit (`2b384f0a`, reverted in `cc9f5927`) and **never shipped** — the field is
+  absent from HEAD and from the deployed image. Even where it existed it was read
+  by **NO gate** — only log/ledger fields.
 
 ## What the panel actually bought (why it was still arguable)
 
@@ -94,6 +99,9 @@ SHORT +0.573 vs +0.574. **Nothing significant at 95%.**
   direction A/B, n=3200/arm.
 - `scripts/analysis/c02_tail_gate/tail_gate_c2.py` + `_c02_tail_gate_c2.json` —
   the gate's actual quantity, n=9600/arm.
-- `scripts/analysis/panel_feed_probe.py` — the original probe. **Known `dir` bug:**
-  it compared signs of price-as-%-of-last (always positive), reading 100.0% in both
-  arms; superseded by `c01_panel_dir/`.
+- `scripts/analysis/panel_feed_probe.py` — the original probe. Its **first draft**
+  carried a `dir` bug (compared signs of price-as-%-of-last, always positive →
+  100.0% in both arms). The **committed source already carries the fix**
+  (`d_med = (med[-1] - last) > 0`, lines 143-149), so the bug survives only in the
+  untracked scratch outputs (`dir:100.0`), not in the code. Superseded by
+  `c01_panel_dir/`.
