@@ -40,12 +40,43 @@ WHY THIS EXISTS (2026-12-06, board C.01 / t_ea55b577)
     earlier `mv_solo.py` chronos-2 baseline (MAE 0.563, dir 51.4, cov 72.3,
     band 1.520), which is the cross-check that the corrected `dir` logic is right.
 
-    Band width still matters even though the calibration story changed:
-    `chronos_tail_trigger_gate.min_adv_path_pct` and `tail_spread_comparator`
-    are both tuned against the INCUMBENT's band, so a feed running +2.6% wider
-    would re-site every width-thresholded gate without changing a single
-    constant. That is still the thing worth accruing — just not for the reason
-    first written in this docstring.
+    Band width is the field to watch, but NOT because it re-sites a live gate.
+    Audited 2026-12-06 against the live config and risk_gates.py: the two gates
+    this docstring previously named CANNOT be re-sited. `chronos_tail_trigger_gate`
+    is enabled=false (off entirely), and `tail_spread_comparator`'s CONTRACT is
+    "never blocks — always returns pass=True" (risk_gates.py:2248), which the
+    body confirms: zero blocking returns. Neither reads a panel field either —
+    `chronos_panel_spread_pct` is written by executor.py and read by NO gate,
+    only by log/ledger fields. The one blocking tail gate is
+    `tirex_tail_trigger_gate` (enabled=true, shadow_mode=false, x=4.0, k=6) and
+    it reads the TIREX adverse path, not this one.
+
+    And the calibration hazard is now MEASURED rather than argued, and it does
+    not exist in the direction assumed. `scripts/analysis/c02_tail_gate/` runs
+    the gate's actual quantity — min/max of the adverse q10/q90 path over the
+    first k=6 steps, in pct-move from the anchor — at n=9600 coin-windows/arm
+    (600 windows, chronos-2, cuda fp16):
+
+      gate (x, k)              side   solo      panel     z      p
+      tirex_tail (4.0, 6)      long    7/9600    8/9600   0.26   0.80
+      tirex_tail (4.0, 6)      short   7/9600    6/9600  -0.28   0.78
+      chronos_tail (3.0, 6)    long   35/9600   36/9600   0.12   0.91
+      chronos_tail (3.0, 6)    short  43/9600   33/9600  -1.15   0.25
+
+    No difference is significant at any live constant, and the adverse-path
+    distributions are near-identical (long mean -0.548 solo vs -0.562 panel;
+    short +0.573 vs +0.574). The earlier inference that "+2.6% wider band means
+    the gate fires more often" was WRONG: band width is an ENDPOINT spread at
+    step 12, while the gate reads the near path over steps 1-6. Widening the far
+    tail of the horizon does not widen the near path.
+
+    Two things follow. (1) A panel tail gate would NOT need re-calibration of x
+    against a wider band — the constant would carry over, because the quantity
+    the gate consumes is unchanged. (2) The tail gate is nearly INERT on
+    chronos-2 paths at the live constant: ~7 vetoable samples per 9600
+    coin-windows (0.073%). So "is the panel a better tail-gate input than solo
+    chronos-2?" now has an answer — it is indistinguishable from it, and neither
+    fires often enough at x=4.0 to matter.
 
     Chronos-2 (the model this bot actually runs) supports the same feed: its
     `predict()` takes a 2-d `(n_variates, history_length)` tensor per element and

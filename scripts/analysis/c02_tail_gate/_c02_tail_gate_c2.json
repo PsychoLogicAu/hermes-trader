@@ -1,0 +1,133 @@
+{
+ "model": "amazon/chronos-2",
+ "device": "cuda",
+ "dtype": "float16",
+ "k": 6,
+ "windows_done": 600,
+ "load_s": 136.7,
+ "tail_dist": {
+  "long": {
+   "solo": {
+    "n": 9600,
+    "mean": -0.5479,
+    "p10": -1.0286,
+    "p50": -0.441,
+    "p90": -0.1657,
+    "min": -6.93,
+    "max": 0.0537
+   },
+   "panel": {
+    "n": 9600,
+    "mean": -0.5621,
+    "p10": -1.0306,
+    "p50": -0.4561,
+    "p90": -0.1837,
+    "min": -6.2149,
+    "max": 0.0564
+   }
+  },
+  "short": {
+   "solo": {
+    "n": 9600,
+    "mean": 0.573,
+    "p10": 0.1859,
+    "p50": 0.4627,
+    "p90": 1.0785,
+    "min": 0.0002,
+    "max": 5.7944
+   },
+   "panel": {
+    "n": 9600,
+    "mean": 0.5742,
+    "p10": 0.1999,
+    "p50": 0.4654,
+    "p90": 1.0503,
+    "min": 0.028,
+    "max": 5.3758
+   }
+  }
+ },
+ "breach": {
+  "chronos_tail_trigger_gate": {
+   "x": 3.0,
+   "long": {
+    "solo_pct": 0.365,
+    "solo_hits": 35,
+    "panel_pct": 0.375,
+    "panel_hits": 36,
+    "ratio": 1.029,
+    "equivalent_x_for_panel": 3.029
+   },
+   "short": {
+    "solo_pct": 0.448,
+    "solo_hits": 43,
+    "panel_pct": 0.344,
+    "panel_hits": 33,
+    "ratio": 0.767,
+    "equivalent_x_for_panel": 2.714
+   }
+  },
+  "tirex_tail_trigger_gate": {
+   "x": 4.0,
+   "long": {
+    "solo_pct": 0.073,
+    "solo_hits": 7,
+    "panel_pct": 0.083,
+    "panel_hits": 8,
+    "ratio": 1.143,
+    "equivalent_x_for_panel": 4.003
+   },
+   "short": {
+    "solo_pct": 0.073,
+    "solo_hits": 7,
+    "panel_pct": 0.062,
+    "panel_hits": 6,
+    "ratio": 0.857,
+    "equivalent_x_for_panel": 3.875
+   }
+  },
+  "tail_spread_comparator": {
+   "x": 2.5,
+   "long": {
+    "solo_pct": 0.719,
+    "solo_hits": 69,
+    "panel_pct": 0.781,
+    "panel_hits": 75,
+    "ratio": 1.087,
+    "equivalent_x_for_panel": 2.56
+   },
+   "short": {
+    "solo_pct": 0.781,
+    "solo_hits": 75,
+    "panel_pct": 0.667,
+    "panel_hits": 64,
+    "ratio": 0.853,
+    "equivalent_x_for_panel": 2.392
+   }
+  },
+  "timesfm_tail_trigger_gate": {
+   "x": 2.4,
+   "long": {
+    "solo_pct": 0.781,
+    "solo_hits": 75,
+    "panel_pct": 0.865,
+    "panel_hits": 83,
+    "ratio": 1.107,
+    "equivalent_x_for_panel": 2.488
+   },
+   "short": {
+    "solo_pct": 0.823,
+    "solo_hits": 79,
+    "panel_pct": 0.781,
+    "panel_hits": 75,
+    "ratio": 0.949,
+    "equivalent_x_for_panel": 2.356
+   }
+  }
+ },
+ "lat_ms_median": {
+  "solo": 13.23,
+  "panel": 11.6
+ },
+ "peak_alloc_mb": 275
+}

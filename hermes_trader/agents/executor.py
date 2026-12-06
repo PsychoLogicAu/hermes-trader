@@ -534,11 +534,15 @@ def _attach_chronos_panel_to_result(result: Dict[str, Any], coin: str, side: str
     the panel nudges it to 75.7% — still short of nominal — while making the band
     +2.6% WIDER. What the panel does buy on chronos-2 is a small point-accuracy
     edge (MAE -2.5%, RMSE -2.2%) and ~5.9x cheaper per coin, since one basket
-    pass serves every candidate in the scan. `chronos_panel_spread_pct` is still
-    the field to watch: band width is a gate input
-    (`chronos_tail_trigger_gate.min_adv_path_pct`, `tail_spread_comparator`), so
-    a +2.6% shift re-sites every width-thresholded gate without moving a single
-    constant. Direction accuracy is now MEASURED and does NOT clear significance
+    pass serves every candidate in the scan. `chronos_panel_spread_pct` is worth
+    watching, but NOT as a live-gate hazard: audited 2026-12-06, it is read by no
+    gate at all (only log/ledger fields), `chronos_tail_trigger_gate` is
+    enabled=false, and `tail_spread_comparator` never blocks by contract. The one
+    blocking tail gate reads the TIREX path. A band shift therefore re-sites
+    nothing today — the hazard is prospective, and only if a panel tail gate is
+    wired, in which case x must be re-derived against the panel's own path
+    distribution rather than copied from the incumbent. Direction accuracy is
+    now MEASURED and does NOT clear significance
     (solo 51.44% vs panel 53.16%, +1.72pp, z=1.38, p=0.17, n=3200/arm) — it is
     not a reason to adopt this feed. See the module docstring for the full table.
 
