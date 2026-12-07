@@ -1,19 +1,23 @@
-"""Wide-knot (0.05/0.95) path accrual — timestral_signal + chronos_signal
-(2026-10-21). Both 21-knot checkpoints already compute these columns; the
-tail gates have only ever consumed 0.10/0.90. Shadow-only accrual: fields
-on the cached signal + a compact `wide_tail6(q05/q95)` suffix on the
-existing accrual line. Nothing gates or sizes on them.
+"""Tail-suffix gate-parity + wide-knot accrual — chronos_signal +
+timestral_signal (2026-10-21; gate-parity half added 2026-12-07). Both
+21-knot checkpoints compute 0.05/0.95 AND 0.10/0.90 columns. The accrual
+suffix renders BOTH: the gate's own q10/q90 (what the tail gate judges, so
+the logged numbers match the WOULD-HAVE-BLOCKED reason and the tirex line)
+and the wider q05/q95 (re-site accrual). Shadow-only: nothing gates or
+sizes on them.
 
 Pins:
   (a) wide paths populated from the 21-knot grid, value-correct, ordered
       q05 < q10 < median < q90 < q95 on the low/high sides;
-  (b) narrow-grid checkpoints (9-level 0.1..0.9) -> fields None, no
-      mislabelling of neighbouring columns (the value guard);
-  (c) suffix renders exactly how the tail gates judge tails (min/max of
-      the first 6 steps) and is absent for error/None/short paths;
+  (b) narrow-grid checkpoints (9-level 0.1..0.9) -> q05/q95 None (value
+      guard), q10/q90 still populated;
+  (c) suffix renders min/max of the first 6 steps for BOTH knot families;
+      the q10/q90 part is present for any signal with paths, the q05/q95
+      part only when wide paths exist, and the whole suffix is absent for
+      error signals;
   (d) accrual line still parses the old way (prefix contract intact);
-  (e) the q10/q90-only family (timesfm/tirex/tirex2) renders the SAME suffix
-      with its own label — no q05/q95 mislabelling of a shallower knot.
+  (e) the q10/q90-only family (timesfm/tirex/tirex2) renders the q10/q90
+      suffix with its own label — no q05/q95 mislabelling of a shallower knot.
 """
 from __future__ import annotations
 
@@ -127,38 +131,50 @@ def test_chronos_narrow_grid_wide_none(monkeypatch):
 
 
 # ── (c) suffix contract ───────────────────────────────────────────────────────
-def _tmsig(q05=None, q95=None):
+def _tmsig(q05=None, q95=None, q10=None, q90=None):
     return tms.TimestralSignal(
         coin="X", side="long", context_last=100.0, median=101.0,
         q_low=100.0, q_high=102.0, median_pct=1.0, spread_pct=2.0,
         horizon=12, model_id="m", inference_ms=1.0,
-        q10_path_pct=[-1.0] * 12, q90_path_pct=[1.0] * 12,
+        q10_path_pct=q10 if q10 is not None else [-1.0] * 12,
+        q90_path_pct=q90 if q90 is not None else [1.0] * 12,
         q05_path_pct=q05, q95_path_pct=q95)
 
 
-def _csig(q05=None, q95=None):
+def _csig(q05=None, q95=None, q10=None, q90=None):
     return cs.ChronosSignal(
         coin="X", side="long", context_last=100.0, median=101.0,
         q_low=100.0, q_high=102.0, median_pct=1.0, spread_pct=2.0,
         horizon=12, model_id="m", inference_ms=1.0,
-        q10_path_pct=[-1.0] * 12, q90_path_pct=[1.0] * 12,
+        q10_path_pct=q10 if q10 is not None else [-1.0] * 12,
+        q90_path_pct=q90 if q90 is not None else [1.0] * 12,
         q05_path_pct=q05, q95_path_pct=q95)
 
 
-def test_suffix_uses_gate_semantics_first6_min_max():
+def test_suffix_renders_gate_and_wide_knots_first6_min_max():
+    # BOTH knot families, each min/max of the FIRST 6 steps. The gate knots
+    # (q10/q90) and wide knots (q05/q95) carry different depths here so the
+    # two halves are individually identifiable (wide sits deeper, as it must).
+    q10 = [-1.0, -2.0, -3.0, -2.0, -1.0, -0.5, -9.9]  # min of FIRST 6 = -3.0
+    q90 = [1.0, 2.0, 3.0, 2.0, 1.0, 0.5, 9.9]          # max of FIRST 6 = +3.0
     q05 = [-1.0, -2.0, -3.5, -2.0, -1.0, -0.5, -9.9]  # min of FIRST 6 = -3.5
-    q95 = [1.0, 2.0, 3.2, 2.0, 1.0, 0.5, 9.9]         # max of FIRST 6 = +3.2
-    for sig, mod in ((_tmsig(q05, q95), tms), (_csig(q05, q95), cs)):
+    q95 = [1.0, 2.0, 3.5, 2.0, 1.0, 0.5, 9.9]          # max of FIRST 6 = +3.5
+    for sig, mod in ((_tmsig(q05, q95, q10, q90), tms),
+                     (_csig(q05, q95, q10, q90), cs)):
         s = mod._wide_tail_suffix(sig)
-        assert s == " | wide_tail6(q05/q95)=-3.50%/+3.20%", s
+        assert s == (" | wide_tail6(q10/q90)=-3.00%/+3.00%"
+                     " wide_tail6(q05/q95)=-3.50%/+3.50%"), s
 
 
-def test_suffix_absent_without_wide_paths():
+def test_suffix_gate_part_alone_without_wide_paths():
+    # q05/q95 missing or short -> ONLY the gate (q10/q90) part renders. The
+    # whole-suffix-absent case is the error signal, pinned in the contract
+    # test below (an error signal carries no paths at all).
     for mod in (tms, cs):
-        sig = _tmsig() if mod is tms else _csig()
-        assert mod._wide_tail_suffix(sig) == ""
+        sig = _tmsig() if mod is tms else _csig()   # q05/q95 None
+        assert mod._wide_tail_suffix(sig) == " | wide_tail6(q10/q90)=-1.00%/+1.00%", mod.__name__
         short = _tmsig([-1.0] * 5, [1.0] * 5) if mod is tms else _csig([-1.0] * 5, [1.0] * 5)
-        assert mod._wide_tail_suffix(short) == ""
+        assert mod._wide_tail_suffix(short) == " | wide_tail6(q10/q90)=-1.00%/+1.00%", mod.__name__
 
 
 def test_accrual_line_contract_preserved():
@@ -167,7 +183,10 @@ def test_accrual_line_contract_preserved():
     line = tms._format_signal_log(_tmsig([-2.0] * 12, [2.5] * 12),
                                   debug=False, min_conf_ratio=0.25)
     assert "NEUTRAL (ratio 0.50 < 0.25)" not in line  # ratio 0.5 >= floor:
-    assert "ALIGN" in line and "| wide_tail6(q05/q95)=-2.00%/+2.50%" in line
+    assert "ALIGN" in line
+    # gate-parity half (q10/q90 from the helper defaults) AND wide half (q05/q95)
+    assert "wide_tail6(q10/q90)=-1.00%/+1.00%" in line, line
+    assert "wide_tail6(q05/q95)=-2.00%/+2.50%" in line, line
     err = tms.TimestralSignal(coin="X", side="long", context_last=0.0,
                               median=None, q_low=None, q_high=None,
                               median_pct=None, spread_pct=None, horizon=12,
@@ -220,4 +239,3 @@ def test_q10_family_accrual_line_contract_preserved():
                   q_low=None, q_high=None, median_pct=None, spread_pct=None,
                   horizon=12, model_id="m", inference_ms=0.0, error="boom")
         assert "wide_tail6" not in mod._format_signal_log(err, debug=False)
-
