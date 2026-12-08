@@ -132,6 +132,111 @@ def test_malformed_mult_falls_back_to_default(monkeypatch, caplog, bad):
     assert tp["px"] == pytest.approx(102.0), f"{bad!r} must not move the bracket"
 
 
+# ── 5. the raise family that ORPHANS a live position (audit deleg_0f8031a2) ──
+# JSON accepts an arbitrary-precision integer literal, and float(10**400) raises
+# OverflowError — not TypeError/ValueError. Before the fix the resolver sat AFTER
+# place_hl_order (:2499) and BEFORE record_open/bracket placement, so one such value
+# produced a measured orphan: `order placed: True, opens: 0, triggers: []` — a live
+# position with no ledger row and no stop. These pins hold the class, not just the key.
+
+@pytest.mark.parametrize("bad", [10 ** 400, 10 ** 18])
+def test_huge_literal_still_fails_safe(monkeypatch, caplog, bad):
+    """OverflowError and an absurd-but-finite value must both land on the default."""
+    caplog.set_level(logging.WARNING)
+    _, captured, _, tp = _open(monkeypatch, {"tp_atr_mult": bad})
+    assert captured.get("coin"), captured
+    assert tp["px"] == pytest.approx(102.0), f"{bad!r} must not move the bracket"
+    assert any("tp_atr_mult" in r.message for r in caplog.records), caplog.text
+
+
+def test_huge_literal_does_not_strand_the_entry(monkeypatch, caplog):
+    """The dangerous shape is 'order spent, nothing recorded'. Entry must complete
+    with ledger row + brackets at the DEFAULT distance."""
+    caplog.set_level(logging.WARNING)
+    snaps = []
+    monkeypatch.setattr("hermes_trader.agents.executor.record_open",
+                        lambda **kw: snaps.append(dict(kw.get("config_snapshot") or {})))
+    _, captured, _, tp = _open(monkeypatch, {"tp_atr_mult": 10 ** 400})
+    assert captured.get("coin"), "entry order was never placed"
+    assert snaps and snaps[0]["tp_atr_mult"] == pytest.approx(1.0), snaps
+    kinds = {t["kind"] for t in captured.get("triggers", [])}
+    assert "tp" in kinds, captured.get("triggers")
+
+
+def test_ceiling_binds_at_the_bound_and_above_fails_safe(monkeypatch, caplog):
+    """10x ATR(4h) is the sanity ceiling: measured arms topped at 3.0x, and without a
+    ceiling a 1e18 typo binds silently and deletes the protective level."""
+    caplog.set_level(logging.WARNING)
+    _, _, _, tp = _open(monkeypatch, {"tp_atr_mult": 10.0})
+    assert tp["px"] == pytest.approx(120.0), tp          # atr mocked to 2.0
+    _, _, _, tp2 = _open(monkeypatch, {"tp_atr_mult": 10.5})
+    assert tp2["px"] == pytest.approx(102.0), tp2
+    assert any("tp_atr_mult" in r.message for r in caplog.records), caplog.text
+
+
+def test_sl_sibling_knob_shares_the_guard_and_never_raises(monkeypatch, caplog):
+    """`sl_atr_mult` had the SAME flaw at base — and worse, it was re-read at four
+    sites, one of them inside the `try:` wrapping `record_open`. One resolver now feeds
+    the liq clamp, the sizing, the snapshot, the backup SL and the ledger row: an
+    overflow literal degrades to 1.5 + WARNING and the OPEN row still exists."""
+    caplog.set_level(logging.WARNING)
+    snaps = []
+    monkeypatch.setattr("hermes_trader.agents.executor.record_open",
+                        lambda **kw: snaps.append(dict(kw.get("config_snapshot") or {})))
+    ex, captured, cfg, tp = _open(monkeypatch, {"sl_atr_mult": 10 ** 400})
+    assert captured.get("coin"), captured
+    assert ex._sl_atr_mult(cfg) == pytest.approx(1.5)
+    assert snaps, "the OPEN row was skipped — the orphan shape the audit measured"
+    assert snaps[0]["sl_atr_mult"] == pytest.approx(1.5), snaps[0]
+    assert any("sl_atr_mult" in r.message for r in caplog.records), caplog.text
+
+
+def test_snapshot_and_placement_agree_on_the_sl_width(monkeypatch):
+    """Drift pin: with a VALID configured width, the multiplier the OPEN row records and
+    the multiplier the backup SL is priced from must be the same resolved value (the
+    four independent reads at base could disagree)."""
+    snaps = []
+    monkeypatch.setattr("hermes_trader.agents.executor.record_open",
+                        lambda **kw: snaps.append(dict(kw.get("config_snapshot") or {})))
+    seen = {}
+    ex, captured, cfg = _exec_baseline(monkeypatch, {"sl_atr_mult": 2.5})
+    _with_tp_recorder(monkeypatch, ex, captured)
+
+    def _stop(**kw):
+        seen["sl_atr_mult"] = kw.get("sl_atr_mult")
+        return {"ok": True, "sl_px": 95.0, "sl_pct": 5.0, "sl_basis": "atr"}
+
+    monkeypatch.setattr(ex, "place_backup_stop", _stop)
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert seen.get("sl_atr_mult") == pytest.approx(2.5), seen
+    assert snaps and snaps[0]["sl_atr_mult"] == pytest.approx(2.5), snaps[0]
+
+
+def test_bracket_knobs_resolve_before_the_entry_is_spent(monkeypatch):
+    """Order of operations pin: if a bracket knob is resolved only AFTER
+    place_hl_order, any raise on that line strands a filled position. Both
+    multipliers must be in hand before the spend."""
+    ex, captured, cfg = _exec_baseline(monkeypatch, {"tp_atr_mult": 2.0,
+                                                     "sl_atr_mult": 2.5})
+    _with_tp_recorder(monkeypatch, ex, captured)
+    seen = {}
+
+    def _place(is_buy, size, mid, coin):
+        # at the moment the order is sent, the effective multipliers must already exist
+        seen["tp"] = ex._tp_atr_mult(cfg)
+        seen["sl"] = ex._sl_atr_mult(cfg)
+        captured["is_buy"] = is_buy
+        captured["size"] = size
+        captured["coin"] = coin
+        return {"ok": True, "order_id": "OID1", "avg_px": mid}
+
+    monkeypatch.setattr(ex, "place_hl_order", _place)
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert seen == {"tp": 2.0, "sl": 2.5}, seen
+
+
 def test_log_states_the_effective_mult(caplog, monkeypatch):
     caplog.set_level(logging.INFO)
     _open(monkeypatch, {"tp_atr_mult": 2.0})

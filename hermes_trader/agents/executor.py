@@ -237,26 +237,56 @@ def _conviction_multiplier(confidence: float, tiers: List[tuple]) -> float:
     return tiers[-1][1]
 
 
-def _tp_atr_mult(config: Dict[str, Any]) -> float:
-    """Effective TP scale-out distance in ATR(4h,14) multiples (config `tp_atr_mult`).
+# Sanity ceiling on an ATR-multiple bracket distance (both knobs). The arms that
+# motivated `tp_atr_mult` topped out at 3.0x (board t_c7f30f96); 10x ATR(4h) is already
+# far outside any bracket anyone would arm. Without a ceiling an absurd-but-finite typo
+# (1e18) binds SILENTLY and effectively deletes the protective level — the audit of
+# t_c7f30f96 (deleg_0f8031a2, 2026-12-09) measured exactly that.
+_MAX_ATR_MULT = 10.0
 
-    Fail-safe by construction: absent, non-numeric, non-finite or non-positive values
-    return the module default (1.0). A zero/negative multiplier would rest a take-profit
-    trigger AT or THROUGH the entry price (instant fill of half the position), so it is
-    never honoured silently — the same posture as the `liq_safety_frac` guard.
+
+def _atr_mult_setting(config: Dict[str, Any], key: str, default: float) -> float:
+    """Resolve an ATR-multiple bracket knob (`sl_atr_mult` / `tp_atr_mult`) to a usable
+    multiplier, or the documented default. ONE resolver for both knobs so the guard
+    cannot drift between them.
+
+    Fail-safe by construction: an ABSENT key means the default silently. Anything else
+    that is non-numeric, non-finite, <= 0 or > _MAX_ATR_MULT means the default WITH a
+    warning: a zero/negative multiplier would rest the level AT or THROUGH the entry
+    price (instant fill) and an absurd one removes the protection entirely — never
+    honoured silently (same posture as the `liq_safety_frac` guard).
+
+    The catch list must cover float()'s whole raise family. JSON accepts an
+    arbitrary-precision integer literal, so `tp_atr_mult: 10**400` reaches us as an int
+    and float() raises **OverflowError**, which TypeError/ValueError do not catch. An
+    uncaught raise here used to land between the entry fill and the stop/ledger writes
+    (measured: `order placed: True, opens: 0, triggers: []` — a live position with no
+    ledger row and no bracket), which is why the resolution also moved BEFORE the entry
+    order in maybe_execute. `build_open_config_snapshot` already catches OverflowError
+    for the same reason.
     """
-    raw = config.get("tp_atr_mult", TP_ATR_MULT)
+    raw = config.get(key, default)
     try:
         val = float(raw)
-    except (TypeError, ValueError):
-        logger.warning(f"[executor] tp_atr_mult={raw!r} is not numeric — "
-                       f"using default {TP_ATR_MULT}x ATR")
-        return TP_ATR_MULT
-    if not math.isfinite(val) or val <= 0:
-        logger.warning(f"[executor] tp_atr_mult={val} is non-finite or non-positive — "
-                       f"using default {TP_ATR_MULT}x ATR")
-        return TP_ATR_MULT
+    except (TypeError, ValueError, OverflowError):
+        logger.warning(f"[executor] {key}={raw!r} is not numeric — "
+                       f"using default {default}x ATR")
+        return float(default)
+    if not math.isfinite(val) or val <= 0 or val > _MAX_ATR_MULT:
+        logger.warning(f"[executor] {key}={val} is non-finite, non-positive or above "
+                       f"the {_MAX_ATR_MULT}x ceiling — using default {default}x ATR")
+        return float(default)
     return val
+
+
+def _tp_atr_mult(config: Dict[str, Any]) -> float:
+    """Effective TP scale-out distance in ATR(4h,14) multiples (config `tp_atr_mult`)."""
+    return _atr_mult_setting(config, "tp_atr_mult", TP_ATR_MULT)
+
+
+def _sl_atr_mult(config: Dict[str, Any]) -> float:
+    """Effective backup-stop distance in ATR(4h,14) multiples (config `sl_atr_mult`)."""
+    return _atr_mult_setting(config, "sl_atr_mult", _DEFAULT_SL_ATR_MULT)
 
 
 def select_exit_params(dsl_config: Dict[str, Any], regime: str,
@@ -1608,6 +1638,21 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     atr = 0.0
     size_in_coin = 0.0
 
+    # ONE resolution of the two bracket distances, taken BEFORE sizing and before the
+    # entry is spent (t_c7f30f96 + audit deleg_0f8031a2, 2026-12-09). Two reasons:
+    #  1. Drift. `sl_atr_mult` used to be re-read at four separate sites (liq clamp,
+    #     atr-equal-risk sizing, ledger snapshot, backup-SL placement) with slightly
+    #     different fallbacks (`1.5` vs `_DEFAULT_SL_ATR_MULT`), so the OPEN row could
+    #     record a width that was not the one rested. Same failure class the CA-12/F3
+    #     fix closed for the SL *basis*.
+    #  2. Raise-after-spend. A hostile value (JSON int 10**400 => float() raises
+    #     OverflowError) inside the `try:` that wraps `record_open` produced the measured
+    #     orphan: `order placed: True, opens: 0, triggers: []` — a live position with no
+    #     ledger row and no bracket. A malformed knob now degrades to the documented
+    #     default here, once, and nothing on this path can raise on it again.
+    _sl_mult_plan = _sl_atr_mult(config)
+    _tp_mult = _tp_atr_mult(config)
+
     # Maintenance-aware liquidation bound on the server-side backup SL (T2.1/T2.2
     # port). The backup SL (sl_atr_mult x ATR) is the WIDEST exchange-side stop and
     # is placed later with no liq clamp. On a high-ATR / low-maxLeverage coin it can
@@ -1628,7 +1673,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _sl_basis_eff = sl_basis_norm(config.get("backup_sl_basis"))
     if _liq_safety > 0:
         try:
-            _sl_mult = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
+            _sl_mult = _sl_mult_plan   # resolved once above (t_c7f30f96)
             if mid_price <= 0:
                 mid_price = get_hl_price(analysis["coin"])
             if atr <= 0:
@@ -1718,7 +1763,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 risk_per_trade_pct=_risk_pct,
                 atr_abs=atr,
                 entry_px=mid_price,
-                sl_atr_mult=float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT)),
+                sl_atr_mult=_sl_mult_plan,   # resolved once above (t_c7f30f96)
                 max_trade_notional_usd=_cap,
                 coin_max_leverage=get_max_leverage(coin),
                 # FINAL leverage (config ∩ exchange max ∩ liq-bound cap) so the
@@ -2495,6 +2540,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 "reason": f"no_atr_no_stop ({coin}: insufficient candle history to size a stop)",
             }
 
+    # Bracket multipliers for THIS entry are resolved once, above (pre-sizing), and are
+    # the only values used by the liq bound, the sizing, the ledger snapshot, the backup
+    # SL and the TP scale-out below.
+
     set_leverage(coin, leverage)
     order_res = place_hl_order(is_buy, size_in_coin, mid_price, coin)
 
@@ -2590,11 +2639,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # SAME decision function the placement uses further down (review F3/m7), so the
     # OPEN row can never record a basis/width that was not actually rested — the first
     # cut recorded the DSL pct even when the knob said 'atr'.
-    _sl_mult_plan = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
-    # TP scale-out distance for THIS entry, resolved ONCE and shared by the ledger
-    # snapshot and the resting trigger below, so the OPEN row can never record a
-    # multiplier that was not actually priced at the exchange (t_c7f30f96).
-    _tp_mult = _tp_atr_mult(config)
+    # `_sl_mult_plan` / `_tp_mult` were resolved up at the pre-spend block (one place,
+    # before the order is sent) — the ledger snapshot, the backup SL and the TP
+    # scale-out below all consume those values, so the OPEN row can never record a
+    # multiplier that was not actually priced at the exchange (t_c7f30f96, F3/m7).
     try:
         _sl_basis_plan, _sl_pct_plan = backup_sl_planned_pct(
             config, policy, leverage, atr, entry_px, _sl_mult_plan)
@@ -2615,7 +2663,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     })
     # Append-only ledger (separate from operational memory)
     try:
-        _sl_mult = float(config.get("sl_atr_mult", 1.5))
+        _sl_mult = _sl_mult_plan   # resolved once above; never raises here (t_c7f30f96)
         record_open(
             coin=coin,
             side=trade_side,
@@ -2715,7 +2763,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # instead of logging and proceeding with loop-only protection.
     # Placement no longer needs `atr > 0` — the DSL level is ATR-free, so a candle
     # gap can no longer leave a fresh position with no server-side stop.
-    sl_atr_mult = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
+    sl_atr_mult = _sl_mult_plan   # same value the snapshot recorded (t_c7f30f96)
     sl_missing = False
     sl_info: Dict[str, Any] = {"sl_px": 0.0, "sl_pct": 0.0, "sl_basis": "none"}
     if size_in_coin > 0:
