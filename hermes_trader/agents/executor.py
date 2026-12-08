@@ -256,47 +256,63 @@ def _tp_atr_mult(config: Dict[str, Any]) -> float:
 
 
 def select_exit_params(dsl_config: Dict[str, Any], regime: str,
-                       entry_class: Optional[str] = None) -> tuple:
+                       entry_class: Optional[str] = None,
+                       side: Optional[str] = None) -> tuple:
     """Regime-aware exit selection. The base dsl_config is the SCALP config
     (bank fast — +EV in chop/down per the controlled backtest: scalp +$1536/63%
-    vs trend-ride -$757/47%). When regime=='up' (sustained up-trend) and
-    regime_aware is enabled, LOOSEN to trend-ride params so we RIDE the rippers
-    (trend-ride is +EV in trends — that's where it was originally validated).
+    vs trend-ride -$757/47%). When regime_aware is enabled, LOOSEN to trend-ride
+    params so we RIDE the rippers (trend-ride is +EV in trends — that's where it
+    was originally validated).
 
-    `regime_aware.scope` narrows WHICH regime-up trades get trend_ride
-    (B.27 scope knob, 2026-09-21): absent / "" / "all" = every regime-up trade
-    (original behavior); "late_chase" = ONLY entries that entered via the
-    late-chase bypass (`entry_class == "late_chase"`, tagged at open by
-    _runner_entry_block_reason). Rationale: the scope A/B replay showed the
-    blocked-late-chase cohort is a genuinely good trend_ride population while
-    regime-up-WIDE trend_ride is tail-carried (top-5 = 172% of net, win
-    76%→61%). An unrecognised scope value fails SAFE to scalp. `enabled`
-    remains the master switch: off ⇒ scalp for everyone, scope irrelevant.
+    `regime_aware.scope` narrows WHICH trades get trend_ride
+    (B.27 scope knob, 2026-09-21):
+      absent / "" / "all" : every **regime-up** trade (original behavior)
+      "late_chase"        : ONLY regime-up entries that entered via the late-chase
+                            bypass (`entry_class == "late_chase"`, tagged at open by
+                            _runner_entry_block_reason)
+      "aligned"           : DIRECTION-matched riding, regardless of which way the
+                            regime points — ride a SHORT in a DOWN regime and a LONG
+                            in an UP regime, stay scalp otherwise. Board t_c7f30f96
+                            (2026-12-08): the shipped up-only gate is inert on
+                            short-dominated tape — live logged `regime=up` on 47/482
+                            entries all-time and **0 in December**, so "enable
+                            regime_aware" changed nothing on the cohort that motivated
+                            it. An unrecognised scope value fails SAFE to scalp.
+      `side` (only read by "aligned") is the trade direction; a caller that never
+      passes it keeps the old behaviour (scalp) rather than guessing.
+    `enabled` remains the master switch: off ⇒ scalp for everyone, scope irrelevant.
     Returns (protect_pct, retrace_threshold, phase2_tiers_raw, label)."""
-    base_protect = dsl_config.get("protect_pct", 1.5)
-    base_retrace = dsl_config.get("retrace_threshold", 0.30)
-    base_tiers = dsl_config.get("phase2_tiers")
+    base = (dsl_config.get("protect_pct", 1.5),
+            dsl_config.get("retrace_threshold", 0.30),
+            dsl_config.get("phase2_tiers"), "scalp")
     ra = dsl_config.get("regime_aware") or {}
-    if ra.get("enabled", False) and regime == "up":
-        scope = str(ra.get("scope", "") or "all").strip().lower()
-        if scope == "late_chase":
-            if entry_class != "late_chase":
-                return (base_protect, base_retrace, base_tiers, "scalp")
-            tr = ra.get("trend_ride") or {}
-            return (float(tr.get("protect_pct", 3.0)),
-                    float(tr.get("retrace_threshold", 0.55)),
-                    tr.get("phase2_tiers", base_tiers),
-                    "trend_ride(up-regime,late_chase)")
-        elif scope not in ("", "all"):
-            logger.warning(f"[executor] regime_aware.scope={scope!r} unrecognised "
-                           f"— failing safe to scalp")
-            return (base_protect, base_retrace, base_tiers, "scalp")
+    if not ra.get("enabled", False):
+        return base
+
+    def _ride(label: str) -> tuple:
         tr = ra.get("trend_ride") or {}
         return (float(tr.get("protect_pct", 3.0)),
                 float(tr.get("retrace_threshold", 0.55)),
-                tr.get("phase2_tiers", base_tiers),
-                "trend_ride(up-regime)")
-    return (base_protect, base_retrace, base_tiers, "scalp")
+                tr.get("phase2_tiers", base[2]), label)
+
+    scope = str(ra.get("scope", "") or "all").strip().lower()
+    if scope == "aligned":
+        _side = str(side or "").strip().lower()
+        if (regime == "down" and _side == "short") or \
+           (regime == "up" and _side == "long"):
+            return _ride(f"trend_ride(aligned,{regime})")
+        return base
+    if regime != "up":
+        return base
+    if scope == "late_chase":
+        if entry_class != "late_chase":
+            return base
+        return _ride("trend_ride(up-regime,late_chase)")
+    if scope not in ("", "all"):
+        logger.warning(f"[executor] regime_aware.scope={scope!r} unrecognised "
+                       f"— failing safe to scalp")
+        return base
+    return _ride("trend_ride(up-regime)")
 
 
 @dataclass(frozen=True)
@@ -2530,7 +2546,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     except Exception as _re_e:
         logger.debug(f"[executor] regime lookup failed (non-fatal): {_re_e}")
     _ex_protect, _ex_retrace, _tiers_raw, _ex_label = select_exit_params(
-        dsl_config, _regime, entry_class=analysis.get("_entry_class"))
+        dsl_config, _regime, entry_class=analysis.get("_entry_class"),
+        # t_c7f30f96: `side` is only read by scope="aligned" (direction-matched
+        # riding). Passing it here is what makes that gate reachable at all — the
+        # helper default (None) deliberately fails safe to scalp.
+        side=trade_side)
     # phase2_tiers is optional in config; when present it OVERRIDES the class
     # default ladder so profit-locking tightness is tunable without code edits.
     _tiers = [RetraceTier(**t) for t in _tiers_raw] if _tiers_raw else None

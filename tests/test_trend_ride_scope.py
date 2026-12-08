@@ -23,6 +23,8 @@ positive); regime-up-WIDE trend_ride is tail-carried (top-5 = 172% of net).
 import logging
 import types
 
+import pytest
+
 from hermes_trader.agents import executor
 
 TR = {"protect_pct": 3.0, "retrace_threshold": 0.55}
@@ -162,3 +164,92 @@ def test_shadow_bypass_does_not_tag(monkeypatch):
     reason = executor._runner_entry_block_reason(a, g)
     assert reason.startswith("runner_gate_blocked")
     assert "_entry_class" not in a
+
+
+# ── scope="aligned": direction-matched riding (board t_c7f30f96, 2026-12-08) ──
+#
+# Why: as shipped, trend_ride is reachable ONLY when `regime == "up"`. Recovering the
+# regime live logged per entry (`exit policy = scalp (regime=X)`, 482 entries across
+# the rotated logs) gives down 278 / neutral 157 / up 47 — and **0 `up` entries in the
+# whole of December**, i.e. the shipped gate is a no-op on the exact cohort the owner
+# asked about (live is ~100% short in that window). The narrow, still-honest gate is
+# DIRECTION-ALIGNED: ride when the trade runs WITH its own regime (short-in-down,
+# long-in-up). Measured on live's own cohort over two months this fires on real
+# entries and is materially safer than riding everything (fake-bracket net -25.84 vs
+# +4.44 unconditional), which is why it is the gate the SHADOW accrual arms first.
+# Fails SAFE to scalp whenever the side is unknown (a caller that predates the knob).
+
+def _dsl_aligned(enabled=True):
+    ra = {"enabled": enabled, "trend_ride": dict(TR), "scope": "aligned"}
+    return {"protect_pct": 1.0, "retrace_threshold": 0.25, "regime_aware": ra}
+
+
+def test_aligned_short_in_down_regime_rides():
+    pp, rt, _t, label = executor.select_exit_params(_dsl_aligned(), "down",
+                                                    side="short")
+    assert (pp, rt) == (3.0, 0.55)
+    assert "aligned" in label and "down" in label, label
+
+
+def test_aligned_long_in_up_regime_rides():
+    pp, *_ , label = executor.select_exit_params(_dsl_aligned(), "up", side="long")
+    assert pp == 3.0 and "aligned" in label, label
+
+
+@pytest.mark.parametrize("regime,side", [("down", "long"), ("up", "short")])
+def test_aligned_counter_direction_stays_scalp(regime, side):
+    pp, rt, _t, label = executor.select_exit_params(_dsl_aligned(), regime, side=side)
+    assert (pp, rt, label) == (1.0, 0.25, "scalp")
+
+
+@pytest.mark.parametrize("side", ["short", "long"])
+def test_aligned_neutral_regime_stays_scalp(side):
+    pp, _rt, _t, label = executor.select_exit_params(_dsl_aligned(), "neutral",
+                                                     side=side)
+    assert (pp, label) == (1.0, "scalp")
+
+
+def test_aligned_without_side_fails_safe_to_scalp():
+    """A caller that never learned the new kwarg must NOT get the loosened policy."""
+    pp, rt, _t, label = executor.select_exit_params(_dsl_aligned(), "down")
+    assert (pp, rt, label) == (1.0, 0.25, "scalp")
+
+
+def test_aligned_master_switch_off_beats_scope():
+    pp, _rt, _t, label = executor.select_exit_params(_dsl_aligned(enabled=False),
+                                                     "down", side="short")
+    assert label == "scalp"
+
+
+def test_aligned_ignores_entry_class():
+    """`aligned` gates on direction, not on the late-chase tag."""
+    pp, *_ = executor.select_exit_params(_dsl_aligned(), "down",
+                                         entry_class="fresh_impulse", side="short")
+    assert pp == 3.0
+
+
+def test_aligned_call_site_passes_the_side(monkeypatch):
+    """Wiring pin: the OPEN path must hand `select_exit_params` the trade side, and
+    the ExitPolicy that reaches the DSL tracker must be the loosened one. A helper-level
+    pin cannot see this (lesson from the disarm-counterfactual / backup-SL audits)."""
+    from test_cleanup import _analysis, _exec_baseline
+    cfg_extra = {
+        "runner_entry_gate": {"allow_shorts": True},
+        "dsl_exit": {"max_loss_pct": 2.0, "max_loss_roe_pct": 30.0,
+                     "protect_pct": 1.0, "retrace_threshold": 0.25,
+                     "hard_timeout_minutes": 180.0,
+                     "regime_aware": {"enabled": True, "scope": "aligned",
+                                      "trend_ride": dict(TR)}},
+    }
+    ex, captured, _cfg = _exec_baseline(monkeypatch, cfg_extra)
+    monkeypatch.setattr("hermes_trader.agents.market_regime.detect_regime",
+                        lambda c: "down")
+    pols = []
+    monkeypatch.setattr(ex, "register_position",
+                        lambda *a, **kw: pols.append(kw.get("policy")))
+    res = ex.maybe_execute(_analysis(side="short", verdict="SHORT", confidence=0.85,
+                                     downtrend_momentum_fired=True))
+    assert res.get("executed") is True, res
+    assert pols, "no position registered — cannot inspect the policy"
+    assert pols[0].protect_pct == 3.0, pols[0]
+    assert pols[0].retrace_threshold == 0.55, pols[0]
