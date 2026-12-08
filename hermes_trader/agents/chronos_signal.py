@@ -454,15 +454,24 @@ def confidence_ratio(sig: ChronosSignal) -> float:
 
 # ── Async daemon wrapper (the entry point) ────────────────────────────────────
 def _wide_tail_suffix(signal: ChronosSignal, k: int = 6) -> str:
-    """Compact wide-knot accrual suffix: min of the first K q05-path steps /
-    max of the first K q95-path steps — exactly how the tail gates judge
-    tails, so these numbers are directly comparable with the chronos/
-    tirex/timestral WOULD-HAVE-BLOCKED reasons. Empty when no wide paths
-    (error signal, coarser grid). Log-only: nothing consumes it yet."""
-    lo, hi = signal.q05_path_pct, signal.q95_path_pct
-    if not lo or not hi or len(lo) < k or len(hi) < k:
-        return ""
-    return f" | wide_tail6(q05/q95)={min(lo[:k]):+.2f}%/{max(hi[:k]):+.2f}%"
+    """Gate-parity + wide-knot accrual suffix: min/max of the first K path
+    steps for the GATE's knots (q10/q90 — what chronos_tail_trigger actually
+    judges, so these are directly comparable with the WOULD-HAVE-BLOCKED
+    reason and the tirex line) AND, on the 21-knot grid only, the wider knots
+    (q05/q95 — the 2026-10-21 re-site accrual). The q10/q90 half was missing
+    until 2026-12-07: the suffix logged only q05/q95 while claiming to render
+    "exactly how the tail gates judge tails", but 0.05/0.95 is a WIDER band
+    than the gate's 0.10/0.90 by construction, so the logged tail could not be
+    compared against the gate's own quantity or the tirex line (the
+    tail-calibration gap). Log-only: nothing consumes it yet."""
+    parts = []
+    glo, ghi = signal.q10_path_pct, signal.q90_path_pct
+    if glo and ghi and len(glo) >= k and len(ghi) >= k:
+        parts.append(f"wide_tail6(q10/q90)={min(glo[:k]):+.2f}%/{max(ghi[:k]):+.2f}%")
+    wlo, whi = signal.q05_path_pct, signal.q95_path_pct
+    if wlo and whi and len(wlo) >= k and len(whi) >= k:
+        parts.append(f"wide_tail6(q05/q95)={min(wlo[:k]):+.2f}%/{max(whi[:k]):+.2f}%")
+    return (" | " + " ".join(parts)) if parts else ""
 
 
 def _format_signal_log(

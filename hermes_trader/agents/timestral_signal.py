@@ -492,15 +492,22 @@ def confidence_ratio(sig: TimestralSignal) -> float:
 
 # ── Log formatting ────────────────────────────────────────────────────────────
 def _wide_tail_suffix(signal: TimestralSignal, k: int = 6) -> str:
-    """Compact wide-knot accrual suffix (see chronos_signal._wide_tail_suffix
-    — identical shape by design): min of the first K q05-path steps / max of
-    the first K q95-path steps. Timestral's 0.10/0.90 knots trip ~never at
-    X=2.5; this accrues the wider knots so a re-site decision rides on live
-    data. Log-only: nothing consumes it yet."""
-    lo, hi = signal.q05_path_pct, signal.q95_path_pct
-    if not lo or not hi or len(lo) < k or len(hi) < k:
-        return ""
-    return f" | wide_tail6(q05/q95)={min(lo[:k]):+.2f}%/{max(hi[:k]):+.2f}%"
+    """Gate-parity + wide-knot accrual suffix (see chronos_signal.
+    _wide_tail_suffix — identical shape by design): min/max of the first K path
+    steps for the GATE's knots (q10/q90 — what timestral_tail_trigger judges)
+    AND the wider knots (q05/q95). Timestral's 0.10/0.90 knots trip ~never at
+    X=2.5; the q05/q95 half accrues the wider knots so a re-site decision rides
+    on live data, while the q10/q90 half (added 2026-12-07, same gap as chronos)
+    makes the gate's own quantities comparable to the WOULD-HAVE-BLOCKED reason.
+    Log-only: nothing consumes it yet."""
+    parts = []
+    glo, ghi = signal.q10_path_pct, signal.q90_path_pct
+    if glo and ghi and len(glo) >= k and len(ghi) >= k:
+        parts.append(f"wide_tail6(q10/q90)={min(glo[:k]):+.2f}%/{max(ghi[:k]):+.2f}%")
+    wlo, whi = signal.q05_path_pct, signal.q95_path_pct
+    if wlo and whi and len(wlo) >= k and len(whi) >= k:
+        parts.append(f"wide_tail6(q05/q95)={min(wlo[:k]):+.2f}%/{max(whi[:k]):+.2f}%")
+    return (" | " + " ".join(parts)) if parts else ""
 
 
 def _format_signal_log(
