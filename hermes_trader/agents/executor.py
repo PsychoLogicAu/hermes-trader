@@ -91,6 +91,14 @@ def _serialized(fn):
 # ~2.4% on median names (above the 1.2% DSL so DSL still fires first on normal exits,
 # but tight enough to cap the gap-throughs that were the asymmetry killer). Config-tunable.
 _DEFAULT_SL_ATR_MULT = 1.5
+# TP scale-out distance, in ATR(4h,14) multiples. This is the DEFAULT only: the
+# effective value is config key `tp_atr_mult` (mirroring `sl_atr_mult`), resolved per
+# entry by `_tp_atr_mult()` below. Board t_c7f30f96 (2026-12-08): at 1.0x the resting
+# TP is a median 2.94% spot move from entry, so it fires inside the first minutes of
+# essentially every winner — measured on live's own cohort it cost ~$19/2 months on the
+# unchanged policy and turned a trend-ride-style loosening from +$45.7 into -$22.
+# Absent/malformed/non-positive config value => this constant, i.e. byte-identical to
+# the pre-knob behaviour.
 TP_ATR_MULT = 1.0
 # Headroom on the maintenance-aware liquidation distance for the server-side
 # backup SL. A stop placed OUTSIDE liq can never fire — the position liquidates
@@ -223,6 +231,28 @@ def _conviction_multiplier(confidence: float, tiers: List[tuple]) -> float:
         if confidence >= threshold:
             return mult
     return tiers[-1][1]
+
+
+def _tp_atr_mult(config: Dict[str, Any]) -> float:
+    """Effective TP scale-out distance in ATR(4h,14) multiples (config `tp_atr_mult`).
+
+    Fail-safe by construction: absent, non-numeric, non-finite or non-positive values
+    return the module default (1.0). A zero/negative multiplier would rest a take-profit
+    trigger AT or THROUGH the entry price (instant fill of half the position), so it is
+    never honoured silently — the same posture as the `liq_safety_frac` guard.
+    """
+    raw = config.get("tp_atr_mult", TP_ATR_MULT)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        logger.warning(f"[executor] tp_atr_mult={raw!r} is not numeric — "
+                       f"using default {TP_ATR_MULT}x ATR")
+        return TP_ATR_MULT
+    if not math.isfinite(val) or val <= 0:
+        logger.warning(f"[executor] tp_atr_mult={val} is non-finite or non-positive — "
+                       f"using default {TP_ATR_MULT}x ATR")
+        return TP_ATR_MULT
+    return val
 
 
 def select_exit_params(dsl_config: Dict[str, Any], regime: str,
@@ -2537,6 +2567,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # OPEN row can never record a basis/width that was not actually rested — the first
     # cut recorded the DSL pct even when the knob said 'atr'.
     _sl_mult_plan = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
+    # TP scale-out distance for THIS entry, resolved ONCE and shared by the ledger
+    # snapshot and the resting trigger below, so the OPEN row can never record a
+    # multiplier that was not actually priced at the exchange (t_c7f30f96).
+    _tp_mult = _tp_atr_mult(config)
     try:
         _sl_basis_plan, _sl_pct_plan = backup_sl_planned_pct(
             config, policy, leverage, atr, entry_px, _sl_mult_plan)
@@ -2568,7 +2602,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             analysis_id=analysis.get("id"),
             perception_id=analysis.get("perception_id"),
             config_snapshot=build_open_config_snapshot(
-                _regime, _ex_label, _sl_mult, TP_ATR_MULT,
+                _regime, _ex_label, _sl_mult, _tp_mult,
                 lane=str(analysis.get("_lane_tag") or "") or None,
                 path=open_path_markers(analysis),
                 # Seat confidence for the Telegram OPENED line (t_6ebe591f):
@@ -2707,12 +2741,12 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # so we lock realized profit AND keep upside. Disable with tp_scale_fraction<=0.
     tp_scale_fraction = float(config.get("tp_scale_fraction", 0.5))
     if atr > 0 and size_in_coin > 0 and 0 < tp_scale_fraction <= 1.0:
-        tp_px_trig = entry_px + atr * TP_ATR_MULT if is_buy else entry_px - atr * TP_ATR_MULT
+        tp_px_trig = entry_px + atr * _tp_mult if is_buy else entry_px - atr * _tp_mult
         tp_size = size_in_coin * tp_scale_fraction
         tp_res = place_hl_trigger_order(is_buy, tp_size, tp_px_trig, "tp", coin)
         if tp_res.get("ok"):
             logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
-                        f"at {tp_px_trig} ({TP_ATR_MULT}x ATR)")
+                        f"at {tp_px_trig} ({_tp_mult}x ATR)")
         else:
             logger.error(f"[executor] TP scale-out FAILED for {coin}: {tp_res.get('error')}")
 

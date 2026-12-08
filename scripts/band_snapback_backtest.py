@@ -106,7 +106,7 @@ def fetch_range(coin: str, interval: str, total_bars: int,
 # Hyperliquid perp taker fee model (same as scripts/backtest.py): 2.5 bps per
 # side → 5 bps round trip, applied to the full notional.
 ROUND_TRIP_FEE_BPS = 5.0
-# executor.py hardcodes TP_ATR_MULT = 1.0 (not config-driven).
+# Fallback only: executor.py reads config `tp_atr_mult` (default 1.0) since t_c7f30f96.
 TP_ATR_MULT = 1.0
 
 
@@ -238,6 +238,7 @@ class _ReplayClock:
 def simulate_dsl_exit(coin: str, side: str, entry_i: int, entry_px: float,
                       candles: list[Candle], policy, leverage: int,
                       sl_mult: float = 1.5, tp_fraction: float = 0.5,
+                      tp_mult: float = TP_ATR_MULT,
                       stop_at: int | None = None,
                       fee_pct: float = ROUND_TRIP_FEE_BPS / 10000.0) -> dict:
     """Replay one position through the production DSL + server-side orders.
@@ -267,7 +268,7 @@ def simulate_dsl_exit(coin: str, side: str, entry_i: int, entry_px: float,
         entry_atr_pct = (atr4 / entry_px * 100) if atr4 > 0 and entry_px > 0 else 0.0
         if atr4 > 0:
             sl_px = entry_px - atr4 * sl_mult if side == "long" else entry_px + atr4 * sl_mult
-            tp_px = entry_px + atr4 * TP_ATR_MULT if side == "long" else entry_px - atr4 * TP_ATR_MULT
+            tp_px = entry_px + atr4 * tp_mult if side == "long" else entry_px - atr4 * tp_mult
         else:
             sl_px = None
             tp_px = None
@@ -379,10 +380,11 @@ def apply_dsl_exits(coin: str, candles: list[Candle], events: list[dict],
     leverage = int(cfg.get("leverage", 1) or 1)
     sl_mult = float(cfg.get("sl_atr_mult", 1.5))
     tp_frac = float(cfg.get("tp_scale_fraction", 0.5))
+    tp_mult = float(cfg.get("tp_atr_mult", TP_ATR_MULT))
     for ev in events:
         res = simulate_dsl_exit(coin, ev["side"], ev["entry_i"], ev["entry_px"],
                                 candles, policy, leverage,
-                                sl_mult=sl_mult, tp_fraction=tp_frac,
+                                sl_mult=sl_mult, tp_fraction=tp_frac, tp_mult=tp_mult,
                                 stop_at=stop_at)
         # Preserve the hold-baseline P/L and the original trigger reason
         # (ev.update(res) below overwrites pnl_pct/exit_i/exit_px/reason).
@@ -703,7 +705,7 @@ def main():
                        f"{pol.hard_timeout_minutes:g}min hard)" if time_scale != 1.0 else "")
         print(f"exit: DSL (production stack) — leverage={cfg.get('leverage', 1)}x, "
               f"sl={cfg.get('sl_atr_mult', 1.5):g}×ATR(4h), "
-              f"tp={cfg.get('tp_scale_fraction', 0.5):.0%}@{TP_ATR_MULT:g}×ATR(4h), "
+              f"tp={cfg.get('tp_scale_fraction', 0.5):.0%}@{cfg.get('tp_atr_mult', TP_ATR_MULT):g}×ATR(4h), "
               f"fees {ROUND_TRIP_FEE_BPS:g}bps rt, "
               f"dsl max_loss={pol.max_loss_pct:g}% protect={pol.protect_pct:g}% "
               f"retrace={pol.retrace_threshold:g} "

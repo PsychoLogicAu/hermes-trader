@@ -180,6 +180,7 @@ TOOLS = [
                 "equity_fraction_per_trade": {"type": "number", "description": "Fraction of equity committed as margin per trade."},
                 "max_trade_notional_usd": {"type": "number", "description": "Per-trade notional CEILING; sizing clamps to this."},
                 "tp_scale_fraction": {"type": "number", "description": "Fraction of a position auto-banked at the TP target (0=off, 0.5=half)."},
+                "tp_atr_mult": {"type": "number", "description": "HOW FAR that TP target sits: ATR(4h,14) multiples from entry (default 1.0; 2.0 = twice as far, so the banked slice no longer fires inside the first minutes of every winner). Board t_c7f30f96."},
                 # ── Concurrency / margin ─────────────────────────────────
                 "max_concurrent": {"type": "number"},
                 "max_total_notional_pct": {"type": "number", "description": "Ceiling on combined open notional as a multiple of equity."},
@@ -937,7 +938,7 @@ def handle_config(params: Dict[str, Any]) -> str:
     _DIRECT_KEYS = [
         "mode", "enable_crypto", "enable_hip3",
         "leverage", "equity_fraction_per_trade", "max_trade_notional_usd",
-        "tp_scale_fraction", "max_concurrent", "max_total_notional_pct",
+        "tp_scale_fraction", "tp_atr_mult", "max_concurrent", "max_total_notional_pct",
         "min_available_margin_pct", "daily_kill_pct_of_equity", "daily_kill_cap_usd",
         "daily_kill_flatten_mult",
         "daily_giveback_halt_pct", "daily_giveback_min_peak_usd",

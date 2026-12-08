@@ -211,6 +211,7 @@ def main():
     leverage = int(cfg.get("leverage", 1) or 1)
     sl_mult = float(cfg.get("sl_atr_mult", 1.5))
     tp_frac = float(cfg.get("tp_scale_fraction", 0.5))
+    tp_mult = float(cfg.get("tp_atr_mult", 1.0))  # executor reads this key since t_c7f30f96
 
     # Split geometry is computed AFTER the fetch (needs the actual candle
     # counts). Placeholder here, filled in below.
@@ -228,7 +229,7 @@ def main():
     hard_bars = int(math.ceil(pol.hard_timeout_minutes / bar_min))
     print(f"interval={args.interval} coins={','.join(coins)} bars={args.bars} "
           f"hold={args.hold} drift={args.drift} ma={args.ma_type}", flush=True)
-    print(f"dsl: leverage={leverage}x sl={sl_mult}xATR(4h) tp={tp_frac:.0%}@1.0x "
+    print(f"dsl: leverage={leverage}x sl={sl_mult}xATR(4h) tp={tp_frac:.0%}@{tp_mult:g}x "
           f"fees5bps stale={pol.stale_flat_timeout_minutes:g}min "
           f"hard={pol.hard_timeout_minutes:g}min (x{args.scale_timeouts:g} -> "
           f"stale={stale_bars:.1f} bars hard={hard_bars} bars)", flush=True)
