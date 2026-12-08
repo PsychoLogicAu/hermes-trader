@@ -180,7 +180,7 @@ TOOLS = [
                 "equity_fraction_per_trade": {"type": "number", "description": "Fraction of equity committed as margin per trade."},
                 "max_trade_notional_usd": {"type": "number", "description": "Per-trade notional CEILING; sizing clamps to this."},
                 "tp_scale_fraction": {"type": "number", "description": "Fraction of a position auto-banked at the TP target (0=off, 0.5=half)."},
-                "tp_atr_mult": {"type": "number", "description": "HOW FAR that TP target sits: ATR(4h,14) multiples from entry (default 1.0; 2.0 = twice as far, so the banked slice no longer fires inside the first minutes of every winner). Drives BOTH this 50% scale-out AND the full-size TP that POST /place_order rests (server.py:546) - one key, two brackets. Board t_c7f30f96."},
+                "tp_atr_mult": {"type": "number", "description": "HOW FAR that TP target sits: ATR(4h,14) multiples from entry (default 1.0; 2.0 = twice as far, so the banked slice no longer fires inside the first minutes of every winner). Executor guard: must be finite, >0 and <= 10.0, else the 1.0 default binds with a WARNING. Drives BOTH this 50% scale-out AND the full-size TP that POST /place_order rests (server.py:545-546, which reads tp_atr_mult AND sl_atr_mult with its own unguarded read) - one key, two brackets. Measured arms top out at 3.0; board t_c7f30f96."},
                 # ── Concurrency / margin ─────────────────────────────────
                 "max_concurrent": {"type": "number"},
                 "max_total_notional_pct": {"type": "number", "description": "Ceiling on combined open notional as a multiple of equity."},

@@ -97,12 +97,18 @@ _DEFAULT_SL_ATR_MULT = 1.5
 # TP is a median 2.94% spot move from entry, so it fires inside the first minutes of
 # essentially every winner — measured on live's own cohort it cost ~$19/2 months on the
 # unchanged policy and turned a trend-ride-style loosening from +$45.7 into -$22.
-# Absent/malformed/non-positive config value => this constant, i.e. byte-identical to
-# the pre-knob behaviour. ONE caveat now that it is a single knob: the key drives TWO
-# bracket shapes — here a 50% PARTIAL scale-out, and the operator endpoint
-# POST /place_order (server.py:546) already reads the same key to rest a FULL-size TP.
-# Same meaning (ATR multiple), different size, so raising it moves both; any config
-# commit must say so.
+# Absent/malformed/non-finite/non-positive/over-ceiling config value => this constant,
+# with one WARNING (independent audit deleg_0f8031a2: JSON accepts arbitrary-precision
+# int literals, so `10**400` arrives as an int and float() raises OverflowError — a
+# (TypeError, ValueError) catch let it escape AFTER the entry order was spent, measured
+# as `order placed True, opens 0, triggers []`. Hence the guard lives in
+# `_atr_mult_setting` and the value is resolved at the TOP of maybe_execute.)
+# ONE caveat now that these are single knobs: BOTH bracket knobs drive TWO bracket
+# shapes — here a 50% PARTIAL scale-out plus the exchange backup SL, and the operator
+# endpoint POST /place_order (server.py:545-546) reads the SAME `tp_atr_mult` and
+# `sl_atr_mult` keys to rest a FULL-size TP and its own SL, with its own unguarded
+# `or 1.5` / `or 1.0` read. Same meaning (ATR multiple), different size, so raising a
+# key moves both; any config commit must say so, and stay inside (0, _MAX_ATR_MULT].
 TP_ATR_MULT = 1.0
 # Headroom on the maintenance-aware liquidation distance for the server-side
 # backup SL. A stop placed OUTSIDE liq can never fire — the position liquidates
