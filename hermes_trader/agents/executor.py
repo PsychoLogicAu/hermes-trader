@@ -307,11 +307,15 @@ def select_exit_params(dsl_config: Dict[str, Any], regime: str,
       "aligned"           : DIRECTION-matched riding, regardless of which way the
                             regime points — ride a SHORT in a DOWN regime and a LONG
                             in an UP regime, stay scalp otherwise. Board t_c7f30f96
-                            (2026-12-08): the shipped up-only gate is inert on
-                            short-dominated tape — live logged `regime=up` on 47/482
-                            entries all-time and **0 in December**, so "enable
-                            regime_aware" changed nothing on the cohort that motivated
-                            it. An unrecognised scope value fails SAFE to scalp.
+                            (2026-12-09 recount of every `exit policy = ...` line in
+                            trader-logs/trader.log*, 32 files 2026-10-02..12-08):
+                            506 entries, regime **down 287 / neutral 170 / up 49**, and
+                            **all 506 logged label=scalp — trend_ride has never fired in
+                            production**. December alone: 107 entries, up=2. So the
+                            shipped up-only gate is near-inert on short-dominated tape
+                            and "enable regime_aware" changes nothing on the cohort that
+                            motivated it. An unrecognised scope value fails SAFE to
+                            scalp.
       `side` (only read by "aligned") is the trade direction; a caller that never
       passes it keeps the old behaviour (scalp) rather than guessing.
     `enabled` remains the master switch: off ⇒ scalp for everyone, scope irrelevant.
