@@ -98,7 +98,11 @@ _DEFAULT_SL_ATR_MULT = 1.5
 # essentially every winner — measured on live's own cohort it cost ~$19/2 months on the
 # unchanged policy and turned a trend-ride-style loosening from +$45.7 into -$22.
 # Absent/malformed/non-positive config value => this constant, i.e. byte-identical to
-# the pre-knob behaviour.
+# the pre-knob behaviour. ONE caveat now that it is a single knob: the key drives TWO
+# bracket shapes — here a 50% PARTIAL scale-out, and the operator endpoint
+# POST /place_order (server.py:546) already reads the same key to rest a FULL-size TP.
+# Same meaning (ATR multiple), different size, so raising it moves both; any config
+# commit must say so.
 TP_ATR_MULT = 1.0
 # Headroom on the maintenance-aware liquidation distance for the server-side
 # backup SL. A stop placed OUTSIDE liq can never fire — the position liquidates
