@@ -13,7 +13,7 @@ annotated PNG:
     with include_partial=False on history through the entry bar)
   * entry (yellow dot), exit (magenta x) with the ledger's exit reason and P/L
   * the server-side SL / TP levels the executor would have placed
-    (sl_atr_mult x ATR4h stop, 1.0x ATR4h TP scale-out — the same 4h Wilder
+    (sl_atr_mult x ATR4h stop, tp_atr_mult x ATR4h TP scale-out — the same 4h Wilder
     ATR the live executor reads, partial 4h bucket included)
 
 Usage (project venv):
@@ -66,7 +66,7 @@ EXIT_COLOR = "#e040fb"
 SL_COLOR = "#ef5350"
 TP_COLOR = "#66bb6a"
 
-# executor.py hardcodes TP_ATR_MULT = 1.0 (not config-driven).
+# Fallback only: executor.py reads config `tp_atr_mult` (default 1.0) since t_c7f30f96.
 TP_ATR_MULT = 1.0
 TP_SCALE_FRACTION = 0.5
 
@@ -130,6 +130,9 @@ def load_band_params(cfg: dict, coin: str) -> dict:
         "max_drift_pct": float(bs.get("max_drift_pct", 1.5)),
         "min_poke_atr": float(bs.get("min_poke_atr", 0.75)),
         "sl_atr_mult": float(cfg.get("sl_atr_mult", 1.5)),
+        # TP distance is config-driven since t_c7f30f96 (executor `tp_atr_mult`); the
+        # chart must draw the level the executor ACTUALLY rested, not the module default.
+        "tp_atr_mult": float(cfg.get("tp_atr_mult", TP_ATR_MULT)),
     }
 
 
@@ -337,7 +340,7 @@ def plot_trade(coin: str, side: str, op: dict, cl: dict | None,
     if tp_px:
         ax.axhline(tp_px, color=TP_COLOR, linewidth=0.9, linestyle="--",
                    xmin=e_x / max(len(xs) - 1, 1), zorder=4)
-        ax.text(_lbl_x, tp_px, f" TP {TP_SCALE_FRACTION:.0%}@{TP_ATR_MULT:g}×ATR4h @{tp_px:.6g} ",
+        ax.text(_lbl_x, tp_px, f" TP {TP_SCALE_FRACTION:.0%}@{bp['tp_atr_mult']:g}×ATR4h @{tp_px:.6g} ",
                 color=TP_COLOR, fontsize=7, va=tp_va, ha="left",
                 bbox=dict(boxstyle="round,pad=0.15", facecolor="#1b2129",
                           edgecolor=TP_COLOR))
@@ -431,7 +434,7 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
         atr4 = 0.0
     sign = 1 if side == "long" else -1
     sl_px = (float(op["entry_px"]) - sign * bp["sl_atr_mult"] * atr4) if atr4 > 0 else None
-    tp_px = (float(op["entry_px"]) + sign * TP_ATR_MULT * atr4) if atr4 > 0 else None
+    tp_px = (float(op["entry_px"]) + sign * bp["tp_atr_mult"] * atr4) if atr4 > 0 else None
 
     e_dt = datetime.fromtimestamp(entry_ms / 1000.0, tz=timezone.utc)
     name = f"{coin}_{e_dt:%Y%m%d_%H%M}_{side}.png"
