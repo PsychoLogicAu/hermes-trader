@@ -27,8 +27,30 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hermes_trader.agents import hyperfeed, market_regime  # noqa: E402
 from hermes_trader.agents import risk_gates  # noqa: E402
 from hermes_trader.agents.risk_gates import GateContext  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stub_market_io(monkeypatch):
+    """Pin the regime/funding reads `market_regime_gate` performs inside
+    `eval_all_gates` (house pattern: test_counter_trend_hard_bar.py::_stub).
+
+    Without this the test inherits LIVE market state: the funding-regime
+    overlay floors the counter-regime bar at max(counter_regime_min_conf, 0.85)
+    whenever the live crypto funding regime is crowded, so this module was
+    green only on days the tape was not SHORT_CROWDED. Measured red 2026-12-08
+    (board t_d3572fad): live crypto funding = SHORT_CROWDED, so the untagged
+    conf-0.70 control died in market_regime ('need conf >= 0.85 ... funding=
+    SHORT_CROWDED') long before the abstention assertion could speak. The gate
+    is correct; the fixture was reading the market.
+    """
+    monkeypatch.setattr(market_regime, "detect_regime", lambda c: "neutral")
+    monkeypatch.setattr(market_regime, "classify_asset", lambda c: "crypto")
+    monkeypatch.setattr(hyperfeed, "market_get_funding_regime",
+                        lambda: {"regime": "NEUTRAL",
+                                 "regimes_by_class": {"crypto": "NEUTRAL"}})
 
 
 @pytest.fixture(autouse=True)

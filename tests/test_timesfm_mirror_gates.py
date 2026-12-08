@@ -32,8 +32,12 @@ These tests pin:
       ``shadow_would_block`` is set (driven end-to-end through
       ``maybe_execute`` with a stubbed TimesFM warm-cache read).
 
-Hermetic: GateContext is constructed directly; the only I/O is the stubbed
-``get_timesfm_signal_sync`` in (g). No live LLM / model / network.
+Hermetic: GateContext is constructed directly, and the autouse
+``_stub_market_io`` pins the ``detect_regime`` / ``market_get_funding_regime``
+reads that ``market_regime_gate`` performs inside ``eval_all_gates`` (unpinned,
+those return LIVE market state and the fixture goes red on any day the crypto
+funding regime is crowded — board t_d3572fad). The only other I/O is the
+stubbed ``get_timesfm_signal_sync`` in (g). No live LLM / model / network.
 """
 from __future__ import annotations
 
@@ -46,12 +50,37 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hermes_trader.agents import hyperfeed, market_regime  # noqa: E402
 from hermes_trader.agents.risk_gates import (  # noqa: E402
     GateContext,
     eval_all_gates,
     timesfm_mismatch_gate,
     timesfm_tail_trigger_gate,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_market_io(monkeypatch):
+    """Pin the regime/funding reads that `eval_all_gates` performs inside
+    `market_regime_gate` (house pattern: test_counter_trend_hard_bar.py::_stub).
+
+    The end-to-end test at the bottom of this file routes through
+    `eval_all_gates`, which is NOT a pure GateContext call: market_regime_gate
+    reads `detect_regime`, `classify_asset` and `market_get_funding_regime`.
+    Un-stubbed, those return LIVE market state, and the funding overlay floors
+    the counter-regime bar at max(counter_regime_min_conf, 0.85) whatever the
+    cfg says — so the untagged conf-0.70 control was clear only on days the
+    crypto funding regime was not crowded. Measured red 2026-12-08 (board
+    t_d3572fad, live crypto funding SHORT_CROWDED): the control died with
+    `[gate][COUNTER-TREND-BLOCK] ... funding SHORT_CROWDED bar 0.85`. The gate
+    is behaving as documented; the fixture was reading the market.
+    """
+    monkeypatch.setattr(market_regime, "detect_regime", lambda c: "neutral")
+    monkeypatch.setattr(market_regime, "classify_asset", lambda c: "crypto")
+    monkeypatch.setattr(hyperfeed, "market_get_funding_regime",
+                        lambda: {"regime": "NEUTRAL",
+                                 "regimes_by_class": {"crypto": "NEUTRAL"}})
+
 
 # Code defaults (the shipped config — the .agent-config.json keys are
 # deliberately ABSENT; an empty/{} cfg must reproduce exactly these).
