@@ -236,6 +236,17 @@ try:
         preload_model(float(os.environ.get('HERMES_CHRONOS_PRELOAD_TIMEOUT_S', '60')))
 except Exception as e:
     logger.warning(f"[startup] chronos preload skipped (lazy fallback): {e}")
+# Chronos-3 shadow signal (version-tagged 3.x model, logged only). Same bounded
+# preload off the first-scan path; skipped unless chronos3_signal is enabled.
+# The 3.x checkpoint is a different load from Chronos-2, so it gets its own env
+# timeout and its own lazy fallback — enabling it does not change the chronos-2
+# signal's config or cache.
+try:
+    if startup_agent_config.get("chronos3_signal", {}).get("enabled", False):
+        from hermes_trader.agents.chronos3_signal import preload_model as _c3_preload
+        _c3_preload(float(os.environ.get('HERMES_CHRONOS3_PRELOAD_TIMEOUT_S', '120')))
+except Exception as e:
+    logger.warning(f"[startup] chronos3 preload skipped (lazy fallback): {e}")
 # TimesFM-3 shadow model (side-by-side with Chronos, logged only). Same
 # bounded preload; longer default timeout because the 330M fp32 checkpoint
 # (~1.3GB) takes noticeably longer to init than chronos on CPU, and the
@@ -1048,7 +1059,12 @@ def _process_coin_run(perception, ctx):
                        "chronos_median": routed.get("chronos_median_pct"),
                        "chronos_aligned_if_long": routed.get("chronos_aligned_if_long"),
                        "chronos_aligned_if_short": routed.get("chronos_aligned_if_short"),
-                       "chronos_error": routed.get("chronos_error")})
+                       "chronos_error": routed.get("chronos_error"),
+                       "chronos3_median": routed.get("chronos3_median_pct"),
+                       "chronos3_aligned_if_long": routed.get("chronos3_aligned_if_long"),
+                       "chronos3_aligned_if_short": routed.get("chronos3_aligned_if_short"),
+                       "chronos3_tail_pct": routed.get("chronos3_tail_pct"),
+                       "chronos3_error": routed.get("chronos3_error")})
         elif action == "unknown":
             log_event({"event": "error", "coin": coin,
                        "error": f"unhandled verdict {routed['verdict']!r}"})

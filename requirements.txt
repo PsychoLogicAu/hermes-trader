@@ -1,5 +1,9 @@
-# Time-series forecasting (Chronos-2 shadow signal)
-chronos-forecasting>=2.0,<3
+# Time-series forecasting (Chronos-2 and Chronos-3 shadow signals)
+# 3.0.0 is the first release exposing the Chronos3Pipeline API used by the
+# chronos3_signal module; pin the major so a future 4.x can't silently change
+# ForecastOutput shapes. Chronos2Pipeline stays available in 3.x for the existing
+# chronos_signal, so one package serves both forecasters.
+chronos-forecasting>=3.0.0,<4
 
 # Time-series forecasting (TimesFM-3 shadow signal, side-by-side with Chronos).
 # 3.0.0 is the first release exposing the timesfm3 PyTorch API; pin major so a

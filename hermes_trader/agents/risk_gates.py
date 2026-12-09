@@ -55,6 +55,13 @@ class GateContext:
         chronos_spread_pct: Optional[float] = None,
         chronos_q10_path_pct: Optional[List[float]] = None,
         chronos_q90_path_pct: Optional[List[float]] = None,
+        # Chronos-3 fields (version-tagged so the two forecasters stay distinct).
+        # Same shape as the Chronos-2 fields above; defaults None = byte-identical
+        # for every construction site that predates the Chronos-3 signal.
+        chronos3_median_pct: Optional[float] = None,
+        chronos3_spread_pct: Optional[float] = None,
+        chronos3_q10_path_pct: Optional[List[float]] = None,
+        chronos3_q90_path_pct: Optional[List[float]] = None,
         timesfm_q10_path_pct: Optional[List[float]] = None,
         timesfm_q90_path_pct: Optional[List[float]] = None,
         timesfm_median_pct: Optional[float] = None,
@@ -160,6 +167,16 @@ class GateContext:
         # tail > path-mean > endpoint for loss avoidance).
         self.chronos_q10_path_pct = chronos_q10_path_pct
         self.chronos_q90_path_pct = chronos_q90_path_pct
+        # Chronos-3 per-step quantile paths, % vs last close (same warm sync
+        # pattern; None on error/disabled). Fed to
+        # chronos3_tail_trigger_gate — a separate shadow accrual mirror so
+        # the 3.x model's adverse tail is scored against the chronos-2 gate
+        # and tirex on the SAME entries. Version-tagged fields never alias the
+        # Chronos-2 ones.
+        self.chronos3_median_pct = chronos3_median_pct
+        self.chronos3_spread_pct = chronos3_spread_pct
+        self.chronos3_q10_path_pct = chronos3_q10_path_pct
+        self.chronos3_q90_path_pct = chronos3_q90_path_pct
         # TimesFM-3 per-step quantile paths, % vs last close (gate-side warm
         # sync read, same pattern as the chronos paths above; None on error
         # signals). Fed to forecast_agreement_veto_gate — the AND-agreement
@@ -2101,6 +2118,69 @@ def chronos_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gat
     return {"pass": False, "reason": reason}
 
 
+def chronos3_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
+    """Chronos-3 tail-trigger conviction gate (SHADOW by default).
+
+    Version-tagged mirror of ``chronos_tail_trigger_gate`` on the Chronos-3
+    forecast path. Same shape rule: the ADVERSE quantile (q10 for longs,
+    q90 for shorts) breaching `-min_adv_path_pct` at ANY of the first
+    `window_steps` 5m steps vetoes unless the entry clears the elevated-conviction
+    bar (conf >= min_conf OR composite >= min_composite).
+
+    Why a separate gate rather than folding into chronos-2: the 3.x model is
+    a different forecaster with its own quantile calibration (103 model
+    quantiles vs the 2.x set), so its adverse tail must accrue as its own
+    would-block stream — the log line and result key are version-numbered
+    (`chronos3_tail_trigger` / `[chronos-3]`) and never alias the chronos-2
+    gate. This is accrual-only until the operator promotes it; the threshold
+    defaults to the chronos-2 X=3.0 shape so the two lines are comparable on
+    the same executed entries, not because 3.0 is calibrated for the 3.x
+    model.
+
+    SHADOW MODE: with `shadow_mode` true (default) the gate structurally
+    returns pass=True and carries a `shadow_would_block` marker plus
+    `tail_pct` / `window_steps` join vars; it cannot alter execution until
+    shadow_mode is flipped in .agent-config.json.
+
+    Fail-safes (no-opinion pass): disabled; no warm cached signal; paths
+    missing/short (cold cache, model down, error signal); tail not breached.
+    A data gap can never block.
+    """
+    cfg = gate_cfg or {}
+    if not bool(cfg.get("enabled", False)):
+        return {"pass": True}
+    k = int(cfg.get("window_steps", 6) or 6)
+    x = float(cfg.get("min_adv_path_pct", 3.0) or 3.0)
+    if k <= 0 or x <= 0:
+        return {"pass": True}
+    path = (ctx.chronos3_q10_path_pct if ctx.trade_side == "long"
+            else ctx.chronos3_q90_path_pct)
+    if not path or len(path) < k:
+        return {"pass": True}
+    window = path[:k]
+    tail = min(window) if ctx.trade_side == "long" else max(window)
+    breached = tail <= -x if ctx.trade_side == "long" else tail >= x
+    if not breached:
+        return {"pass": True}
+    min_conf = float(cfg.get("min_conf", 0.90) or 0.90)
+    min_composite = float(cfg.get("min_composite", 60.0) or 60.0)
+    comp_escape_open = _tail_composite_escape_allowed(ctx, cfg)
+    if ctx.confidence >= min_conf or (
+            comp_escape_open and ctx.composite_score >= min_composite):
+        return {"pass": True}
+    reason = (f"chronos3_tail_trigger ({ctx.trade_side} entry, adverse q-path "
+              f"{'min' if ctx.trade_side == 'long' else 'max'} of first {k} steps "
+              f"= {tail:+.2f}% beyond {x:.1f}%; conf {ctx.confidence:.2f} < "
+              f"{min_conf:.2f}, composite {ctx.composite_score:.1f} < "
+              f"{min_composite:.0f})")
+    if not comp_escape_open:
+        reason += "; composite escape closed on fresh-impulse class"
+    if bool(cfg.get("shadow_mode", True)):
+        return {"pass": True, "reason": reason, "shadow_would_block": True,
+                "tail_pct": tail, "window_steps": k}
+    return {"pass": False, "reason": reason}
+
+
 def tirex_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
     """TiRex tail-trigger conviction gate (shadow-capable; same shape as
     ``chronos_tail_trigger_gate``).
@@ -3695,6 +3775,13 @@ def eval_all_gates(
     # is flipped. Passes when the warm cache has no per-step paths.
     results["chronos_tail_trigger"] = chronos_tail_trigger_gate(
         ctx, effective_config.get("chronos_tail_trigger_gate") or {})
+    # Chronos-3 version-tagged tail mirror (separate signal, separate gate). Same
+    # shape rule and escape bar as chronos_tail_trigger, but reads the
+    # chronos3_q10/q90 paths. SHADOW by default; accrues against the chronos-2
+    # and tirex lines on the SAME executed entries. Never aliases the chronos-2
+    # gate result.
+    results["chronos3_tail_trigger"] = chronos3_tail_trigger_gate(
+        ctx, effective_config.get("chronos3_tail_trigger_gate") or {})
     # Log-only comparator (plan D4): path-tail vs band-width veto agreement.
     # Structurally cannot block; disabled unless tail_spread_comparator.enabled.
     results["tail_spread_cmp"] = tail_spread_comparator(

@@ -31,6 +31,9 @@ from hermes_trader.agents.chronos_signal import (
     get_chronos_signal_sync,
     resolve_min_conf_ratio as _chronos_resolve_min_conf_ratio,
 )
+from hermes_trader.agents.chronos3_signal import (
+    get_chronos3_signal_sync,
+)
 from hermes_trader.agents.dsl_exit import (
     ExitPolicy,
     RetraceTier,
@@ -385,6 +388,59 @@ def _attach_chronos_to_result(result: Dict[str, Any], coin: str, side: str) -> N
         result["chronos_median_pct"] = None
         result["chronos_aligned"] = None
         result["chronos_error"] = str(e)
+
+
+def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+    """Attach compact Chronos-3 shadow fields to a trade result dict.
+
+    Version-tagged alongside the Chronos-2 fields so directional performance
+    and the tail mirror are comparable on the same logged entry. Never gates,
+    never sizes; wrapped in try/except so it never breaks the trade path.
+    Output shape:
+      chronos3_median_pct: float | null
+      chronos3_aligned: bool | null (median agrees with side)
+      chronos3_aligned_if_long / chronos3_aligned_if_short: bool | null
+      chronos3_tail_pct: float | null (adverse q-path tail over window_steps)
+      chronos3_error: str | null
+    """
+    try:
+        sig = get_chronos3_signal_sync(coin, side)
+        result["chronos3_median_pct"] = (
+            round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
+        )
+        if sig.median_pct is not None:
+            result["chronos3_aligned"] = (
+                (side == "long" and sig.median_pct > 0)
+                or (side == "short" and sig.median_pct < 0)
+            )
+            result["chronos3_aligned_if_long"] = sig.median_pct > 0
+            result["chronos3_aligned_if_short"] = sig.median_pct < 0
+        else:
+            result["chronos3_aligned"] = None
+            result["chronos3_aligned_if_long"] = None
+            result["chronos3_aligned_if_short"] = None
+        _tcfg = None
+        try:
+            from hermes_trader.agents.config import get_config as _get_cfg
+            _tcfg = (_get_cfg().get("chronos3_tail_trigger_gate") or {})
+        except Exception:
+            _tcfg = {}
+        _k = int((_tcfg or {}).get("window_steps", 6) or 6)
+        _tpath = (sig.q10_path_pct if side == "long" else sig.q90_path_pct) or None
+        if _tpath and len(_tpath) >= _k:
+            _tw = _tpath[:_k]
+            _tail = min(_tw) if side == "long" else max(_tw)
+            result["chronos3_tail_pct"] = round(_tail * 10) / 10
+        else:
+            result["chronos3_tail_pct"] = None
+        result["chronos3_error"] = sig.error
+    except Exception as e:
+        result["chronos3_median_pct"] = None
+        result["chronos3_aligned"] = None
+        result["chronos3_aligned_if_long"] = None
+        result["chronos3_aligned_if_short"] = None
+        result["chronos3_tail_pct"] = None
+        result["chronos3_error"] = str(e)
 
 
 def _attach_timesfm_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
@@ -1276,6 +1332,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 "analysis_id": analysis["id"], "reason": runner_block,
             }
             _attach_chronos_to_result(result, coin, side)
+            _attach_chronos3_to_result(result, coin, side)
             _attach_timesfm_to_result(result, coin, side)
             _attach_tirex_to_result(result, coin, side)
             _attach_tirex2_to_result(result, coin, side)
@@ -1296,6 +1353,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "analysis_id": analysis["id"], "reason": dv_block,
         }
         _attach_chronos_to_result(result, coin, side)
+        _attach_chronos3_to_result(result, coin, side)
         _attach_timesfm_to_result(result, coin, side)
         _attach_tirex_to_result(result, coin, side)
         _attach_tirex2_to_result(result, coin, side)
@@ -1874,6 +1932,22 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             _tms_q90p = _tmssig.q90_path_pct if _tmssig else None
         except Exception as _tme:
             logger.debug(f"[executor] timestral gate-side read failed for {analysis['coin']}: {_tme}")
+    # Gate-side Chronos-3 read for chronos3_tail_trigger_gate: same warm sync
+    # pattern (shares the 300s per-coin cache with the loop fire + trade-result
+    # attach, so steady state is a dict read). Version-tagged paths only; error/
+    # disabled -> None -> the gate has no opinion and passes. Guarded on the
+    # passed config's chronos3_signal.enabled (fail-closed: a config without the
+    # key never pays the fetch).
+    _chronos3_med = _chronos3_spread = _chronos3_q10p = _chronos3_q90p = None
+    if (config.get("chronos3_signal") or {}).get("enabled", False):
+        try:
+            _c3sig = get_chronos3_signal_sync(analysis["coin"], trade_side)
+            _chronos3_med = _c3sig.median_pct if _c3sig else None
+            _chronos3_spread = _c3sig.spread_pct if _c3sig else None
+            _chronos3_q10p = _c3sig.q10_path_pct if _c3sig else None
+            _chronos3_q90p = _c3sig.q90_path_pct if _c3sig else None
+        except Exception as _c3e:
+            logger.debug(f"[executor] chronos3 gate-side read failed for {analysis['coin']}: {_c3e}")
     # A/B duelist verdict at entry (research.py's `duelist_at_entry` snapshot):
     # LONG / SHORT / PASS, or None when the duelist is disabled /
     # failed. Fed to duelist_veto_gate — the opposite-side
@@ -1927,6 +2001,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         tirex_q90_path_pct=_tirex_q90p,
         timestral_q10_path_pct=_tms_q10p,
         timestral_q90_path_pct=_tms_q90p,
+        chronos3_median_pct=_chronos3_med,
+        chronos3_spread_pct=_chronos3_spread,
+        chronos3_q10_path_pct=_chronos3_q10p,
+        chronos3_q90_path_pct=_chronos3_q90p,
         duelist_verdict=_duelist_verdict,
         duelist_confidence=_duelist_conf,
         # Which SEAT answered — `duelist_at_entry.model`, i.e. the model in the
@@ -1995,6 +2073,19 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             f"{analysis['coin']} {trade_side.upper()} "
             f"(conf {analysis['confidence']:.2f}, composite "
             f"{analysis.get('composite_score', 0):.1f}): {_ct.get('reason')} — "
+            f"NOT blocking (shadow mode)")
+    # Chronos-3 tail-trigger shadow accrual: version-tagged mirror on the 3.x
+    # adverse q-path. Same would-block pattern; logs loudly so the 3.x model's
+    # tail calls accrue against the chronos-2 and tirex lines on the SAME entries
+    # (grep "chronos3_tail_trigger"). Shadow while shadow_mode is true; can block
+    # only if the operator flips it.
+    _ct3 = gate_output["results"].get("chronos3_tail_trigger") or {}
+    if _ct3.get("shadow_would_block"):
+        logger.warning(
+            f"[gate][SHADOW] chronos3_tail_trigger WOULD HAVE BLOCKED "
+            f"{analysis['coin']} {trade_side.upper()} "
+            f"(conf {analysis['confidence']:.2f}, composite "
+            f"{analysis.get('composite_score', 0):.1f}): {_ct3.get('reason')} — "
             f"NOT blocking (shadow mode)")
     # TiRex tail-trigger mirror accrual (2026-09-17): same would-block line on
     # the tirex adverse q-path so the chronos-vs-tirex either/or settles on
@@ -2393,6 +2484,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "gate_results": gate_output["results"],
         }
         _attach_chronos_to_result(result, coin, side)
+        _attach_chronos3_to_result(result, coin, side)
         _attach_timesfm_to_result(result, coin, side)
         _attach_tirex_to_result(result, coin, side)
         _attach_tirex2_to_result(result, coin, side)
@@ -2410,6 +2502,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "size_usd": trade_notional,
         }
         _attach_chronos_to_result(_res, coin, _side)
+        _attach_chronos3_to_result(_res, coin, _side)
         _attach_timesfm_to_result(_res, coin, _side)
         _attach_tirex_to_result(_res, coin, _side)
         _attach_tirex2_to_result(_res, coin, _side)
@@ -2754,6 +2847,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         "sl_stop_pct": round(float(sl_info.get("sl_pct") or 0.0), 4),
     }
     _attach_chronos_to_result(result, coin, trade_side)
+    _attach_chronos3_to_result(result, coin, trade_side)
     _attach_timesfm_to_result(result, coin, trade_side)
     _attach_tirex_to_result(result, coin, trade_side)
     _attach_tirex2_to_result(result, coin, trade_side)
@@ -3188,6 +3282,10 @@ def route_verdict(analysis: Dict[str, Any], *, execute_fn=None, close_fn=None) -
                 "chronos_aligned_if_short": None,
                 "chronos_error": str(e),
             }
+        # Chronos-3 shadow read, same PASS shape (version-tagged 3.x signal).
+        # Separate attach so a chronos-3 outage can never blank the chronos-2
+        # fields above. Disabled => error field only.
+        _attach_chronos3_to_result(_res, coin or "unknown", "long")
         # TimesFM-3 shadow read, same PASS shape (direction-agnostic: one
         # median + both-side alignment flags — two calls would return
         # identical medians). Separate try/except so a timesfm outage can
