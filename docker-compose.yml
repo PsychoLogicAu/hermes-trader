@@ -35,6 +35,10 @@ services:
       # Persistent HF model cache so Chronos-2 loads from disk (no re-download
       # on rebuild/restart). Seeded from the container on first use.
       - ./hf-cache:/home/trader/.cache/huggingface:rw
+      # CUDA toolkit include/lib for flashrnn (tirex2) when the container gets
+      # GPU access. torch's CUDA wheel ships kernels but not CUDA_HOME; without
+      # this, tirex2 forecast fails 'CUDA_HOME environment variable is not set'.
+      - /usr/local/cuda:/usr/local/cuda:ro
       # Persistent agent state: memory / DSL exit ratchets / positions snapshot.
       # Must be a DIRECTORY volume, not a single-file mount: the code persists
       # via os.replace(), which fails over a file bind-mount (EBUSY). The
@@ -87,9 +91,19 @@ services:
       - HERMES_MARKETD_URL=http://marketd:8300
       - HERMES_MARKETD_TIMEOUT_S=60
       - TORCHDYNAMO_DISABLE=1
+      - CUDA_HOME=/usr/local/cuda
     networks:
       - llama-net
     restart: unless-stopped
+    # GPU reservation for Chronos-3 CUDA signal (owner correction 2026-12-10).
+    # Shares the 4060 Ti with the primary LLM seat; Chronos-3 weights ~0.9 GB.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
 
   # systemone PRIMARY seat (2026-10-13): llama.cpp MASTER serving
   # ggml-org/vllm-d3-nano-GGUF Q8_0 via POST /v1/systemone. lemonade's
