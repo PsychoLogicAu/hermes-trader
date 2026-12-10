@@ -48,6 +48,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -69,6 +70,33 @@ _chronos3_config_cache: Dict[str, Any] = {}
 _chronos3_model_init_error: Optional[str] = None
 
 
+def _as_enabled(raw: Any, default: bool = False) -> bool:
+    """Strict config toggle: explicit false/true parsed; malformed -> disabled."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        m = raw.strip().lower()
+        if m in ("true", "1", "yes", "on"):
+            return True
+        if m in ("false", "0", "no", "off"):
+            return False
+        return default
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return default
+
+
+def _cfg_int(raw: Any, default: int, minimum: int = 1) -> int:
+    """Strict config integer: malformed or too small falls back to default."""
+    try:
+        v = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if v >= minimum else default
+
+
 def _get_chronos3_config() -> Dict[str, Any]:
     """Read chronos config from `.agent-config.json` with sensible defaults."""
     global _chronos3_config_cache
@@ -88,7 +116,7 @@ def _get_chronos3_pipeline() -> Any:
     disabled or if loading fails."""
     global _chronos3_pipeline, _chronos3_loaded_at, _chronos3_model_init_error
     cfg = _get_chronos3_config()
-    if not cfg.get("enabled", False):
+    if not _as_enabled(cfg.get("enabled", False)):
         return None
 
     with _chronos3_lock:
@@ -240,8 +268,8 @@ def _forecast_from_candles(
             inference_ms=0, error="no candles"
         )
 
-    context_length = int(cfg.get("context_length", 100))
-    horizon = int(cfg.get("forecast_horizon", 48))
+    context_length = _cfg_int(cfg.get("context_length", 100), 100)
+    horizon = _cfg_int(cfg.get("forecast_horizon", 48), 48)
 
     # Use only as many candles as context_length allows
     context = candles[-context_length:] if len(candles) > context_length else candles
@@ -306,6 +334,17 @@ def _forecast_from_candles(
         q95_path_pct = ([float(v) for v in
                          ((f[0, _wh, :] - last_close) / last_close * 100).tolist()]
                         if _wide_ok else None)
+        if not all(math.isfinite(v) for v in
+                [median, q_low, q_high] + q10_path_pct + q90_path_pct
+                + (q05_path_pct or []) + (q95_path_pct or [])):
+            return Chronos3Signal(
+                coin=coin, side=side, context_last=last_close,
+                median=None, q_low=None, q_high=None,
+                median_pct=None, spread_pct=None,
+                horizon=horizon,
+                model_id=cfg.get("model_id", "amazon/chronos-3-base"),
+                inference_ms=inference_ms, error="non-finite forecast",
+            )
     except torch.cuda.OutOfMemoryError as e:
         return Chronos3Signal(
             coin=coin, side=side, context_last=last_close,
@@ -351,7 +390,7 @@ def _forecast_from_candles(
 def _compute_chronos3_signal(coin: str, side: str, cfg: Dict[str, Any]) -> Chronos3Signal:
     """Candle fetch + forecast for one coin. Runs on a dedicated thread (see
     _fetch_chronos3_signal); errors are captured there, not raised to the caller."""
-    context_length = int(cfg.get("context_length", 100))
+    context_length = _cfg_int(cfg.get("context_length", 100), 100)
     # Fetch on the interval used by perception scan (5m by default).
     # Chronos works best with enough bars; we pull context_length candles.
     candles = fetch_hl_candles(coin, "5m", context_length)
@@ -360,7 +399,7 @@ def _compute_chronos3_signal(coin: str, side: str, cfg: Dict[str, Any]) -> Chron
 
 def _fetch_chronos3_signal(coin: str, side: str) -> Chronos3Signal:
     cfg = _get_chronos3_config()
-    if not cfg.get("enabled", False):
+    if not _as_enabled(cfg.get("enabled", False)):
         return Chronos3Signal(
             coin=coin, side=side, context_last=0.0,
             median=None, q_low=None, q_high=None,
@@ -549,7 +588,7 @@ def get_chronos3_signal_async(coin: str, side: str) -> None:
 
     def _worker():
         try:
-            if not cfg.get("enabled", False):
+            if not _as_enabled(cfg.get("enabled", False)):
                 logger.debug(f"[chronos-3] {coin}: signal disabled")
                 return
 
@@ -568,7 +607,7 @@ def peek_chronos3(coin: str) -> Optional[Chronos3Signal]:
     the prompt simply omits the block."""
     try:
         cfg = _get_chronos3_config()
-        if not cfg.get("enabled", False):
+        if not _as_enabled(cfg.get("enabled", False)):
             return None
         return _cache_get(coin, float(cfg.get("cache_ttl_seconds", 300)))
     except Exception as e:

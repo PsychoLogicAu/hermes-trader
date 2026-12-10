@@ -365,6 +365,7 @@ def test_executor_shadow_log_line_is_version_tagged():
     ).read_text()
     assert "get_chronos3_signal_sync" in executor
     assert "_chronos3_q10p" in executor
+    assert "[gate][SHADOW] [chronos-3] chronos3_tail_trigger" in executor
     assert "chronos3_signal" in executor
     assert "_format_chronos3_signal_log" in signal
     assert "[chronos-3]" in signal
@@ -383,3 +384,71 @@ def test_shipped_chronos3_gate_config_is_enabled_shadow_by_default():
     assert block.get("window_steps") == 5
     assert block.get("min_adv_path_pct") == 3.0
     assert block.get("min_conf") == 0.72
+
+
+def test_malformed_gate_numeric_fails_open():
+    cfg = dict(TAIL_CFG)
+    cfg["shadow_mode"] = False
+    cfg["window_steps"] = "junk"
+    ctx = _ctx(
+        confidence=0.65,
+        chronos3_q10_path_pct=[-0.5, -2.2, -3.1, -2.8, -1.8, -0.8],
+        chronos3_q90_path_pct=[0.4, 1.0, 1.2, 0.9, 0.6, 0.3],
+    )
+    result = risk_gates.chronos3_tail_trigger_gate(ctx, cfg)
+    assert result["pass"] is True
+    assert "shadow_would_block" not in result
+
+
+def test_malformed_gate_threshold_fails_open():
+    cfg = dict(TAIL_CFG)
+    cfg["shadow_mode"] = False
+    cfg["min_adv_path_pct"] = "junk"
+    ctx = _ctx(
+        confidence=0.65,
+        chronos3_q10_path_pct=[-0.5, -2.2, -3.1, -2.8, -1.8, -0.8],
+        chronos3_q90_path_pct=[0.4, 1.0, 1.2, 0.9, 0.6, 0.3],
+    )
+    result = risk_gates.chronos3_tail_trigger_gate(ctx, cfg)
+    assert result["pass"] is True
+    assert "shadow_would_block" not in result
+
+
+def test_string_false_enabled_does_not_arm_gate():
+    cfg = dict(TAIL_CFG)
+    cfg["enabled"] = "false"
+    cfg["shadow_mode"] = False
+    ctx = _ctx(
+        confidence=0.65,
+        chronos3_q10_path_pct=[-0.5, -2.2, -3.1, -2.8, -1.8, -0.8],
+        chronos3_q90_path_pct=[0.4, 1.0, 1.2, 0.9, 0.6, 0.3],
+    )
+    result = risk_gates.chronos3_tail_trigger_gate(ctx, cfg)
+    assert result["pass"] is True
+    assert result.get("reason") is None
+
+
+def test_string_false_shadow_mode_is_live_not_shadow():
+    cfg = dict(TAIL_CFG)
+    cfg["shadow_mode"] = "false"
+    ctx = _ctx(
+        confidence=0.65,
+        chronos3_q10_path_pct=[-0.5, -2.2, -3.1, -2.8, -1.8, -0.8],
+        chronos3_q90_path_pct=[0.4, 1.0, 1.2, 0.9, 0.6, 0.3],
+    )
+    result = risk_gates.chronos3_tail_trigger_gate(ctx, cfg)
+    assert result["pass"] is False
+    assert "shadow_would_block" not in result
+
+
+def test_nan_gate_path_fails_open():
+    cfg = dict(TAIL_CFG)
+    cfg["shadow_mode"] = False
+    ctx = _ctx(
+        confidence=0.65,
+        chronos3_q10_path_pct=[float("nan"), -3.0, -4.0, -4.0, -3.0, -2.0],
+        chronos3_q90_path_pct=[float("nan"), 3.0, 4.0, 4.0, 3.0, 2.0],
+    )
+    result = risk_gates.chronos3_tail_trigger_gate(ctx, cfg)
+    assert result["pass"] is True
+    assert "shadow_would_block" not in result

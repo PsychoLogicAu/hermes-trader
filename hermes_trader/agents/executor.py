@@ -33,6 +33,8 @@ from hermes_trader.agents.chronos_signal import (
 )
 from hermes_trader.agents.chronos3_signal import (
     get_chronos3_signal_sync,
+    _as_enabled,
+    _cfg_int,
 )
 from hermes_trader.agents.dsl_exit import (
     ExitPolicy,
@@ -390,7 +392,8 @@ def _attach_chronos_to_result(result: Dict[str, Any], coin: str, side: str) -> N
         result["chronos_error"] = str(e)
 
 
-def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str,
+                             config: Optional[Dict[str, Any]] = None) -> None:
     """Attach compact Chronos-3 shadow fields to a trade result dict.
 
     Version-tagged alongside the Chronos-2 fields so directional performance
@@ -419,13 +422,15 @@ def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str) -> 
             result["chronos3_aligned"] = None
             result["chronos3_aligned_if_long"] = None
             result["chronos3_aligned_if_short"] = None
-        _tcfg = None
-        try:
-            from hermes_trader.agents.config import get_config as _get_cfg
-            _tcfg = (_get_cfg().get("chronos3_tail_trigger_gate") or {})
-        except Exception:
-            _tcfg = {}
-        _k = int((_tcfg or {}).get("window_steps", 6) or 6)
+        if config is not None:
+            _tcfg = config.get("chronos3_tail_trigger_gate") or {}
+        else:
+            try:
+                from hermes_trader.agents.config import get_config as _get_cfg
+                _tcfg = (_get_cfg().get("chronos3_tail_trigger_gate") or {})
+            except Exception:
+                _tcfg = {}
+        _k = _cfg_int((_tcfg or {}).get("window_steps", 6), 6)
         _tpath = (sig.q10_path_pct if side == "long" else sig.q90_path_pct) or None
         if _tpath and len(_tpath) >= _k:
             _tw = _tpath[:_k]
@@ -1332,7 +1337,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 "analysis_id": analysis["id"], "reason": runner_block,
             }
             _attach_chronos_to_result(result, coin, side)
-            _attach_chronos3_to_result(result, coin, side)
+            _attach_chronos3_to_result(result, coin, side, config)
             _attach_timesfm_to_result(result, coin, side)
             _attach_tirex_to_result(result, coin, side)
             _attach_tirex2_to_result(result, coin, side)
@@ -1353,7 +1358,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "analysis_id": analysis["id"], "reason": dv_block,
         }
         _attach_chronos_to_result(result, coin, side)
-        _attach_chronos3_to_result(result, coin, side)
+        _attach_chronos3_to_result(result, coin, side, config)
         _attach_timesfm_to_result(result, coin, side)
         _attach_tirex_to_result(result, coin, side)
         _attach_tirex2_to_result(result, coin, side)
@@ -1939,7 +1944,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # passed config's chronos3_signal.enabled (fail-closed: a config without the
     # key never pays the fetch).
     _chronos3_med = _chronos3_spread = _chronos3_q10p = _chronos3_q90p = None
-    if (config.get("chronos3_signal") or {}).get("enabled", False):
+    if _as_enabled((config.get("chronos3_signal") or {}).get("enabled", False)):
         try:
             _c3sig = get_chronos3_signal_sync(analysis["coin"], trade_side)
             _chronos3_med = _c3sig.median_pct if _c3sig else None
@@ -2082,7 +2087,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _ct3 = gate_output["results"].get("chronos3_tail_trigger") or {}
     if _ct3.get("shadow_would_block"):
         logger.warning(
-            f"[gate][SHADOW] chronos3_tail_trigger WOULD HAVE BLOCKED "
+            f"[gate][SHADOW] [chronos-3] chronos3_tail_trigger WOULD HAVE BLOCKED "
             f"{analysis['coin']} {trade_side.upper()} "
             f"(conf {analysis['confidence']:.2f}, composite "
             f"{analysis.get('composite_score', 0):.1f}): {_ct3.get('reason')} — "
@@ -2484,7 +2489,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "gate_results": gate_output["results"],
         }
         _attach_chronos_to_result(result, coin, side)
-        _attach_chronos3_to_result(result, coin, side)
+        _attach_chronos3_to_result(result, coin, side, config)
         _attach_timesfm_to_result(result, coin, side)
         _attach_tirex_to_result(result, coin, side)
         _attach_tirex2_to_result(result, coin, side)
@@ -2502,7 +2507,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "size_usd": trade_notional,
         }
         _attach_chronos_to_result(_res, coin, _side)
-        _attach_chronos3_to_result(_res, coin, _side)
+        _attach_chronos3_to_result(_res, coin, _side, config)
         _attach_timesfm_to_result(_res, coin, _side)
         _attach_tirex_to_result(_res, coin, _side)
         _attach_tirex2_to_result(_res, coin, _side)
@@ -2847,7 +2852,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         "sl_stop_pct": round(float(sl_info.get("sl_pct") or 0.0), 4),
     }
     _attach_chronos_to_result(result, coin, trade_side)
-    _attach_chronos3_to_result(result, coin, trade_side)
+    _attach_chronos3_to_result(result, coin, trade_side, config)
     _attach_timesfm_to_result(result, coin, trade_side)
     _attach_tirex_to_result(result, coin, trade_side)
     _attach_tirex2_to_result(result, coin, trade_side)

@@ -453,6 +453,49 @@ def test_attach_tail_uses_gate_knots():
     assert result["chronos3_tail_pct"] == pytest.approx(-3.2)
 
 
+def test_attach_uses_passed_gate_window_not_runtime_config():
+    real = ex.get_chronos3_signal_sync
+    try:
+        ex.get_chronos3_signal_sync = lambda coin, side: _sig(
+            medal=1.0,
+            spread=2.0,
+            q10=[-1.0, -0.5, -0.2, -9.0, -0.1, -0.1],
+            q90=[1.0, 0.5, 0.2, 9.0, 0.1, 0.1],
+        )
+        result = {}
+        cfg = {"chronos3_tail_trigger_gate": {"window_steps": 3}}
+        ex._attach_chronos3_to_result(result, "TEST3", "long", cfg)
+    finally:
+        ex.get_chronos3_signal_sync = real
+    assert result["chronos3_tail_pct"] == pytest.approx(-1.0)
+
+
+def test_nan_forecast_is_error_signal_not_a_pass():
+    class FakeNan:
+        quantiles = [0.05, 0.1, 0.5, 0.9, 0.95]
+
+        def predict(self, inputs, prediction_length):
+            f = torch.zeros(1, 5, prediction_length)
+            f[0, 1, :] = float("nan")
+            f[0, 2, :] = 100.5
+            f[0, 3, :] = 102.0
+            f[0, 4, :] = 103.0
+            return [f]
+
+    real_pipeline = c3._get_chronos3_pipeline
+    c3._get_chronos3_pipeline = lambda: FakeNan()
+    try:
+        sig = c3._forecast_from_candles(
+            "TEST3", "long", [Candle(t=0, o=100, h=100, l=100, c=100, v=1.0)] * 10,
+            {"context_length": 10, "forecast_horizon": 6},
+        )
+    finally:
+        c3._get_chronos3_pipeline = real_pipeline
+    assert sig.error == "non-finite forecast"
+    assert sig.median_pct is None
+    assert sig.q10_path_pct is None
+
+
 def test_route_verdict_pass_branch_wires_chronos3():
     src = (
         Path(__file__).parent.parent / "hermes_trader/agents/executor.py"

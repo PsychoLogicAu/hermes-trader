@@ -20,6 +20,59 @@ GateResult = Dict[str, Any]  # {pass: bool, reason?: str}
 
 logger = logging.getLogger(__name__)
 
+_BAD_CFG = object()
+
+
+def _as_bool(raw: Any, default: bool = False) -> Any:
+    """Strict config boolean: absent -> default; explicit false/true parsed;
+    malformed -> _BAD_CFG so callers can fail OPEN instead of arming a gate."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        m = raw.strip().lower()
+        if m in ("true", "1", "yes", "on"):
+            return True
+        if m in ("false", "0", "no", "off"):
+            return False
+        return _BAD_CFG
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    return _BAD_CFG
+
+
+def _num(raw: Any, default: float, minimum: float = 0.0) -> Any:
+    """Strict config number: absent -> default; malformed/non-finite/negative
+    -> _BAD_CFG so the gate fails OPEN."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return _BAD_CFG
+    try:
+        v = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return _BAD_CFG
+    if not math.isfinite(v) or v < minimum:
+        return _BAD_CFG
+    return v
+
+
+def _int(raw: Any, default: int, minimum: int = 1) -> Any:
+    """Strict config integer: absent -> default; malformed/bool/too-small
+    -> _BAD_CFG so the gate fails OPEN."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return _BAD_CFG
+    try:
+        v = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return _BAD_CFG
+    if v < minimum:
+        return _BAD_CFG
+    return v
+
 
 class GateContext:
     """Context passed to all risk gates."""
@@ -231,7 +284,8 @@ class GateContext:
         self.clause_tag: Optional[str] = None
 
 
-def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any]) -> bool:
+def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any],
+                             *, no_close: Any = None, need: Any = None) -> bool:
     """Whether a tripped tail-trigger gate may be escaped via composite score.
 
     The impulse-class denial (2026-09-24, NIL knife cohort): on the fresh-
@@ -255,9 +309,14 @@ def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any]) -> boo
     trigger flags default False => impulse count 0 => escape allowed
     (fail-open, old behaviour).
     """
-    if not bool(cfg.get("no_composite_escape_on_impulse", False)):
+    if no_close is None:
+        no_close = _as_bool(cfg.get("no_composite_escape_on_impulse", False), False)
+    if need is None:
+        need = _int(cfg.get("impulse_min_triggers", 2), 2)
+    if no_close is _BAD_CFG or need is _BAD_CFG:
+        return True  # malformed config: fail OPEN (composite escape allowed)
+    if not no_close:
         return True
-    need = int(cfg.get("impulse_min_triggers", 2) or 2)
     fired = sum(1 for f in (ctx.volume_spike_fired, ctx.breakout_fired,
                             ctx.momentum_burst_fired) if f)
     return fired < need
@@ -2147,10 +2206,19 @@ def chronos3_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Ga
     A data gap can never block.
     """
     cfg = gate_cfg or {}
-    if not bool(cfg.get("enabled", False)):
+    enabled = _as_bool(cfg.get("enabled", False), False)
+    if enabled is _BAD_CFG or not enabled:
         return {"pass": True}
-    k = int(cfg.get("window_steps", 6) or 6)
-    x = float(cfg.get("min_adv_path_pct", 3.0) or 3.0)
+    k = _int(cfg.get("window_steps", 6), 6)
+    x = _num(cfg.get("min_adv_path_pct", 3.0), 3.0)
+    min_conf = _num(cfg.get("min_conf", 0.90), 0.90)
+    min_composite = _num(cfg.get("min_composite", 60.0), 60.0)
+    close_escape = _as_bool(cfg.get("no_composite_escape_on_impulse", False), False)
+    need = _int(cfg.get("impulse_min_triggers", 2), 2)
+    shadow = _as_bool(cfg.get("shadow_mode", True), True)
+    if any(v is _BAD_CFG for v in (k, x, min_conf, min_composite,
+                               close_escape, need, shadow)):
+        return {"pass": True}
     if k <= 0 or x <= 0:
         return {"pass": True}
     path = (ctx.chronos3_q10_path_pct if ctx.trade_side == "long"
@@ -2158,13 +2226,14 @@ def chronos3_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Ga
     if not path or len(path) < k:
         return {"pass": True}
     window = path[:k]
+    if not all(math.isfinite(v) for v in window):
+        return {"pass": True}
     tail = min(window) if ctx.trade_side == "long" else max(window)
     breached = tail <= -x if ctx.trade_side == "long" else tail >= x
     if not breached:
         return {"pass": True}
-    min_conf = float(cfg.get("min_conf", 0.90) or 0.90)
-    min_composite = float(cfg.get("min_composite", 60.0) or 60.0)
-    comp_escape_open = _tail_composite_escape_allowed(ctx, cfg)
+    comp_escape_open = _tail_composite_escape_allowed(
+        ctx, cfg, no_close=close_escape, need=need)
     if ctx.confidence >= min_conf or (
             comp_escape_open and ctx.composite_score >= min_composite):
         return {"pass": True}
@@ -2175,7 +2244,7 @@ def chronos3_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Ga
               f"{min_composite:.0f})")
     if not comp_escape_open:
         reason += "; composite escape closed on fresh-impulse class"
-    if bool(cfg.get("shadow_mode", True)):
+    if shadow:
         return {"pass": True, "reason": reason, "shadow_would_block": True,
                 "tail_pct": tail, "window_steps": k}
     return {"pass": False, "reason": reason}
