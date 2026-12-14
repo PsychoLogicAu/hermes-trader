@@ -2261,8 +2261,11 @@ def chronos3_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRe
     would-block line (``chronos3_mismatch`` / ``[chronos-3]``) and never aliases
     the chronos-2 gate. Verified 2026-12-14 before this gate existed: 14/14 of
     the last 14 live ``chronos_mismatch`` lines matched the chronos-2 median
-    (1,431/1,442 corpus-wide) and 0 matched chronos-3 — the only mismatch gate
-    was pricing the old signal; this gate is the missing 3.x twin.
+    (1,431/1,442 corpus-wide at that snapshot; the corpus grows as logs accrue,
+    so re-run scripts/analysis/chronos3_mismatch_version/scan.py to re-measure
+    — the invariant is that 0 lines are priced by chronos-3) and 0 matched
+    chronos-3 — the only mismatch gate was pricing the old signal; this gate is
+    the missing 3.x twin.
 
     Rule (identical semantics to ``chronos_mismatch_gate``): when the entry side
     contradicts the cached Chronos-3 forecast (long with median_pct < 0, short

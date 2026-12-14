@@ -7,8 +7,10 @@ and it reads ONLY `ctx.chronos3_median_pct` — never the chronos-2 median.
 
 Verified before the gate existed (2026-12-14): 14/14 of the last 14 live
 `chronos_mismatch WOULD HAVE BLOCKED` lines matched the chronos-2 median
-(1,431/1,442 corpus-wide) and 0 matched chronos-3, i.e. the only mismatch gate
-was pricing the old signal. This gate is the missing 3.x twin, accrual-first.
+(1,431/1,442 corpus-wide at that snapshot; counts drift as logs accrue, 0
+chronos-3-priced lines is the invariant) and 0 matched chronos-3, i.e. the only
+mismatch gate was pricing the old signal. This gate is the missing 3.x twin,
+accrual-first.
 
 Default posture is SHADOW (pass=True + shadow_would_block marker + join vars);
 an explicit `shadow_mode:false` makes the same rule block (shadow-CAPABLE).
