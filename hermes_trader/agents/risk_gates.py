@@ -2285,7 +2285,9 @@ def chronos3_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRe
     ``shadow_would_block`` marker plus the join variables, which the EXECUTOR
     logs loudly beside the chronos_mismatch and chronos3_tail_trigger lines. The
     operator arms it LIVE by setting ``shadow_mode: false`` in
-    .agent-config.json — one knob (the block branch ships with the image). The
+    .agent-config.json — one knob, and the block branch ships with the NEXT
+    image rebuild: the running image predates this gate, so the knob is inert
+    until then. The
     posture knob is parsed STRICTLY (``_as_bool``), so string booleans
     ('false'/'no'/'off'/'0') arm live instead of silently staying shadow.
 
