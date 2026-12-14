@@ -269,12 +269,76 @@ def test_mismatch_live_mode_blocks_only_with_both_conditions():
     for side, med, conf, comp in itertools.product(
             ["long", "short"], medians, confs, composites):
         r = timesfm_mismatch_gate(_ctx(side, conf, comp, tmed=med), cfg)
+        mismatch = med is not None and (
+            (side == "long" and med < 0) or (side == "short" and med > 0))
+        should_block = (med is not None and abs(med) >= 0.5 and mismatch
+                        and conf < 0.90 and comp < 60.0)
+        # BOTH directions (review round 2, 2026-12-14): the old one-sided
+        # `if r["pass"] is False:` shape could not fail on under-blocking.
+        assert r["pass"] is (not should_block), (side, med, conf, comp, r)
         if r["pass"] is False:
-            assert med is not None and abs(med) >= 0.5, (side, med, conf, comp)
-            assert ((side == "long") and med < 0) or \
-                   ((side == "short") and med > 0), (side, med, conf, comp)
-            assert conf < 0.90 and comp < 60.0, (side, med, conf, comp)
             assert "shadow_would_block" not in r
+
+
+def test_mismatch_non_dict_gate_block_fails_open():
+    """Review round-2 finding I2 (2026-12-14): a truthy non-dict gate block
+    must NOT raise AttributeError out of eval_all_gates (no per-gate catch ->
+    dropped decision). None (absent key) keeps the accrual-marker posture."""
+    base = {
+        "min_ai_confidence": 0.5, "max_concurrent": 5,
+        "max_trade_notional_usd": 300, "min_market_volume_usd": 1_000_000,
+        "coin_allowlist": [], "coin_blocklist": [], "cooldown_min": 0,
+        "max_crypto_long_correlated": 2, "max_total_notional_pct": 1.0,
+        "counter_regime_min_conf": 0.0, "block_counter_trend_bypass": False,
+    }
+    for bad in (1, True, 5.0, "shadow_mode", [1], [True], (1,)):
+        assert timesfm_mismatch_gate(_ctx(tmed=-1.5), bad) == {"pass": True}
+        out = eval_all_gates(_ctx(tmed=-1.5),
+                             dict(base, timesfm_mismatch_gate=bad),
+                             last_trade_time=None)
+        assert "timesfm_mismatch" not in out["block_reasons"], bad
+    r = timesfm_mismatch_gate(_ctx(tmed=-1.5), None)
+    assert r["pass"] is True and r.get("shadow_would_block") is True
+
+
+def test_mismatch_enabled_strict_matrix():
+    """enabled goes through _as_bool too (review round-2 finding M12): string
+    'false' must disable, junk must fail open, absent/None runs."""
+    armed = dict(MM_CFG, shadow_mode=False)
+    for on in ("true", "TRUE", "1", 1, True, None):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(armed, enabled=on))
+        assert r["pass"] is False, on
+    for off in ("false", "FALSE", "no", "off", "0", 0, False):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(armed, enabled=off))
+        assert r == {"pass": True}, off
+    for junk in ([], {}, "maybe"):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(armed, enabled=junk))
+        assert r == {"pass": True}, junk
+
+
+def test_mismatch_deadband_exact_boundary():
+    """The deadband operator is `<`, so |median| == 0.5 exactly still blocks
+    (review round-2 finding M9; mutation `<` -> `<=` survives the old pins)."""
+    armed = dict(MM_CFG, shadow_mode=False)
+    assert timesfm_mismatch_gate(_ctx(tmed=-0.5), armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(tmed=-0.5001), armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(tmed=-0.4999), armed)["pass"] is True
+    assert timesfm_mismatch_gate(_ctx(tmed=+0.5), armed)["pass"] is True
+
+
+def test_mismatch_absent_config_defaults_pinned():
+    """Documented code defaults (min_conf 0.90 / composite 60 / deadband 0.5)
+    must hold when the numeric keys are ABSENT (review round-2 finding M16:
+    loosening the code default to 0.80 survived the old pins)."""
+    armed = {"enabled": True, "shadow_mode": False}
+    assert timesfm_mismatch_gate(_ctx(conf=0.90, tmed=-1.5), armed)["pass"] is True
+    assert timesfm_mismatch_gate(_ctx(conf=0.89, tmed=-1.5), armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(composite=60.0, tmed=-1.5),
+                                 armed)["pass"] is True
+    assert timesfm_mismatch_gate(_ctx(composite=59.9, tmed=-1.5),
+                                 armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(conf=0.89, composite=60.0, tmed=-1.5),
+                                 armed)["pass"] is True
 
 
 def test_mismatch_shadow_mode_strict_parse_matrix():

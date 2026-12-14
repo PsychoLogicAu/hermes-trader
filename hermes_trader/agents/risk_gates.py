@@ -2456,9 +2456,18 @@ def timesfm_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRes
     Fail-safes (plain pass, no marker, no raise): disabled; median None (cold
     cache / model down / disabled / error signal); malformed/posture or
     numeric knobs (``_as_bool``/``_num`` -> ``_BAD_CFG``) fail OPEN — a data
-    gap or a config typo can never flag, arm, or raise.
+    gap or a config typo can never flag, arm, or raise out of this gate (a
+    non-dict gate block returns plain pass rather than calling .get on it).
     """
-    cfg = gate_cfg or {}
+    if gate_cfg is None:
+        cfg: Dict[str, Any] = {}
+    elif isinstance(gate_cfg, dict):
+        cfg = gate_cfg
+    else:
+        # A truthy non-dict gate block (JSON typo, profile scalar) must fail
+        # OPEN instead of calling .get on it: the AttributeError would escape
+        # eval_all_gates (no per-gate catch) and drop the whole decision.
+        return {"pass": True}
     enabled = _as_bool(cfg.get("enabled", True), True)
     shadow = _as_bool(cfg.get("shadow_mode", True), True)
     deadband = _num(cfg.get("min_abs_median_pct", 0.5), 0.5)
