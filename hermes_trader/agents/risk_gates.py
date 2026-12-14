@@ -2270,6 +2270,13 @@ def chronos3_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRe
     elevated conviction — conf >= ``min_conf`` (0.90) OR composite >=
     ``min_composite`` (60), the same escape bar as the chronos pair.
 
+    The deadband is CONFIG-SET per model, not inherited: the chronos-2 gate
+    ships 0.5%, but c3's medians run smaller (measured 2026-12-14 live: mean
+    |median| 0.16-0.18%, |median|>=0.5 share 5-6% vs chronos-2 10-12%), so the
+    shipped c3 block uses 0.25% for accrual density. Code default stays 0.5 for
+    configs that omit the key; promotion needs scan-scale scoring at whatever
+    deadband the operator picks.
+
     SHADOW MODE: with ``shadow_mode`` true (default, and how the shipped config
     leaves it) the gate STRUCTURALLY returns pass=True and carries a
     ``shadow_would_block`` marker plus the join variables, which the EXECUTOR

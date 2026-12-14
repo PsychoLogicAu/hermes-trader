@@ -510,6 +510,6 @@ def test_live_config_ships_mismatch_gate_in_shadow_mode():
         pytest.skip("chronos3_mismatch_gate not yet deployed in live config")
     assert block.get("enabled") is True
     assert block.get("shadow_mode") is True
-    assert block.get("min_abs_median_pct") == 0.5
+    assert block.get("min_abs_median_pct") == 0.25
     assert block.get("min_conf") == 0.9
     assert block.get("min_composite") == 60
