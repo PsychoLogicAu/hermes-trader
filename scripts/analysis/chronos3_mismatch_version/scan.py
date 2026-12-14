@@ -20,9 +20,11 @@ Definition (reproducible):
     the age in seconds so a stale join is visible.
   - match = |gate forecast - model median| < 0.01 percentage points.
 
-Outcome recorded 2026-12-14: 14/14 of the last 14 mismatch lines matched the
-chronos-2 median; 0 matched chronos-3. Run: `python3 scan.py` (writes
-`_{stem}.json` beside this script).
+Outcome recorded 2026-12-14: 14/14 of the LAST 14 mismatch lines matched the
+chronos-2 median (1,431/1,442 corpus-wide); 0 matched chronos-3. Run:
+`python3 scan.py` — writes chronos3_mismatch_version.json in scratch, NOT the
+checkout; pass `--out _chronos3_mismatch_version.json` to refresh the committed
+evidence deliberately.
 """
 from __future__ import annotations
 
@@ -128,8 +130,11 @@ def main() -> int:
     ap.add_argument("--logs", default=LOGS_GLOB)
     ap.add_argument("--last-n", type=int, default=14)
     ap.add_argument("--out", default=os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "_chronos3_mismatch_version.json"))
+        os.environ.get("HERMES_SCRATCH_DIR")
+        or os.path.expanduser("~/.hermes/cache/scratch"),
+        "chronos3_mismatch_version.json"),
+        help="result JSON path; default is scratch (pass "
+             "_chronos3_mismatch_version.json to refresh committed evidence)")
     args = ap.parse_args()
     res = scan(args.logs, args.last_n)
     with open(args.out, "w") as fh:

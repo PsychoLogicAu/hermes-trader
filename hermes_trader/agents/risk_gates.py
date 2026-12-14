@@ -2259,10 +2259,10 @@ def chronos3_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRe
     ``ctx.chronos_median_pct`` — a different checkpoint with its own quantile
     calibration — so the 3.x model's counter-forecast stream accrues as its own
     would-block line (``chronos3_mismatch`` / ``[chronos-3]``) and never aliases
-    the chronos-2 gate. Verified 2026-12-14 before this gate existed: 14/14 live
-    ``chronos_mismatch`` lines matched the chronos-2 median and 0 matched
-    chronos-3 — the only mismatch gate was pricing the old signal; this gate is
-    the missing 3.x twin.
+    the chronos-2 gate. Verified 2026-12-14 before this gate existed: 14/14 of
+    the last 14 live ``chronos_mismatch`` lines matched the chronos-2 median
+    (1,431/1,442 corpus-wide) and 0 matched chronos-3 — the only mismatch gate
+    was pricing the old signal; this gate is the missing 3.x twin.
 
     Rule (identical semantics to ``chronos_mismatch_gate``): when the entry side
     contradicts the cached Chronos-3 forecast (long with median_pct < 0, short

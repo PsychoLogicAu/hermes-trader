@@ -5,10 +5,10 @@
 executor log tag all carry the version number (`chronos3_*` / `[chronos-3]`),
 and it reads ONLY `ctx.chronos3_median_pct` — never the chronos-2 median.
 
-Verified before the gate existed (2026-12-14): 14/14 live
-`chronos_mismatch WOULD HAVE BLOCKED` lines matched the chronos-2 median and
-0 matched chronos-3, i.e. the only mismatch gate was pricing the old signal.
-This gate is the missing 3.x twin, accrual-first.
+Verified before the gate existed (2026-12-14): 14/14 of the last 14 live
+`chronos_mismatch WOULD HAVE BLOCKED` lines matched the chronos-2 median
+(1,431/1,442 corpus-wide) and 0 matched chronos-3, i.e. the only mismatch gate
+was pricing the old signal. This gate is the missing 3.x twin, accrual-first.
 
 Default posture is SHADOW (pass=True + shadow_would_block marker + join vars);
 an explicit `shadow_mode:false` makes the same rule block (shadow-CAPABLE).
@@ -155,8 +155,20 @@ def test_none_median_no_marker_no_raise():
     assert r == {"pass": True}
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"),
-                                 float("-inf"), "junk", object()])
+@pytest.mark.parametrize("bad,side", [(float("inf"), "short"),
+                                      (float("-inf"), "long")])
+def test_non_finite_median_on_blocking_side_fails_open_live(bad, side):
+    """The docstring's rationale is only reachable on the BLOCKING side:
+    +inf against a short (and -inf against a long) would pass the magnitude
+    test AND the direction test, i.e. block live if the guard were absent.
+    Pin both, in shadow and armed posture."""
+    for cfg in (_cfg(MM3_CFG), _cfg(MM3_CFG, shadow_mode=False)):
+        r = chronos3_mismatch_gate(_ctx(c3med=bad, side=side), cfg)
+        assert r == {"pass": True}, (bad, side, cfg)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"),
+                                 "junk", object()])
 def test_non_finite_or_non_numeric_median_fails_open(bad):
     """NaN/inf/garbage degrade to no-opinion in BOTH modes: inf would
     otherwise satisfy the magnitude + direction tests and block live."""
