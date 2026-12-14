@@ -23,10 +23,10 @@ from hermes_trader.agents import risk_gates  # noqa: E402
 TAIL_CFG = {
     "enabled": True,
     "shadow_mode": True,
-    "window_steps": 5,
+    "window_steps": 6,
     "min_adv_path_pct": 3.0,
-    "min_conf": 0.72,
-    "min_composite": 75.0,
+    "min_conf": 0.9,
+    "min_composite": 60.0,
     "no_composite_escape_on_impulse": True,
     "impulse_min_triggers": 2,
     "band": [-5.0, -2.0],
@@ -124,8 +124,8 @@ def test_breach_after_window_is_ignored():
     cfg["shadow_mode"] = False
     ctx = _ctx(
         confidence=0.65,
-        chronos3_q10_path_pct=[-0.4, -0.9, -1.2, -0.8, -0.4, -9.0],
-        chronos3_q90_path_pct=[0.2, 0.5, 0.8, 0.6, 0.3, 9.0],
+        chronos3_q10_path_pct=[-0.4, -0.9, -1.2, -0.8, -0.4, -0.2, -9.0],
+        chronos3_q90_path_pct=[0.2, 0.5, 0.8, 0.6, 0.3, 0.1, 9.0],
     )
     result = risk_gates.chronos3_tail_trigger_gate(ctx, cfg)
     assert result["pass"] is True
@@ -381,9 +381,9 @@ def test_shipped_chronos3_gate_config_is_enabled_shadow_by_default():
         pytest.skip("chronos3_tail_trigger_gate not yet deployed in live config")
     assert block.get("enabled") is True
     assert block.get("shadow_mode") is True
-    assert block.get("window_steps") == 5
+    assert block.get("window_steps") == 6
     assert block.get("min_adv_path_pct") == 3.0
-    assert block.get("min_conf") == 0.72
+    assert block.get("min_conf") == 0.9
 
 
 def test_malformed_gate_numeric_fails_open():

@@ -1,23 +1,21 @@
 """P10: TimesFM mirror gates — the timesfm-alone per-forecaster counterfactual
 legs (chronos-alone is already live; the AND leg is forecast_agreement_veto).
 
-Two new gates, both shadow-posture by default:
+Two gates, both shadow-posture by default:
 
   * ``timesfm_mismatch_gate``    — mirror of ``chronos_mismatch_gate`` on the
-    TimesFM **median** (``ctx.timesfm_median_pct``). Still SHADOW-ONLY BY
-    CONSTRUCTION (no shadow_mode key, no pass:False path).
+    TimesFM **median** (``ctx.timesfm_median_pct``). SHADOW-CAPABLE since the
+    2026-12-13 scan #13 owner ruling: ``shadow_mode:false`` in config arms it
+    (pass:False on mismatch); the default stays accrual (pass True + marker).
   * ``timesfm_tail_trigger_gate`` — mirror of ``chronos_tail_trigger_gate`` on
     the TimesFM **adverse q-path** (min q10 / max q90 over the first
     ``window_steps``). SHADOW-CAPABLE since the 2026-09-17 C.9 promotion:
     ``shadow_mode:false`` in config arms it (pass:False on shape); the default
     stays accrual (pass True + marker).
 
-The mismatch leg has NO ``shadow_mode`` config key and NO code path that
-returns ``pass: False`` — it is a pure GateContext function (no log calls
-in-gate) that ALWAYS returns ``pass: True``; when its blocking condition would
-hold it instead carries ``shadow_would_block`` plus the join variables, and the
-EXECUTOR logs the loud accrual line. ``enabled`` (default True) only controls
-whether the always-passing gate runs/accrues.
+Accrual configs (no ``shadow_mode`` key) structurally pass and carry
+``shadow_would_block`` plus the join variables, which the EXECUTOR logs as the
+loud accrual line. ``enabled`` (default True) controls whether a gate runs/accrues.
 
 These tests pin:
   (a) shape-fire   -> pass True + shadow_would_block True + the join vars;
@@ -25,10 +23,12 @@ These tests pin:
   (c) missing/None -> pass True, no marker, NO raise;
   (d) escape bar   -> adverse shape but conf >= 0.90 / composite >= 60 -> no
                       marker;
-  (e) STRUCTURAL GUARANTEE: across the full input grid, the return dict NEVER
-      contains ``pass: False`` (shadow-only is an invariant, not a convention);
+  (d2) LIVE mode (shadow_mode False) -> pass False on the shape only; escape
+      bar and data gaps still pass; absent config stays shadow;
+  (e) STRUCTURAL GUARANTEE: across the full input grid, an ACCRUAL (no
+      shadow_mode:false) config NEVER returns ``pass: False``;
   (f) ``eval_all_gates`` returns BOTH keys;
-  (g) the two executor shadow-log lines fire via caplog when
+  (g) the executor shadow-log line fires via caplog when
       ``shadow_would_block`` is set (driven end-to-end through
       ``maybe_execute`` with a stubbed TimesFM warm-cache read).
 
@@ -201,6 +201,229 @@ def test_mismatch_adverse_but_high_composite_no_marker():
 
 
 # ===========================================================================
+# timesfm_mismatch_gate — (d2) LIVE mode (shadow_mode False): the 2026-12-13
+# scan #13 owner ruling path — one knob, same posture switch as chronos
+# ===========================================================================
+
+
+def test_mismatch_live_mode_blocks_on_shape():
+    cfg = dict(MM_CFG, shadow_mode=False)
+    r = timesfm_mismatch_gate(_ctx("long", 0.70, 30.0, tmed=-1.5), cfg)
+    assert r["pass"] is False
+    assert "timesfm_mismatch" in r["reason"]
+    assert "shadow_would_block" not in r
+    # The join vars ride on the block result too (executor/ledger joinable).
+    assert r["median_pct"] == -1.5
+    assert r["confidence"] == 0.70
+
+
+def test_mismatch_live_mode_short_blocks_on_shape():
+    cfg = dict(MM_CFG, shadow_mode=False)
+    r = timesfm_mismatch_gate(_ctx("short", 0.80, 40.0, tmed=2.1), cfg)
+    assert r["pass"] is False
+    assert "shadow_would_block" not in r
+
+
+def test_mismatch_live_mode_escape_bar_still_passes():
+    """The conviction escape is untouched: conf >= 0.90 OR composite >= 60."""
+    cfg = dict(MM_CFG, shadow_mode=False)
+    assert timesfm_mismatch_gate(
+        _ctx("long", 0.95, 30.0, tmed=-1.5), cfg)["pass"] is True
+    assert timesfm_mismatch_gate(
+        _ctx("long", 0.70, 80.0, tmed=-1.5), cfg)["pass"] is True
+
+
+def test_mismatch_live_mode_no_shape_and_missing_data_pass():
+    """Live mode must never block WITHOUT its shape — aligned, deadband and
+    missing signals all pass."""
+    cfg = dict(MM_CFG, shadow_mode=False)
+    assert timesfm_mismatch_gate(
+        _ctx("long", 0.70, 30.0, tmed=1.5), cfg)["pass"] is True
+    assert timesfm_mismatch_gate(
+        _ctx("long", 0.70, 30.0, tmed=-0.3), cfg)["pass"] is True
+    assert timesfm_mismatch_gate(
+        _ctx("long", 0.70, 30.0, tmed=None), cfg)["pass"] is True
+
+
+def test_mismatch_live_mode_disabled_passes():
+    cfg = dict(MM_CFG, shadow_mode=False, enabled=False)
+    assert timesfm_mismatch_gate(
+        _ctx("long", 0.70, 30.0, tmed=-3.0), cfg) == {"pass": True}
+
+
+def test_mismatch_default_config_stays_shadow():
+    """No shadow_mode key (the shipped config today) = accrual posture: pass
+    True + marker. Only an EXPLICIT shadow_mode:false arms the block."""
+    for cfg in ({}, dict(MM_CFG)):
+        r = timesfm_mismatch_gate(_ctx("long", 0.70, 30.0, tmed=-1.5), cfg)
+        assert r["pass"] is True and r.get("shadow_would_block") is True
+
+
+def test_mismatch_live_mode_blocks_only_with_both_conditions():
+    """Structural grid check on the LIVE posture: pass:False must require a
+    directional MISMATCH beyond the deadband AND a below-escape conviction."""
+    cfg = dict(MM_CFG, shadow_mode=False)
+    medians = [None, -5.0, -2.0, -0.5, -0.49, 0.0, 0.5, 0.51, 2.0, 5.0]
+    confs = [0.0, 0.5, 0.89, 0.90, 0.95, 1.0]
+    composites = [0.0, 59.0, 60.0, 80.0]
+    for side, med, conf, comp in itertools.product(
+            ["long", "short"], medians, confs, composites):
+        r = timesfm_mismatch_gate(_ctx(side, conf, comp, tmed=med), cfg)
+        mismatch = med is not None and (
+            (side == "long" and med < 0) or (side == "short" and med > 0))
+        should_block = (med is not None and abs(med) >= 0.5 and mismatch
+                        and conf < 0.90 and comp < 60.0)
+        # BOTH directions (review round 2, 2026-12-14): the old one-sided
+        # `if r["pass"] is False:` shape could not fail on under-blocking.
+        assert r["pass"] is (not should_block), (side, med, conf, comp, r)
+        if r["pass"] is False:
+            assert "shadow_would_block" not in r
+
+
+def test_mismatch_non_dict_gate_block_fails_open():
+    """Review round-2 finding I2 (2026-12-14): a truthy non-dict gate block
+    must NOT raise AttributeError out of eval_all_gates (no per-gate catch ->
+    dropped decision). None (absent key) keeps the accrual-marker posture."""
+    base = {
+        "min_ai_confidence": 0.5, "max_concurrent": 5,
+        "max_trade_notional_usd": 300, "min_market_volume_usd": 1_000_000,
+        "coin_allowlist": [], "coin_blocklist": [], "cooldown_min": 0,
+        "max_crypto_long_correlated": 2, "max_total_notional_pct": 1.0,
+        "counter_regime_min_conf": 0.0, "block_counter_trend_bypass": False,
+    }
+    for bad in (1, True, 5.0, "shadow_mode", [1], [True], (1,)):
+        assert timesfm_mismatch_gate(_ctx(tmed=-1.5), bad) == {"pass": True}
+        out = eval_all_gates(_ctx(tmed=-1.5),
+                             dict(base, timesfm_mismatch_gate=bad),
+                             last_trade_time=None)
+        assert "timesfm_mismatch" not in out["block_reasons"], bad
+    r = timesfm_mismatch_gate(_ctx(tmed=-1.5), None)
+    assert r["pass"] is True and r.get("shadow_would_block") is True
+
+
+def test_mismatch_enabled_strict_matrix():
+    """enabled goes through _as_bool too (review round-2 finding M12): string
+    'false' must disable, junk must fail open, absent/None runs."""
+    armed = dict(MM_CFG, shadow_mode=False)
+    for on in ("true", "TRUE", "1", 1, True, None):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(armed, enabled=on))
+        assert r["pass"] is False, on
+    for off in ("false", "FALSE", "no", "off", "0", 0, False):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(armed, enabled=off))
+        assert r == {"pass": True}, off
+    for junk in ([], {}, "maybe"):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(armed, enabled=junk))
+        assert r == {"pass": True}, junk
+
+
+def test_mismatch_deadband_exact_boundary():
+    """The deadband operator is `<`, so |median| == 0.5 exactly still blocks
+    (review round-2 finding M9; mutation `<` -> `<=` survives the old pins)."""
+    armed = dict(MM_CFG, shadow_mode=False)
+    assert timesfm_mismatch_gate(_ctx(tmed=-0.5), armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(tmed=-0.5001), armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(tmed=-0.4999), armed)["pass"] is True
+    assert timesfm_mismatch_gate(_ctx(tmed=+0.5), armed)["pass"] is True
+
+
+def test_mismatch_absent_config_defaults_pinned():
+    """Documented code defaults (min_conf 0.90 / composite 60 / deadband 0.5)
+    must hold when the numeric keys are ABSENT (review round-2 finding M16:
+    loosening the code default to 0.80 survived the old pins)."""
+    armed = {"enabled": True, "shadow_mode": False}
+    assert timesfm_mismatch_gate(_ctx(conf=0.90, tmed=-1.5), armed)["pass"] is True
+    assert timesfm_mismatch_gate(_ctx(conf=0.89, tmed=-1.5), armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(composite=60.0, tmed=-1.5),
+                                 armed)["pass"] is True
+    assert timesfm_mismatch_gate(_ctx(composite=59.9, tmed=-1.5),
+                                 armed)["pass"] is False
+    assert timesfm_mismatch_gate(_ctx(conf=0.89, composite=60.0, tmed=-1.5),
+                                 armed)["pass"] is True
+
+
+def test_mismatch_shadow_mode_strict_parse_matrix():
+    """The posture knob goes through `_as_bool`, not raw truthiness (review
+    finding, 2026-12-14): a string 'false'/'no'/'off'/'0' MUST arm live, and
+    None/empty containers/junk MUST NOT arm (fail open to shadow)."""
+    for val in ("true", "TRUE", "yes", "on", "1", 1, True):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=val))
+        assert r["pass"] is True and r.get("shadow_would_block") is True, val
+    for val in ("false", "FALSE", "no", "off", "0", 0, False):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=val))
+        assert r["pass"] is False and "shadow_would_block" not in r, val
+    # Explicit None is "absent" -> the documented shadow default + marker.
+    r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=None))
+    assert r["pass"] is True and r.get("shadow_would_block") is True
+    # Malformed posture values fail OPEN to shadow (plain pass, no marker) —
+    # they must never arm the block by accident.
+    for val in ([], {}, "maybe"):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=val))
+        assert r == {"pass": True}, val
+
+
+def test_mismatch_knob_parse_fails_open_not_raise():
+    """Malformed/negative numeric knobs return pass WITHOUT raising (the
+    pre-existing float() path raised ValueError inside eval_all_gates, which
+    has no per-gate catch -> dropped decision). Configured 0 is honored, not
+    coerced to the code default."""
+    base = dict(MM_CFG, shadow_mode=False)
+    for key in ("min_abs_median_pct", "min_conf", "min_composite"):
+        for bad in ("abc", -1.0, float("inf")):
+            r = timesfm_mismatch_gate(_ctx(tmed=-1.5),
+                                      dict(base, **{key: bad}))
+            assert r == {"pass": True}, (key, bad)
+    # 0 means what the owner wrote: no deadband blocks a -0.3% mismatch;
+    # a zero escape bar opens the escape for every entry.
+    assert timesfm_mismatch_gate(
+        _ctx(tmed=-0.3), dict(base, min_abs_median_pct=0))["pass"] is False
+    assert timesfm_mismatch_gate(
+        _ctx(tmed=-1.5), dict(base, min_conf=0))["pass"] is True
+    assert timesfm_mismatch_gate(
+        _ctx(tmed=-1.5), dict(base, min_composite=0))["pass"] is True
+
+
+def test_maybe_execute_arms_mismatch_live(monkeypatch, caplog):
+    """Executor-level armed path (review minor finding): shadow_mode:false
+    must actually block the trade (executed False + mismatch in blocked_by)
+    and must NOT emit the accrual marker line for the armed leg."""
+    from test_cleanup import _analysis, _exec_baseline
+    from hermes_trader.agents import executor
+
+    ex, captured, _ = _exec_baseline(
+        monkeypatch,
+        cfg_overrides={
+            "timesfm_signal": {"enabled": True},
+            "timesfm_mismatch_gate": {"enabled": True, "shadow_mode": False},
+            "min_ai_confidence": 0.30,
+        })
+
+    class _FakeTsig:
+        median_pct = -1.5
+        q10_path_pct = [-0.5, -1.0, -2.4, -2.5, -2.3, -2.1,
+                        -1.8, -1.5, -1.2, -0.9, -0.7, -0.5]
+        q90_path_pct = None
+
+    monkeypatch.setattr(
+        "hermes_trader.agents.timesfm_signal.get_timesfm_signal_sync",
+        lambda coin, side: _FakeTsig())
+    monkeypatch.setattr(ex, "_get_market_volume_24h", lambda c: 5e7)
+
+    with caplog.at_level(logging.WARNING,
+                         logger="hermes_trader.agents.executor"):
+        res = ex.maybe_execute(_analysis())
+
+    assert res["executed"] is False, res
+    assert any("timesfm_mismatch" in r for r in res.get("blocked_by") or []), res
+    msgs = [r.getMessage() for r in caplog.records]
+    # Armed live -> no shadow accrual line for this leg.
+    assert not any("timesfm_mismatch WOULD HAVE BLOCKED" in m for m in msgs), \
+        caplog.text
+    # The OTHER mirror leg (tail) is still shadow by default and keeps its line.
+    assert any("timesfm_tail_trigger WOULD HAVE BLOCKED" in m for m in msgs), \
+        caplog.text
+
+
+# ===========================================================================
 # timesfm_tail_trigger_gate — (a) shape-fire
 # ===========================================================================
 
@@ -369,12 +592,12 @@ def test_tail_default_config_stays_shadow():
 
 
 def test_never_returns_pass_false_across_full_grid():
-    """Shadow-posture INVARIANT: iterate both gates over a grid of sides,
+    """Accrual-posture INVARIANT: iterate both gates over a grid of sides,
     signal values, conviction extremes, disabled, and None signals — none of
-    the grid cfgs sets ``shadow_mode=False`` (the live posture added 2026-09-17
-    for C.9) — and assert ``result['pass'] is True`` in EVERY case. Accrual
-    configs can never block; only an explicit shadow_mode:false can, and that
-    path is pinned separately in (d2)."""
+    the grid cfgs sets ``shadow_mode=False`` — and assert ``result['pass'] is
+    True`` in EVERY case. Accrual configs can never block; only an explicit
+    shadow_mode:false can, and those paths are pinned separately ((d2) for the
+    mismatch mirror, (d2/C.9 lane block) for the tail mirror)."""
     sides = ["long", "short"]
     medians = [None, -5.0, -2.0, -0.5, -0.49, 0.0, 0.5, 0.51, 2.0, 5.0]
     confs = [0.0, 0.5, 0.89, 0.90, 0.95, 1.0]
@@ -431,8 +654,9 @@ def test_eval_all_gates_returns_both_timesfm_keys():
     res = out["results"]
     assert "timesfm_mismatch" in res
     assert "timesfm_tail_trigger" in res
-    # Both fire (adverse + below the escape bar) and both are structurally
-    # shadow-only: pass True + marker, and they must NOT block the stack.
+    # Both fire (adverse + below the escape bar) and both are in accrual
+    # posture (config keys ABSENT -> shadow default): pass True + marker, and
+    # they must NOT block the stack.
     assert res["timesfm_mismatch"]["pass"] is True
     assert res["timesfm_mismatch"].get("shadow_would_block") is True
     assert res["timesfm_tail_trigger"]["pass"] is True
@@ -440,6 +664,32 @@ def test_eval_all_gates_returns_both_timesfm_keys():
     # Neither may appear as a block reason — the whole point of shadow-only.
     assert "timesfm_mismatch" not in out["block_reasons"]
     assert "timesfm_tail_trigger" not in out["block_reasons"]
+
+
+def test_eval_all_gates_mismatch_armed_blocks_the_stack():
+    """Call-site pin: with the mirror armed (shadow_mode:false) a mismatch
+    admit becomes a REAL block reason; with the shipped (absent) config the
+    identical entry is not blocked. Pins the wiring, not just the helper."""
+    base = {
+        "min_ai_confidence": 0.5, "max_concurrent": 5,
+        "max_trade_notional_usd": 300, "min_market_volume_usd": 1_000_000,
+        "coin_allowlist": [], "coin_blocklist": [], "cooldown_min": 0,
+        "max_crypto_long_correlated": 2, "max_total_notional_pct": 1.0,
+        "counter_regime_min_conf": 0.0, "block_counter_trend_bypass": False,
+    }
+    ctx = _ctx("long", 0.70, 30.0, tmed=-1.5)
+    armed = dict(base, timesfm_mismatch_gate={"enabled": True,
+                                              "shadow_mode": False})
+    out = eval_all_gates(ctx, armed, last_trade_time=None)
+    # The pin is the mismatch's presence in block_reasons (the live-config
+    # counter-trend coupling can block this ctx independently — asserting the
+    # aggregate `blocked` flag would couple this test to the seat profile).
+    assert any("timesfm_mismatch" in r for r in out["block_reasons"])
+    assert out["results"]["timesfm_mismatch"]["pass"] is False
+
+    shipped = eval_all_gates(ctx, dict(base), last_trade_time=None)
+    assert "timesfm_mismatch" not in shipped["block_reasons"]
+    assert shipped["results"]["timesfm_mismatch"]["pass"] is True
 
 
 def test_eval_all_gates_timesfm_keys_pass_when_no_signal():
