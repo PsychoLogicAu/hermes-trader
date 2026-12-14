@@ -2092,6 +2092,22 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             f"(conf {analysis['confidence']:.2f}, composite "
             f"{analysis.get('composite_score', 0):.1f}): {_ct3.get('reason')} — "
             f"NOT blocking (shadow mode)")
+    # Chronos-3 version-tagged MISMATCH shadow accrual: mirror of the chronos-2
+    # mismatch line on the 3.x MEDIAN. Until this gate existed the only mismatch
+    # gate priced chronos-2 (verified 2026-12-14: 14/14 of the last 14 live
+    # mismatch lines matched the chronos-2 median, 0 matched chronos-3). Version tag on BOTH
+    # the line and the gate key; the anchored string below is the counterfactual
+    # join key. Shadow while shadow_mode is true; armed live via
+    # shadow_mode:false in config (the block branch ships with the NEXT image
+    # rebuild — the running image predates this gate, so the knob is inert here).
+    _cm3 = gate_output["results"].get("chronos3_mismatch") or {}
+    if _cm3.get("shadow_would_block"):
+        logger.warning(
+            f"[gate][SHADOW] [chronos-3] chronos3_mismatch WOULD HAVE BLOCKED "
+            f"{analysis['coin']} {trade_side.upper()} "
+            f"(conf {analysis['confidence']:.2f}, composite "
+            f"{analysis.get('composite_score', 0):.1f}): {_cm3.get('reason')} — "
+            f"NOT blocking (shadow-only)")
     # TiRex tail-trigger mirror accrual (2026-09-17): same would-block line on
     # the tirex adverse q-path so the chronos-vs-tirex either/or settles on
     # live executed-cohort P/L (offline: tirex wins AUC, ties capture at

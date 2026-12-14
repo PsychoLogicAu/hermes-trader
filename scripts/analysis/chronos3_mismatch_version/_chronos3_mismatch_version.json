@@ -1,0 +1,178 @@
+{
+  "definition": {
+    "mismatch_anchor": "[gate][SHADOW] chronos_mismatch WOULD HAVE BLOCKED",
+    "signal_anchors": [
+      "[chronos]",
+      "[chronos-3]"
+    ],
+    "logs_glob": "/home/oknight/src/hermes-trader/trader-logs/trader.log*",
+    "match_tolerance_pp": 0.01,
+    "last_n": 14
+  },
+  "total_mismatch_lines": 1442,
+  "priced_by_chronos2": 1431,
+  "priced_by_chronos3": 0,
+  "both_signals_available": 115,
+  "last_n_rows": [
+    {
+      "coin": "LTC",
+      "ts": "2026-12-14 05:56:12",
+      "epoch": 1797188172,
+      "side": "SHORT",
+      "gate_fc": 0.65,
+      "chronos2": 0.65,
+      "chronos2_age_s": 17,
+      "chronos3": 0.02,
+      "chronos3_age_s": 14
+    },
+    {
+      "coin": "LTC",
+      "ts": "2026-12-14 06:00:10",
+      "epoch": 1797188410,
+      "side": "SHORT",
+      "gate_fc": 0.65,
+      "chronos2": 0.65,
+      "chronos2_age_s": 255,
+      "chronos3": 0.02,
+      "chronos3_age_s": 252
+    },
+    {
+      "coin": "LTC",
+      "ts": "2026-12-14 06:04:30",
+      "epoch": 1797188670,
+      "side": "SHORT",
+      "gate_fc": 0.84,
+      "chronos2": 0.84,
+      "chronos2_age_s": 4,
+      "chronos3": 0.3,
+      "chronos3_age_s": 3
+    },
+    {
+      "coin": "CFX",
+      "ts": "2026-12-14 06:54:43",
+      "epoch": 1797191683,
+      "side": "SHORT",
+      "gate_fc": 0.59,
+      "chronos2": 0.59,
+      "chronos2_age_s": 6,
+      "chronos3": 0.39,
+      "chronos3_age_s": 4
+    },
+    {
+      "coin": "CFX",
+      "ts": "2026-12-14 07:06:01",
+      "epoch": 1797192361,
+      "side": "SHORT",
+      "gate_fc": 0.65,
+      "chronos2": 0.65,
+      "chronos2_age_s": 243,
+      "chronos3": 0.34,
+      "chronos3_age_s": 243
+    },
+    {
+      "coin": "CFX",
+      "ts": "2026-12-14 07:14:12",
+      "epoch": 1797192852,
+      "side": "SHORT",
+      "gate_fc": 0.86,
+      "chronos2": 0.86,
+      "chronos2_age_s": 279,
+      "chronos3": 0.51,
+      "chronos3_age_s": 279
+    },
+    {
+      "coin": "CFX",
+      "ts": "2026-12-14 07:18:20",
+      "epoch": 1797193100,
+      "side": "SHORT",
+      "gate_fc": 0.65,
+      "chronos2": 0.65,
+      "chronos2_age_s": 1,
+      "chronos3": 0.34,
+      "chronos3_age_s": 1
+    },
+    {
+      "coin": "GRASS",
+      "ts": "2026-12-14 07:25:32",
+      "epoch": 1797193532,
+      "side": "SHORT",
+      "gate_fc": 0.68,
+      "chronos2": 0.68,
+      "chronos2_age_s": 11,
+      "chronos3": -0.05,
+      "chronos3_age_s": 10
+    },
+    {
+      "coin": "CFX",
+      "ts": "2026-12-14 07:25:34",
+      "epoch": 1797193534,
+      "side": "SHORT",
+      "gate_fc": 1.16,
+      "chronos2": 1.16,
+      "chronos2_age_s": 1,
+      "chronos3": 0.62,
+      "chronos3_age_s": 0
+    },
+    {
+      "coin": "GRASS",
+      "ts": "2026-12-14 07:30:08",
+      "epoch": 1797193808,
+      "side": "SHORT",
+      "gate_fc": 0.68,
+      "chronos2": 0.68,
+      "chronos2_age_s": 287,
+      "chronos3": -0.05,
+      "chronos3_age_s": 286
+    },
+    {
+      "coin": "GRASS",
+      "ts": "2026-12-14 07:33:07",
+      "epoch": 1797193987,
+      "side": "SHORT",
+      "gate_fc": 1.0,
+      "chronos2": 1.0,
+      "chronos2_age_s": 2,
+      "chronos3": 0.36,
+      "chronos3_age_s": 0
+    },
+    {
+      "coin": "APT",
+      "ts": "2026-12-14 07:33:50",
+      "epoch": 1797194030,
+      "side": "SHORT",
+      "gate_fc": 0.59,
+      "chronos2": 0.59,
+      "chronos2_age_s": 3,
+      "chronos3": 0.34,
+      "chronos3_age_s": 1
+    },
+    {
+      "coin": "APT",
+      "ts": "2026-12-14 07:37:08",
+      "epoch": 1797194228,
+      "side": "SHORT",
+      "gate_fc": 0.59,
+      "chronos2": 0.59,
+      "chronos2_age_s": 201,
+      "chronos3": 0.34,
+      "chronos3_age_s": 199
+    },
+    {
+      "coin": "CFX",
+      "ts": "2026-12-14 07:43:47",
+      "epoch": 1797194627,
+      "side": "SHORT",
+      "gate_fc": 0.87,
+      "chronos2": 0.87,
+      "chronos2_age_s": 208,
+      "chronos3": 0.38,
+      "chronos3_age_s": 205
+    }
+  ],
+  "last_n": {
+    "n": 14,
+    "priced_by_chronos2": 14,
+    "priced_by_chronos3": 0,
+    "both_signals_available": 14
+  }
+}

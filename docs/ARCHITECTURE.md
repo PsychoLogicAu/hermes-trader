@@ -169,6 +169,7 @@ used by the old MCP-server status display.
 | `market_regime` | Counter-trend trades blocked unless confidence ≥ `counter_regime_min_conf`. Per-asset-class proxy: BTC for crypto, `xyz:SP500` for equity, own ticker for commodities. |
 | `news` | No binary news risk in research's news_context (Fed/CPI/earnings/etc.) |
 | `chronos_mismatch` | Entry side contradicts the cached Chronos-2 forecast (long vs negative median / short vs positive, beyond `chronos_mismatch_gate.min_abs_median_pct`) unless conf ≥ `min_conf` (0.90) or composite ≥ `min_composite` (60). **Shadow by default** (`shadow_mode: true`): structurally passes and the executor logs a would-block. |
+| `chronos3_mismatch` | Version-tagged twin on the Chronos-3 median (`ctx.chronos3_median_pct`), same rule/escape bar with a model-calibrated deadband (`chronos3_mismatch_gate.min_abs_median_pct` 0.25% — c3's medians are smaller than chronos-2's 0.5%). **Shadow by default**: structurally passes; the accrue line is `[gate][SHADOW] [chronos-3] chronos3_mismatch WOULD HAVE BLOCKED`. |
 
 ### Why the two-stage AI gating
 

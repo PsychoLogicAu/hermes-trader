@@ -2251,6 +2251,110 @@ def chronos3_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Ga
     return {"pass": False, "reason": reason}
 
 
+def chronos3_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
+    """Chronos-3 direction-mismatch conviction gate (SHADOW by default).
+
+    Version-tagged mirror of ``chronos_mismatch_gate`` on the CHRONOS-3 signal
+    (``ctx.chronos3_median_pct``). The chronos-2 gate reads
+    ``ctx.chronos_median_pct`` — a different checkpoint with its own quantile
+    calibration — so the 3.x model's counter-forecast stream accrues as its own
+    would-block line (``chronos3_mismatch`` / ``[chronos-3]``) and never aliases
+    the chronos-2 gate. Verified 2026-12-14 before this gate existed: 14/14 of
+    the last 14 live ``chronos_mismatch`` lines matched the chronos-2 median
+    (1,431/1,442 corpus-wide at that snapshot; the corpus grows as logs accrue,
+    so re-run scripts/analysis/chronos3_mismatch_version/scan.py to re-measure
+    — the invariant is that 0 lines are priced by chronos-3) and 0 matched
+    chronos-3 — the only mismatch gate was pricing the old signal; this gate is
+    the missing 3.x twin.
+
+    Rule (identical semantics to ``chronos_mismatch_gate``): when the entry side
+    contradicts the cached Chronos-3 forecast (long with median_pct < 0, short
+    with median_pct > 0, beyond ``min_abs_median_pct``), the entry must carry
+    elevated conviction — conf >= ``min_conf`` (0.90) OR composite >=
+    ``min_composite`` (60), the same escape bar as the chronos pair.
+
+    The deadband is CONFIG-SET per model, not inherited: the chronos-2 gate
+    ships 0.5%, but c3's medians run smaller (measured 2026-12-14 live: mean
+    |median| 0.16-0.18%, |median|>=0.5 share 5-6% vs chronos-2 10-12%), so the
+    shipped c3 block uses 0.25% for accrual density. Code default stays 0.5 for
+    configs that omit the key; promotion needs scan-scale scoring at whatever
+    deadband the operator picks.
+
+    SHADOW MODE: with ``shadow_mode`` true (default, and how the shipped config
+    leaves it) the gate STRUCTURALLY returns pass=True and carries a
+    ``shadow_would_block`` marker plus the join variables, which the EXECUTOR
+    logs loudly beside the chronos_mismatch and chronos3_tail_trigger lines. The
+    operator arms it LIVE by setting ``shadow_mode: false`` in
+    .agent-config.json — one knob, and the block branch ships with the NEXT
+    image rebuild: the running image predates this gate, so the knob is inert
+    until then. The
+    posture knob is parsed STRICTLY (``_as_bool``), so string booleans
+    ('false'/'no'/'off'/'0') arm live instead of silently staying shadow.
+
+    Fail-safes (plain pass, no marker, no raise): disabled; median None (cold
+    cache / model down / disabled signal); non-finite or non-numeric median
+    (NaN/inf degrade to no-opinion — inf would otherwise satisfy the magnitude
+    and direction tests and block in live mode); malformed posture or numeric
+    knobs (``_as_bool``/``_num`` -> ``_BAD_CFG``) fail OPEN; a non-dict gate
+    block returns plain pass rather than calling .get on it (the AttributeError
+    would escape eval_all_gates, which has no per-gate catch).
+    """
+    if gate_cfg is None:
+        cfg: Dict[str, Any] = {}
+    elif isinstance(gate_cfg, dict):
+        cfg = gate_cfg
+    else:
+        # A truthy non-dict gate block (JSON typo, profile scalar) must fail
+        # OPEN instead of calling .get on it: the AttributeError would escape
+        # eval_all_gates (no per-gate catch) and drop the whole decision.
+        return {"pass": True}
+    enabled = _as_bool(cfg.get("enabled", True), True)
+    shadow = _as_bool(cfg.get("shadow_mode", True), True)
+    deadband = _num(cfg.get("min_abs_median_pct", 0.5), 0.5)
+    min_conf = _num(cfg.get("min_conf", 0.90), 0.90)
+    min_composite = _num(cfg.get("min_composite", 60.0), 60.0)
+    if any(v is _BAD_CFG for v in (enabled, shadow, deadband,
+                                   min_conf, min_composite)):
+        # Malformed/posture knobs fail OPEN (plain pass, no marker): the
+        # documented shadow-default contract, and a raise here would drop the
+        # whole decision (eval_all_gates has no per-gate catch).
+        return {"pass": True}
+    if not enabled:
+        return {"pass": True}
+    med = ctx.chronos3_median_pct
+    if med is None:
+        return {"pass": True}
+    try:
+        med = float(med)
+    except (TypeError, ValueError, OverflowError):
+        return {"pass": True}
+    if not math.isfinite(med):
+        return {"pass": True}
+    if abs(med) < deadband:
+        return {"pass": True}
+    mismatch = ((ctx.trade_side == "long" and med < 0)
+                or (ctx.trade_side == "short" and med > 0))
+    if not mismatch:
+        return {"pass": True}
+    if ctx.confidence >= min_conf or ctx.composite_score >= min_composite:
+        return {"pass": True}
+    reason = (f"chronos3_mismatch ({ctx.trade_side} vs forecast {med:+.2f}%; "
+              f"conf {ctx.confidence:.2f} < {min_conf:.2f}, "
+              f"composite {ctx.composite_score:.1f} < {min_composite:.0f})")
+    result: GateResult = {
+        "reason": reason,
+        "median_pct": med,
+        "confidence": ctx.confidence,
+        "composite_score": ctx.composite_score,
+    }
+    if shadow:
+        result["pass"] = True
+        result["shadow_would_block"] = True
+    else:
+        result["pass"] = False
+    return result
+
+
 def tirex_tail_trigger_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
     """TiRex tail-trigger conviction gate (shadow-capable; same shape as
     ``chronos_tail_trigger_gate``).
@@ -3871,6 +3975,12 @@ def eval_all_gates(
     # gate result.
     results["chronos3_tail_trigger"] = chronos3_tail_trigger_gate(
         ctx, effective_config.get("chronos3_tail_trigger_gate") or {})
+    # Chronos-3 version-tagged MISMATCH mirror (separate signal, separate gate).
+    # Same rule and escape bar as chronos_mismatch, but reads the chronos3
+    # median. Shadow by default; accrues an independent 3.x would-block stream on
+    # the SAME executed entries. Never aliases the chronos-2 gate result.
+    results["chronos3_mismatch"] = chronos3_mismatch_gate(
+        ctx, effective_config.get("chronos3_mismatch_gate") or {})
     # Log-only comparator (plan D4): path-tail vs band-width veto agreement.
     # Structurally cannot block; disabled unless tail_spread_comparator.enabled.
     results["tail_spread_cmp"] = tail_spread_comparator(
