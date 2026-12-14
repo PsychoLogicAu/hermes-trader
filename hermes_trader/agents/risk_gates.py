@@ -2449,26 +2449,38 @@ def timesfm_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRes
     .agent-config.json — one knob, the same posture switch as the chronos
     pair (2026-12-13 owner ruling on scan #13: enable the mirror's live
     path; image rebuild required first because the block branch is code).
+    The posture knob is parsed STRICTLY (``_as_bool``), so string booleans
+    ('false'/'no'/'off'/'0') arm live instead of silently staying shadow
+    (2026-12-14 review finding).
 
-    Fail-safes (pass, no marker, no raise): disabled; median None (cold
-    cache / model down / disabled / error signal) — a data gap can never
-    flag.
+    Fail-safes (plain pass, no marker, no raise): disabled; median None (cold
+    cache / model down / disabled / error signal); malformed/posture or
+    numeric knobs (``_as_bool``/``_num`` -> ``_BAD_CFG``) fail OPEN — a data
+    gap or a config typo can never flag, arm, or raise.
     """
     cfg = gate_cfg or {}
-    if not bool(cfg.get("enabled", True)):
+    enabled = _as_bool(cfg.get("enabled", True), True)
+    shadow = _as_bool(cfg.get("shadow_mode", True), True)
+    deadband = _num(cfg.get("min_abs_median_pct", 0.5), 0.5)
+    min_conf = _num(cfg.get("min_conf", 0.90), 0.90)
+    min_composite = _num(cfg.get("min_composite", 60.0), 60.0)
+    if any(v is _BAD_CFG for v in (enabled, shadow, deadband,
+                                   min_conf, min_composite)):
+        # Malformed/posture knobs fail OPEN (plain pass, no marker): the
+        # documented shadow-default contract, and a raise here would drop the
+        # whole decision (eval_all_gates has no per-gate catch).
+        return {"pass": True}
+    if not enabled:
         return {"pass": True}
     med = ctx.timesfm_median_pct
     if med is None:
         return {"pass": True}
-    deadband = float(cfg.get("min_abs_median_pct", 0.5) or 0.5)
     if abs(med) < deadband:
         return {"pass": True}
     mismatch = ((ctx.trade_side == "long" and med < 0)
                 or (ctx.trade_side == "short" and med > 0))
     if not mismatch:
         return {"pass": True}
-    min_conf = float(cfg.get("min_conf", 0.90) or 0.90)
-    min_composite = float(cfg.get("min_composite", 60.0) or 60.0)
     if ctx.confidence >= min_conf or ctx.composite_score >= min_composite:
         return {"pass": True}
     reason = (f"timesfm_mismatch ({ctx.trade_side} vs forecast {med:+.2f}%; "
@@ -2480,7 +2492,7 @@ def timesfm_mismatch_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateRes
         "confidence": ctx.confidence,
         "composite_score": ctx.composite_score,
     }
-    if bool(cfg.get("shadow_mode", True)):
+    if shadow:
         result["pass"] = True
         result["shadow_would_block"] = True
     else:

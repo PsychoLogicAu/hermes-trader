@@ -277,6 +277,88 @@ def test_mismatch_live_mode_blocks_only_with_both_conditions():
             assert "shadow_would_block" not in r
 
 
+def test_mismatch_shadow_mode_strict_parse_matrix():
+    """The posture knob goes through `_as_bool`, not raw truthiness (review
+    finding, 2026-12-14): a string 'false'/'no'/'off'/'0' MUST arm live, and
+    None/empty containers/junk MUST NOT arm (fail open to shadow)."""
+    for val in ("true", "TRUE", "yes", "on", "1", 1, True):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=val))
+        assert r["pass"] is True and r.get("shadow_would_block") is True, val
+    for val in ("false", "FALSE", "no", "off", "0", 0, False):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=val))
+        assert r["pass"] is False and "shadow_would_block" not in r, val
+    # Explicit None is "absent" -> the documented shadow default + marker.
+    r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=None))
+    assert r["pass"] is True and r.get("shadow_would_block") is True
+    # Malformed posture values fail OPEN to shadow (plain pass, no marker) —
+    # they must never arm the block by accident.
+    for val in ([], {}, "maybe"):
+        r = timesfm_mismatch_gate(_ctx(tmed=-1.5), dict(MM_CFG, shadow_mode=val))
+        assert r == {"pass": True}, val
+
+
+def test_mismatch_knob_parse_fails_open_not_raise():
+    """Malformed/negative numeric knobs return pass WITHOUT raising (the
+    pre-existing float() path raised ValueError inside eval_all_gates, which
+    has no per-gate catch -> dropped decision). Configured 0 is honored, not
+    coerced to the code default."""
+    base = dict(MM_CFG, shadow_mode=False)
+    for key in ("min_abs_median_pct", "min_conf", "min_composite"):
+        for bad in ("abc", -1.0, float("inf")):
+            r = timesfm_mismatch_gate(_ctx(tmed=-1.5),
+                                      dict(base, **{key: bad}))
+            assert r == {"pass": True}, (key, bad)
+    # 0 means what the owner wrote: no deadband blocks a -0.3% mismatch;
+    # a zero escape bar opens the escape for every entry.
+    assert timesfm_mismatch_gate(
+        _ctx(tmed=-0.3), dict(base, min_abs_median_pct=0))["pass"] is False
+    assert timesfm_mismatch_gate(
+        _ctx(tmed=-1.5), dict(base, min_conf=0))["pass"] is True
+    assert timesfm_mismatch_gate(
+        _ctx(tmed=-1.5), dict(base, min_composite=0))["pass"] is True
+
+
+def test_maybe_execute_arms_mismatch_live(monkeypatch, caplog):
+    """Executor-level armed path (review minor finding): shadow_mode:false
+    must actually block the trade (executed False + mismatch in blocked_by)
+    and must NOT emit the accrual marker line for the armed leg."""
+    from test_cleanup import _analysis, _exec_baseline
+    from hermes_trader.agents import executor
+
+    ex, captured, _ = _exec_baseline(
+        monkeypatch,
+        cfg_overrides={
+            "timesfm_signal": {"enabled": True},
+            "timesfm_mismatch_gate": {"enabled": True, "shadow_mode": False},
+            "min_ai_confidence": 0.30,
+        })
+
+    class _FakeTsig:
+        median_pct = -1.5
+        q10_path_pct = [-0.5, -1.0, -2.4, -2.5, -2.3, -2.1,
+                        -1.8, -1.5, -1.2, -0.9, -0.7, -0.5]
+        q90_path_pct = None
+
+    monkeypatch.setattr(
+        "hermes_trader.agents.timesfm_signal.get_timesfm_signal_sync",
+        lambda coin, side: _FakeTsig())
+    monkeypatch.setattr(ex, "_get_market_volume_24h", lambda c: 5e7)
+
+    with caplog.at_level(logging.WARNING,
+                         logger="hermes_trader.agents.executor"):
+        res = ex.maybe_execute(_analysis())
+
+    assert res["executed"] is False, res
+    assert any("timesfm_mismatch" in r for r in res.get("blocked_by") or []), res
+    msgs = [r.getMessage() for r in caplog.records]
+    # Armed live -> no shadow accrual line for this leg.
+    assert not any("timesfm_mismatch WOULD HAVE BLOCKED" in m for m in msgs), \
+        caplog.text
+    # The OTHER mirror leg (tail) is still shadow by default and keeps its line.
+    assert any("timesfm_tail_trigger WOULD HAVE BLOCKED" in m for m in msgs), \
+        caplog.text
+
+
 # ===========================================================================
 # timesfm_tail_trigger_gate — (a) shape-fire
 # ===========================================================================
