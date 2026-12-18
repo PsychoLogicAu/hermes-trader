@@ -2237,10 +2237,14 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # runner gate, so this is their only shadow surface; runner-gate admits
     # also log a WOULD SKIP marker above. At mode=live the pipeline blocks and
     # this never fires (the block_reasons line carries the same reason string).
+    # Format aligned to the classic convention `[gate][SHADOW] <gate> WOULD
+    # HAVE BLOCKED` so generic shadow parsers bucket the gate name correctly
+    # (reviewer finding 2026-12-18; sibling tag-before-SHADOW lines were
+    # already mis-bucketed by the generic parser).
     _taage = gate_output["results"].get("tape_age") or {}
     if _taage.get("shadow_would_block"):
         logger.warning(
-            f"[gate][TAPE-AGE][SHADOW] WOULD HAVE BLOCKED "
+            f"[gate][SHADOW] tape_age WOULD HAVE BLOCKED "
             f"{analysis['coin']} {trade_side.upper()} "
             f"(conf {analysis['confidence']:.2f}, composite "
             f"{analysis.get('composite_score', 0):.1f}): {_taage.get('reason')} — "
@@ -4356,6 +4360,11 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                     logger.warning("[gate][TAPE-AGE] live mode non-positive "
                                    "threshold — fail-closed at default %.1fh"
                                    % _taage_min)
+                else:
+                    # Shadow observation posture: malformed/non-positive
+                    # threshold stays INERT with ZERO fetches (reviewer
+                    # finding 2026-12-18; previously fetched age once).
+                    _taage_min = None
         if _taage_min is not None:
             _taage_age = _coin_tape_age_read(coin)
             if _taage_age is None:
