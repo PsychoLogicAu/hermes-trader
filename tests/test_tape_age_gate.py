@@ -695,6 +695,8 @@ def test_maybe_execute_shadow_logs_classic_marker(monkeypatch, caplog):
     assert r["executed"] is True
     assert "[gate][SHADOW] tape_age WOULD HAVE BLOCKED" in caplog.text
     assert "[gate][TAPE-AGE][SHADOW] WOULD SKIP" in caplog.text
+    assert caplog.text.count("[gate][SHADOW] tape_age WOULD HAVE BLOCKED") == 1
+    assert caplog.text.count("[gate][TAPE-AGE][SHADOW] WOULD SKIP") == 1
 
 
 def test_maybe_execute_sidestep_lane_policy_cannot_exempt_tape_age(monkeypatch):
@@ -737,3 +739,168 @@ def test_maybe_execute_profile_gate_bars_cannot_loosen_tape_age(monkeypatch):
     r = ex.maybe_execute(a)
     assert r["executed"] is False
     assert any("tape_age: SHORT" in x for x in r.get("blocked_by", []))
+
+
+# ── reviewer round-2 fixes (2026-12-18) ─────────────────────────────────────
+
+def test_executor_wrapper_uses_imported_helper(monkeypatch):
+    # Alias wiring + central-helper reuse pin: wrapper must call the imported
+    # risk_gates helper, not an inline duplicate. Catches alias removal (D36)
+    # and inline duplicate (D9).
+    assert hasattr(executor, "coin_tape_age_read")
+    monkeypatch.setattr(executor, "coin_tape_age_read", lambda coin: 7.0)
+    assert executor._coin_tape_age_read("TEST") == pytest.approx(7.0)
+
+
+def test_executor_wrapper_try_except_fail_open(monkeypatch):
+    # Wrapper try/except pin: helper raise must degrade to None, never escape
+    # into the decision path (D8).
+    def _boom(coin):
+        raise RuntimeError("helper boom")
+    monkeypatch.setattr(executor, "coin_tape_age_read", _boom)
+    assert executor._coin_tape_age_read("TEST") is None
+
+
+def test_helper_empty_bars_does_not_call_coin_features(monkeypatch):
+    # bars-else-None guard pin: empty fetch must not call coin_features even
+    # if a stubbed producer returns a dict (D40).
+    called = []
+    monkeypatch.setattr(hl_client, "fetch_confirmed_series",
+                        lambda coin, interval, count: [])
+    monkeypatch.setattr(chase_shadow, "coin_features",
+                        lambda bars, tdec_ms: called.append(1) or {"tape_age_h": 2.0})
+    assert coin_tape_age_read("TEST") is None
+    assert called == []
+
+
+def test_helper_tdec_is_int(monkeypatch):
+    # int(tdec) cast pin (D41): float wall-clock must be cast to int ms.
+    seen = {}
+    bars = [{"t": 1, "c": 1.0}]
+    monkeypatch.setattr(hl_client, "fetch_confirmed_series",
+                        lambda coin, interval, count: bars)
+    def _cf(bars, tdec_ms):
+        seen["tdec"] = tdec_ms
+        return {"tape_age_h": 2.0}
+    monkeypatch.setattr(chase_shadow, "coin_features", _cf)
+    monkeypatch.setattr(time, "time", lambda: 1700000000.75)
+    assert coin_tape_age_read("TEST") == pytest.approx(2.0)
+    assert isinstance(seen["tdec"], int)
+    assert seen["tdec"] == 1_700_000_000_750
+
+
+def test_runner_huge_int_threshold_live_fails_closed(monkeypatch, caplog):
+    # Runner OverflowError catch pin (D10): 10**400 must fall to default 2.0h,
+    # never raise OverflowError out of _sd_finite.
+    _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "live", "min_tape_age_h": 10 ** 400}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == BLOCK
+    assert "not a finite number" in caplog.text
+    assert "fail-closed at default 2.0h" in caplog.text
+
+
+def test_runner_huge_int_threshold_shadow_inert(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow", "min_tape_age_h": 10 ** 400}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "WOULD SKIP" not in caplog.text
+    assert "not a finite number" in caplog.text
+
+
+def test_runner_explicit_false_master_off_byte_identity(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = False
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "tape_age_gate malformed" not in caplog.text
+
+
+def test_eval_all_gates_explicit_false_master_off_no_key(monkeypatch, caplog):
+    tc = _stub_classic_age(monkeypatch, 1.0)
+    with caplog.at_level(_lg.WARNING):
+        out = eval_all_gates(_ctx(), {"tape_age_gate": False})
+    assert "tape_age" not in out["results"]
+    assert tc == []
+    assert "tape_age_gate malformed" not in caplog.text
+
+
+def test_runner_uppercase_mode_normalized(monkeypatch, caplog):
+    # Uppercase mode normalization pin (D13): "LIVE" must block, not inert.
+    _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "LIVE", "min_tape_age_h": 2.0}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == BLOCK
+    assert "[gate][TAPE-AGE] SKIP" in caplog.text
+
+
+def test_runner_uppercase_side_normalized(monkeypatch, caplog):
+    # Uppercase side normalization pin: "SHORT" must block, not inert.
+    _stub_runner_age(monkeypatch, 1.0)
+    a = _analysis(side="SHORT")
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(a, _config("live")) == BLOCK
+    assert "[gate][TAPE-AGE] SKIP" in caplog.text
+
+
+def test_runner_uppercase_shadow_mode_marks(monkeypatch, caplog):
+    _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "SHADOW", "min_tape_age_h": 2.0}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(side="SHORT"), cfg) == ""
+    assert "[gate][TAPE-AGE][SHADOW] WOULD SKIP" in caplog.text
+
+
+def test_classic_uppercase_mode_normalized(monkeypatch):
+    _stub_classic_age(monkeypatch, 1.0)
+    cfg = {"mode": "LIVE", "min_tape_age_h": 2.0}
+    assert tape_age_gate(_ctx(), cfg)["pass"] is False
+
+
+def test_classic_uppercase_side_normalized(monkeypatch):
+    _stub_classic_age(monkeypatch, 1.0)
+    assert tape_age_gate(_ctx(trade_side="SHORT"), CFG_LIVE)["pass"] is False
+
+
+def test_eval_all_gates_uppercase_mode_normalized(monkeypatch):
+    _stub_classic_age(monkeypatch, 1.0)
+    cfg = {"tape_age_gate": {"mode": "LIVE", "min_tape_age_h": 2.0}}
+    out = eval_all_gates(_ctx(), cfg)
+    assert out["results"]["tape_age"]["pass"] is False
+    assert out["blocked"] is True
+
+
+def test_eval_all_gates_uppercase_side_normalized(monkeypatch):
+    _stub_classic_age(monkeypatch, 1.0)
+    out = eval_all_gates(_ctx(trade_side="SHORT"), {"tape_age_gate": dict(CFG_LIVE)})
+    assert out["results"]["tape_age"]["pass"] is False
+    assert out["blocked"] is True
+
+
+def test_maybe_execute_live_blocked_classic_no_marker(monkeypatch, caplog):
+    # Classic marker guard pin (D34): live-blocked entry must not emit WOULD
+    # HAVE BLOCKED marker.
+    from test_cleanup import _analysis, _exec_baseline
+    ex, _, _ = _exec_baseline(monkeypatch, {
+        "runner_entry_gate": {"enabled": False},
+        "tape_age_gate": dict(CFG_LIVE),
+    })
+    monkeypatch.setattr(executor, "_coin_tape_age_read", lambda coin: 1.0)
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", lambda coin: 1.0)
+    a = _analysis(verdict="SHORT", side="short", confidence=0.85,
+                  composite_score=50.0, downtrend_momentum_fired=True,
+                  volume_spike_fired=True, breakout_fired=True,
+                  market_volume_24h_usd=1_000_000_000.0)
+    with caplog.at_level(_lg.WARNING):
+        r = ex.maybe_execute(a)
+    assert r["executed"] is False
+    assert any("tape_age: SHORT" in x for x in r.get("blocked_by", []))
+    assert "[gate][SHADOW] tape_age WOULD HAVE BLOCKED" not in caplog.text
