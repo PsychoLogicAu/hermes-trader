@@ -146,7 +146,15 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
     if not isinstance(bars, dict) or not bars:
         return config
     out = dict(config)
+    # Tape-age SHORT quality bar is a global entry filter (owner ruling
+    # 2026-12-17/18): seat-profile gate_bars must not override/loosen it
+    # (reviewer adversarial probe 2026-12-18). Ignore that key loudly.
+    _PROTECTED_SEAT_GATE_BARS = frozenset({"tape_age_gate"})
     for key, bar in bars.items():
+        if key in _PROTECTED_SEAT_GATE_BARS:
+            logger.warning(f"[config] seat gate_bars {key} ignored for {name} — "
+                           "global SHORT quality bar stays top-level")
+            continue
         base = out.get(key)
         if isinstance(base, dict) and isinstance(bar, dict):
             out[key] = {**base, **bar}

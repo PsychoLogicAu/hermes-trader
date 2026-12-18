@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import logging as _lg
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import pytest  # noqa: E402
 
-from hermes_trader.agents import chase_shadow, executor, risk_gates  # noqa: E402
+from hermes_trader.agents import chase_shadow, config_store, executor, risk_gates  # noqa: E402
 from hermes_trader.agents.executor import _runner_entry_block_reason  # noqa: E402
 from hermes_trader.agents.risk_gates import (  # noqa: E402
     GateContext,
@@ -40,7 +41,8 @@ CFG_LIVE = {"mode": "live", "min_tape_age_h": 2.0}
 CFG_SHADOW = {"mode": "shadow", "min_tape_age_h": 2.0}
 
 
-def _ctx(trade_side: str = "short", confidence: float = 0.85) -> GateContext:
+def _ctx(trade_side: str = "short", confidence: float = 0.85,
+         cohort_tag: str | None = None, primary_model: str | None = None) -> GateContext:
     return GateContext(
         confidence=confidence,
         current_positions=[],
@@ -53,6 +55,8 @@ def _ctx(trade_side: str = "short", confidence: float = 0.85) -> GateContext:
         equity=100.0,
         total_open_notional=0.0,
         composite_score=40.0,
+        cohort_tag=cohort_tag,
+        primary_model=primary_model,
     )
 
 
@@ -313,15 +317,32 @@ def test_eval_all_gates_registers_and_blocks(monkeypatch):
 def test_eval_all_gates_absent_inert_zero_fetch(monkeypatch):
     tc = _stub_classic_age(monkeypatch, 1.0)
     out = eval_all_gates(_ctx(), {})
-    assert out["results"]["tape_age"] == {"pass": True}
+    assert "tape_age" not in out["results"]
     assert tc == []
 
 
 def test_eval_all_gates_long_side_zero_fetch(monkeypatch):
     tc = _stub_classic_age(monkeypatch, 1.0)
     out = eval_all_gates(_ctx(trade_side="long"), {"tape_age_gate": dict(CFG_LIVE)})
+    assert "tape_age" not in out["results"]
+    assert tc == []
+
+
+def test_eval_all_gates_mode_off_no_key_zero_fetch(monkeypatch):
+    tc = _stub_classic_age(monkeypatch, 1.0)
+    out = eval_all_gates(_ctx(), {"tape_age_gate": {"mode": "off",
+                                                   "min_tape_age_h": 2.0}})
+    assert "tape_age" not in out["results"]
+    assert tc == []
+
+
+def test_eval_all_gates_malformed_top_level_warns_inert(monkeypatch, caplog):
+    tc = _stub_classic_age(monkeypatch, 1.0)
+    with caplog.at_level(_lg.WARNING):
+        out = eval_all_gates(_ctx(), {"tape_age_gate": True})
     assert out["results"]["tape_age"] == {"pass": True}
     assert tc == []
+    assert "tape_age_gate malformed" in caplog.text
 
 
 def test_eval_all_gates_shadow_marker(monkeypatch):
@@ -499,3 +520,220 @@ def test_maybe_execute_live_blocks_with_reason(monkeypatch):
     r = ex.maybe_execute(a)
     assert r["executed"] is False
     assert r["reason"] == BLOCK
+
+
+# ── reviewer round-1 fixes (2026-12-18) ─────────────────────────────────────
+
+def test_helper_producer_shape_and_fetch_args(monkeypatch):
+    # Producer-shape pin: real coin_features over 330 confirmed 1h bars, and
+    # fetch args (coin, "1h", 330) + tdec now_ms. Catches count/tdec mutations
+    # that would silently inert the armed gate (reviewer M126/M127).
+    now_ms = 1_700_000_000_000
+    bars = [{"t": now_ms - (330 - i) * 3_600_000, "c": 100.0} for i in range(330)]
+    bars[-2]["c"] = 50.0  # 24h-low close bar at tdec - 2h -> tape_age_h 2.0
+    seen = {}
+
+    def _fetch(coin, interval, count):
+        seen["args"] = (coin, interval, count)
+        return bars
+
+    monkeypatch.setattr(hl_client, "fetch_confirmed_series", _fetch)
+    monkeypatch.setattr(time, "time", lambda: now_ms / 1000.0)
+    age = coin_tape_age_read("TEST")
+    assert seen["args"] == ("TEST", "1h", 330)
+    assert age == pytest.approx(2.0)
+
+
+def test_helper_bool_age_none(monkeypatch):
+    monkeypatch.setattr(hl_client, "fetch_confirmed_series",
+                        lambda coin, interval, count: [{"t": 1, "c": 1.0}])
+    monkeypatch.setattr(chase_shadow, "coin_features",
+                        lambda bars, tdec_ms: {"tape_age_h": True})
+    assert coin_tape_age_read("TEST") is None
+
+
+def test_classic_helper_raise_fail_open(monkeypatch):
+    def _boom(coin):
+        raise RuntimeError("helper boom")
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", _boom)
+    assert tape_age_gate(_ctx(), CFG_LIVE) == {"pass": True}
+
+
+def test_classic_custom_threshold_blocks_at_configured_bar(monkeypatch):
+    _stub_classic_age(monkeypatch, 2.5)
+    cfg = {"mode": "live", "min_tape_age_h": 3.0}
+    assert tape_age_gate(_ctx(), cfg)["pass"] is False
+    _stub_classic_age(monkeypatch, 3.0)
+    assert tape_age_gate(_ctx(), cfg) == {"pass": True}
+
+
+def test_runner_custom_threshold_blocks_at_configured_bar(monkeypatch):
+    _stub_runner_age(monkeypatch, 2.5)
+    assert _runner_entry_block_reason(_analysis(), _config("live", min_age=3.0)) == BLOCK
+    _stub_runner_age(monkeypatch, 3.0)
+    assert _runner_entry_block_reason(_analysis(), _config("live", min_age=3.0)) == ""
+
+
+def test_runner_unknown_mode_inert_zero_fetch(monkeypatch):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    assert _runner_entry_block_reason(_analysis(), _config("banana")) == ""
+    assert tc == []
+
+
+def test_runner_shadow_malformed_inert_zero_fetch(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow", "min_tape_age_h": "banana"}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "WOULD SKIP" not in caplog.text
+    assert "not a finite number" in caplog.text
+
+
+def test_runner_shadow_bool_inert_zero_fetch(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow", "min_tape_age_h": True}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "WOULD SKIP" not in caplog.text
+    assert "boolean" in caplog.text
+
+
+def test_runner_shadow_nonfinite_inert_zero_fetch(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow", "min_tape_age_h": float("inf")}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "WOULD SKIP" not in caplog.text
+    assert "not a finite number" in caplog.text
+
+
+def test_runner_shadow_nonpositive_inert_zero_fetch(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow", "min_tape_age_h": 0.0}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "WOULD SKIP" not in caplog.text
+    assert "must be > 0" in caplog.text
+
+
+def test_runner_shadow_missing_threshold_inert_zero_fetch(monkeypatch, caplog):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow"}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "WOULD SKIP" not in caplog.text
+    assert "min_tape_age_h absent" in caplog.text
+
+
+def test_lane_gate_policy_cannot_exempt_tape_age(monkeypatch, caplog):
+    _stub_classic_age(monkeypatch, 1.0)
+    ctx = _ctx(cohort_tag="aligned_short_live")
+    cfg = {"tape_age_gate": dict(CFG_LIVE),
+           "lane_gate_policy": {"aligned_short_live": {"tape_age": False}}}
+    with caplog.at_level(_lg.WARNING):
+        out = eval_all_gates(ctx, cfg)
+    r = out["results"]["tape_age"]
+    assert r["pass"] is False
+    assert r.get("via") != "lane_gate_policy"
+    assert out["blocked"] is True
+    assert "[gate][LANE-POLICY]" in caplog.text
+    assert "not lane-exemptable" in caplog.text
+
+
+def test_profile_gate_bars_cannot_override_tape_age(monkeypatch, caplog):
+    _stub_classic_age(monkeypatch, 1.5)
+    monkeypatch.setattr(config_store, "read_model_profile_for_model",
+                        lambda name: {"gate_bars": {
+                            "tape_age_gate": {"mode": "live",
+                                              "min_tape_age_h": 1.0}}})
+    ctx = _ctx(primary_model="seat-x")
+    with caplog.at_level(_lg.WARNING):
+        out = eval_all_gates(ctx, {"tape_age_gate": dict(CFG_LIVE)})
+    assert out["results"]["tape_age"]["pass"] is False
+    assert out["blocked"] is True
+    assert "[config] seat gate_bars tape_age_gate ignored" in caplog.text
+
+
+def test_apply_seat_gate_bars_preserves_top_level_tape_age(monkeypatch, caplog):
+    monkeypatch.setattr(config_store, "read_model_profile_for_model",
+                        lambda name: {"gate_bars": {
+                            "tape_age_gate": {"mode": "live",
+                                              "min_tape_age_h": 1.0}}})
+    cfg = {"tape_age_gate": dict(CFG_LIVE)}
+    with caplog.at_level(_lg.WARNING):
+        merged = config_store.apply_seat_gate_bars(cfg, "seat-x")
+    assert merged["tape_age_gate"]["mode"] == "live"
+    assert merged["tape_age_gate"]["min_tape_age_h"] == 2.0
+    assert "[config] seat gate_bars tape_age_gate ignored" in caplog.text
+
+
+def test_maybe_execute_shadow_logs_classic_marker(monkeypatch, caplog):
+    from test_cleanup import _analysis, _exec_baseline
+    ex, _, _ = _exec_baseline(monkeypatch, {
+        "runner_entry_gate": {"enabled": True, "min_confidence": 0.65,
+                              "min_composite": 30.0, "allow_shorts": True},
+        "tape_age_gate": dict(CFG_SHADOW),
+    })
+    monkeypatch.setattr(executor, "_coin_tape_age_read", lambda coin: 1.0)
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", lambda coin: 1.0)
+    a = _analysis(verdict="SHORT", side="short", confidence=0.85,
+                  composite_score=50.0, downtrend_momentum_fired=True,
+                  volume_spike_fired=True, breakout_fired=True,
+                  market_volume_24h_usd=1_000_000_000.0)
+    with caplog.at_level(_lg.WARNING):
+        r = ex.maybe_execute(a)
+    assert r["executed"] is True
+    assert "[gate][SHADOW] tape_age WOULD HAVE BLOCKED" in caplog.text
+    assert "[gate][TAPE-AGE][SHADOW] WOULD SKIP" in caplog.text
+
+
+def test_maybe_execute_sidestep_lane_policy_cannot_exempt_tape_age(monkeypatch):
+    from test_cleanup import _analysis, _exec_baseline
+    ex, _, _ = _exec_baseline(monkeypatch, {
+        "runner_entry_gate": {"enabled": True, "min_confidence": 0.65,
+                              "min_composite": 30.0, "allow_shorts": True,
+                              "bypass_sidestep_overrides": True},
+        "tape_age_gate": dict(CFG_LIVE),
+        "lane_gate_policy": {"aligned_short_live": {"tape_age": False}},
+    })
+    monkeypatch.setattr(executor, "_coin_tape_age_read", lambda coin: 1.0)
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", lambda coin: 1.0)
+    a = _analysis(verdict="SHORT", side="short", confidence=0.85,
+                  composite_score=50.0, downtrend_momentum_fired=True,
+                  volume_spike_fired=True, breakout_fired=True,
+                  market_volume_24h_usd=1_000_000_000.0,
+                  sidestep_override=True, cohort_tag="aligned_short_live")
+    r = ex.maybe_execute(a)
+    assert r["executed"] is False
+    assert any("tape_age: SHORT" in x for x in r.get("blocked_by", []))
+
+
+def test_maybe_execute_profile_gate_bars_cannot_loosen_tape_age(monkeypatch):
+    from test_cleanup import _analysis, _exec_baseline
+    ex, _, _ = _exec_baseline(monkeypatch, {
+        "runner_entry_gate": {"enabled": False},
+        "tape_age_gate": dict(CFG_LIVE),
+    })
+    monkeypatch.setattr(config_store, "read_model_profile_for_model",
+                        lambda name: {"gate_bars": {
+                            "tape_age_gate": {"mode": "live",
+                                              "min_tape_age_h": 1.0}}})
+    monkeypatch.setattr(executor, "_coin_tape_age_read", lambda coin: 1.5)
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", lambda coin: 1.5)
+    a = _analysis(verdict="SHORT", side="short", confidence=0.85,
+                  composite_score=50.0, downtrend_momentum_fired=True,
+                  volume_spike_fired=True, breakout_fired=True,
+                  market_volume_24h_usd=1_000_000_000.0)
+    r = ex.maybe_execute(a)
+    assert r["executed"] is False
+    assert any("tape_age: SHORT" in x for x in r.get("blocked_by", []))

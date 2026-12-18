@@ -2981,7 +2981,12 @@ def coin_tape_age_read(coin: str) -> Optional[float]:
         cf = coin_features(bars, int(time.time() * 1000)) if bars else None
         if not isinstance(cf, dict):
             return None
-        return _as_finite_float(cf.get("tape_age_h"))
+        raw_age = cf.get("tape_age_h")
+        # Producer arithmetic yields float; a bool (True==1.0) must not be
+        # read as a 1h sensor value (reviewer nit, 2026-12-18).
+        if isinstance(raw_age, bool):
+            return None
+        return _as_finite_float(raw_age)
     except Exception:
         return None
 
@@ -3042,7 +3047,12 @@ def tape_age_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
                                "threshold — fail-closed at default %.1fh" % min_age)
             else:
                 return {"pass": True}
-    age = coin_tape_age_read(ctx.coin)
+    try:
+        age = coin_tape_age_read(ctx.coin)
+    except Exception:
+        # Helper contract is fail-open; wrap at the classic call site too so a
+        # violated helper contract cannot raise into the decision path (nit).
+        age = None
     if age is None:
         return {"pass": True}
     if age >= min_age:
@@ -3924,6 +3934,16 @@ def _apply_lane_gate_policy(ctx: GateContext, effective_config: Dict[str, Any],
             for gate_name, allowed in lane_pol.items():
                 if allowed is not False:
                     continue  # true/unknown = gate stays on (fail-safe)
+                # Tape-age SHORT quality bar is a global entry filter, not a
+                # lane-scoped gate: generic lane_gate_policy must not release
+                # it (reviewer adversarial probe 2026-12-18; owner ruling
+                # 2026-12-17/18). Policy entry has NO effect; gate stays ON.
+                if gate_name == "tape_age":
+                    logger.warning(
+                        f"[gate][LANE-POLICY] lane={lane} gate=tape_age: "
+                        "global SHORT quality bar is not lane-exemptable — "
+                        "policy entry has NO effect")
+                    continue
                 prior = results.get(gate_name)
                 if prior is None:
                     logger.warning(
@@ -4124,9 +4144,22 @@ def eval_all_gates(
     # Tape-age SHORT quality bar (owner ruling 2026-12-17/18, t_d6f67b77):
     # classic-pipeline twin of the runner-gate check — sidestep-bypass entries
     # skip the runner gate, so this is their only block surface. SHORT-only;
-    # LONG entries pass untouched. mode off/shadow/live.
-    results["tape_age"] = tape_age_gate(
-        ctx, effective_config.get("tape_age_gate") or {})
+    # LONG entries pass untouched. Conditional registration preserves
+    # byte-identity for LONG / absent / mode-off (reviewer finding 2026-12-18):
+    # only SHORT + armed (shadow/live) or malformed-present top-level config
+    # adds the result key. Absent/off/unknown-mode dicts skip the gate entirely
+    # (zero fetches, no key).
+    _taage_cfg = effective_config.get("tape_age_gate")
+    _taage_armed = (
+        isinstance(_taage_cfg, dict)
+        and str(_taage_cfg.get("mode", "off")).strip().lower() in ("shadow", "live")
+    )
+    if str(ctx.trade_side).lower() == "short" and (
+        _taage_armed
+        or (_taage_cfg is not None and _taage_cfg is not False
+            and not isinstance(_taage_cfg, dict))
+    ):
+        results["tape_age"] = tape_age_gate(ctx, _taage_cfg)
     # Signed over-extension WOULD-VETO accrual (t_f0c07370, 2026-11-20): the
     # seat's conviction RISES with extension and the mirror prices the
     # ext>=10% & conf>0.62 cell at -37.03 BN2, while both prompt fixes failed
