@@ -1,0 +1,249 @@
+"""A/B shadow signals: early-cut at -1.5% spot (A) and paired max_loss 2.0 /
+risk_per_trade_pct 0.0021 (B). Both are log-only accrual; never alter live
+exits or sizing. Tests pin the log lines, one-log-per-position, fail-open
+malformed config, and executor sizing wiring."""
+
+import logging
+import time
+
+import pytest
+
+from hermes_trader.agents import dsl_exit
+from hermes_trader.agents.dsl_exit import DSLTracker, ExitPolicy
+
+
+def _policy(max_loss_pct=5.0, max_loss_roe_pct=30.0, protect_pct=1.5):
+    return ExitPolicy(
+        max_loss_pct=max_loss_pct,
+        max_loss_roe_pct=max_loss_roe_pct,
+        protect_pct=protect_pct,
+        retrace_threshold=0.30,
+        hard_timeout_minutes=180.0,
+    )
+
+
+def _tracker(tmp_path, monkeypatch, policy=None, leverage=5):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    monkeypatch.setattr(dsl_exit, "_active_positions", {})
+    return DSLTracker("BTC", "long", 100.0, time.time(), policy or _policy(), leverage=leverage)
+
+
+def _records(caplog, marker):
+    return [r for r in caplog.records if marker in r.getMessage()]
+
+
+def test_early_cut_shadow_logs_once_and_never_exits(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "early_cut_shadow": {"enabled": True, "depth_pct": 1.5},
+    })
+    t = _tracker(tmp_path, monkeypatch)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(98.5)  # long: -1.5% spot exactly
+    assert v.exit is False
+    recs = _records(caplog, "early_cut WOULD HAVE EXITED")
+    assert len(recs) == 1
+    msg = recs[0].getMessage()
+    assert "NOT exiting" in msg
+    assert "unrealized -1.50%" in msg
+    assert "shadow accrual, A" in msg
+
+    caplog.clear()
+    v2 = t.check(97.0)  # deeper loss, same position: no second log
+    assert v2.exit is False
+    assert _records(caplog, "early_cut WOULD HAVE EXITED") == []
+
+
+def test_early_cut_shadow_threshold_and_disabled(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "early_cut_shadow": {"enabled": True, "depth_pct": 1.5},
+    })
+    t = _tracker(tmp_path, monkeypatch)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(98.6)  # -1.4% spot: below threshold, no fire
+    assert v.exit is False
+    assert _records(caplog, "early_cut WOULD HAVE EXITED") == []
+
+    v2 = t.check(98.5)
+    assert v2.exit is False
+    assert len(_records(caplog, "early_cut WOULD HAVE EXITED")) == 1
+
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "early_cut_shadow": {"enabled": False, "depth_pct": 1.5},
+    })
+    t2 = _tracker(tmp_path, monkeypatch)
+    caplog.clear()
+    v3 = t2.check(98.5)
+    assert v3.exit is False
+    assert _records(caplog, "early_cut WOULD HAVE EXITED") == []
+
+
+def test_early_cut_shadow_malformed_config_is_inert(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "early_cut_shadow": {"enabled": True, "depth_pct": "bad"},
+    })
+    t = _tracker(tmp_path, monkeypatch)
+    caplog.set_level(logging.WARNING)
+    v = t.check(98.5)
+    assert v.exit is False
+    assert _records(caplog, "early_cut WOULD HAVE EXITED") == []
+
+
+def test_paired_stop_shadow_logs_once_and_never_exits(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
+        },
+    })
+    t = _tracker(tmp_path, monkeypatch, leverage=5)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(98.0)  # long: loss 2.0% spot == shadow cap
+    assert v.exit is False  # live cap is 5%; phase1 floor 95; no live exit
+    recs = _records(caplog, "paired_stop_sizing WOULD HAVE EXITED")
+    assert len(recs) == 1
+    msg = recs[0].getMessage()
+    assert "shadow cap 2.00% spot" in msg
+    assert "live cap 5.00% spot" in msg
+    assert "NOT exiting" in msg
+    assert "shadow accrual, B" in msg
+
+    caplog.clear()
+    v2 = t.check(97.0)  # loss 3.0%, still above live 5% cap: no second log
+    assert v2.exit is False
+    assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+
+def test_paired_stop_shadow_fires_before_live_max_loss(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
+        },
+    })
+    t = _tracker(tmp_path, monkeypatch, leverage=5)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(95.0)  # loss 5.0% == live max_loss cap
+    assert v.exit is True and "max_loss" in v.reason
+    recs = _records(caplog, "paired_stop_sizing WOULD HAVE EXITED")
+    assert len(recs) == 1
+    assert "shadow cap 2.00% spot" in recs[0].getMessage()
+
+
+def test_paired_stop_shadow_respects_roe_cap(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
+        },
+    })
+    t = _tracker(tmp_path, monkeypatch, leverage=20)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(98.5)  # loss 1.5% spot; ROE cap 30/20 = 1.5 binds shadow cap
+    assert v.exit is True and "max_loss" in v.reason
+    recs = _records(caplog, "paired_stop_sizing WOULD HAVE EXITED")
+    assert len(recs) == 1
+    assert "shadow cap 1.50% spot" in recs[0].getMessage()
+
+
+def test_paired_stop_shadow_disabled_and_malformed(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "paired_stop_sizing_shadow": {"enabled": False, "max_loss_pct": 2.0},
+    })
+    t = _tracker(tmp_path, monkeypatch, leverage=5)
+    caplog.set_level(logging.WARNING)
+    v = t.check(95.0)
+    assert v.exit is True
+    assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "paired_stop_sizing_shadow": {"enabled": True, "max_loss_pct": "bad"},
+    })
+    t2 = _tracker(tmp_path, monkeypatch, leverage=5)
+    caplog.clear()
+    v2 = t2.check(95.0)
+    assert v2.exit is True
+    assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+
+def test_shadow_logged_flags_survive_state_roundtrip(tmp_path, monkeypatch):
+    t = _tracker(tmp_path, monkeypatch)
+    t._early_cut_shadow_logged = True
+    t._paired_stop_shadow_logged = True
+    d = dsl_exit._tracker_to_dict(t)
+    t2 = dsl_exit._tracker_from_dict(d)
+    assert t2._early_cut_shadow_logged is True
+    assert t2._paired_stop_shadow_logged is True
+
+
+def test_executor_paired_stop_shadow_sizing_logs_without_resizing(monkeypatch, caplog):
+    from test_cleanup import _analysis, _exec_baseline
+
+    cfg = {
+        "leverage": 5,
+        "dsl_exit": {
+            "max_loss_pct": 5.0, "max_loss_roe_pct": 30.0,
+            "protect_pct": 0.5, "retrace_threshold": 0.3,
+            "hard_timeout_minutes": 180.0,
+        },
+        "atr_risk_sizing": {
+            "enabled": True, "risk_per_trade_pct": 0.0053,
+            "sizing_basis": "primary_stop",
+        },
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
+        },
+    }
+    ex, captured, _ = _exec_baseline(monkeypatch, cfg)
+    caplog.set_level(logging.WARNING)
+
+    r = ex.maybe_execute(_analysis())
+    assert r["executed"] is True, r
+    recs = _records(caplog, "paired_stop_sizing WOULD HAVE SIZED")
+    assert len(recs) == 1
+    msg = recs[0].getMessage()
+    assert "notional $105" in msg
+    assert "live notional $106" in msg
+    assert "NOT resizing" in msg
+    assert "shadow accrual, B" in msg
+    # Live sizing unchanged: 106 notional / mid 100 = 1.06 coin.
+    assert abs(captured["size"] - 1.06) < 1e-6
+
+
+def test_executor_paired_stop_shadow_sizing_disabled_and_malformed(monkeypatch, caplog):
+    from test_cleanup import _analysis, _exec_baseline
+
+    base = {
+        "leverage": 5,
+        "dsl_exit": {
+            "max_loss_pct": 5.0, "max_loss_roe_pct": 30.0,
+            "protect_pct": 0.5, "retrace_threshold": 0.3,
+            "hard_timeout_minutes": 180.0,
+        },
+        "atr_risk_sizing": {
+            "enabled": True, "risk_per_trade_pct": 0.0053,
+            "sizing_basis": "primary_stop",
+        },
+    }
+    ex, captured, _ = _exec_baseline(monkeypatch, {
+        **base,
+        "paired_stop_sizing_shadow": {"enabled": False, "max_loss_pct": 2.0},
+    })
+    caplog.set_level(logging.WARNING)
+    r = ex.maybe_execute(_analysis())
+    assert r["executed"] is True, r
+    assert _records(caplog, "paired_stop_sizing WOULD HAVE SIZED") == []
+    assert abs(captured["size"] - 1.06) < 1e-6
+
+    ex2, captured2, _ = _exec_baseline(monkeypatch, {
+        **base,
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": "bad", "risk_per_trade_pct": 0.0021,
+        },
+    })
+    caplog.clear()
+    r2 = ex2.maybe_execute(_analysis())
+    assert r2["executed"] is True, r2
+    assert _records(caplog, "paired_stop_sizing WOULD HAVE SIZED") == []
+    assert abs(captured2["size"] - 1.06) < 1e-6

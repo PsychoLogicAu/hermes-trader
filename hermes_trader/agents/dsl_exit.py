@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -235,6 +236,18 @@ def effective_max_loss_from_config(dsl_cfg: Dict[str, Any] | None, leverage: int
         leverage, entry_atr_pct)
 
 
+def _shadow_config() -> Dict[str, Any]:
+    """Read root shadow-signal blocks from live config. Fail-open: {} on any problem."""
+    try:
+        from hermes_trader.agents.config_store import read_agent_config
+        cfg = read_agent_config()
+        if isinstance(cfg, dict):
+            return cfg
+    except Exception as e:  # noqa: BLE001 — shadow accrual must never break the loop
+        logger.debug(f"[dsl] shadow config read failed: {e}")
+    return {}
+
+
 class DSLTracker:
     """Tracks DSL state for a single open position.
 
@@ -283,6 +296,9 @@ class DSLTracker:
         # never CLOSEd it. None until the first check() tick (also after a
         # restart, until the next tick rehydrates a live mark).
         self.last_mark_px: Optional[float] = None
+        # A/B shadow-signal accrual flags (one log per position per signal; persisted)
+        self._early_cut_shadow_logged = False
+        self._paired_stop_shadow_logged = False
 
     def refresh_entry_basis(self, new_entry_px: float, new_size: float) -> None:
         """Adopt the exchange's average entryPx after a position ADD.
@@ -404,6 +420,47 @@ class DSLTracker:
         effective_max_loss = min(spot_cap, pol.max_loss_roe_pct / lev)
         # Reason string surfaces both inputs so it's obvious post-hoc
         # which cap was binding for a given exit.
+
+        # ── A/B shadow signals (log-only accrual) ─────────────────────
+        # A: early-cut at -1.5% spot (shadow-only; never exits).
+        # B: paired max_loss_pct 2.0 + risk_per_trade_pct 0.0021 (shadow-only;
+        #    never resizes or exits live). Both read root config blocks.
+        try:
+            _shadow_root = _shadow_config()
+            _early_cfg = _shadow_root.get("early_cut_shadow", {}) or {}
+            if isinstance(_early_cfg, dict) and _early_cfg.get("enabled") is True \
+                    and not self._early_cut_shadow_logged:
+                _early_depth = float(_early_cfg.get("depth_pct", 0.0) or 0.0)
+                if math.isfinite(_early_depth) and _early_depth > 0 \
+                        and math.isfinite(upct) and upct <= -_early_depth:
+                    logger.warning(
+                        f"[dsl][SHADOW] early_cut WOULD HAVE EXITED "
+                        f"{self.coin}_{self.side} at {mark_px} "
+                        f"({elapsed_min:.0f}min, unrealized {upct:+.2f}% <= "
+                        f"-{_early_depth:.2f}%, entry {self.entry_px}, "
+                        f"peak {self.peak_px}, leverage {lev}x) — NOT exiting "
+                        f"(shadow accrual, A)")
+                    self._early_cut_shadow_logged = True
+            _paired_cfg = _shadow_root.get("paired_stop_sizing_shadow", {}) or {}
+            if isinstance(_paired_cfg, dict) and _paired_cfg.get("enabled") is True \
+                    and not self._paired_stop_shadow_logged:
+                _shadow_max_loss = float(_paired_cfg.get("max_loss_pct", 0.0) or 0.0)
+                if math.isfinite(_shadow_max_loss) and _shadow_max_loss > 0 \
+                        and math.isfinite(upct):
+                    _shadow_eff = min(_shadow_max_loss, float(pol.max_loss_roe_pct) / lev)
+                    _loss_pct = max(0.0, -upct)
+                    if math.isfinite(_shadow_eff) and _loss_pct >= _shadow_eff:
+                        logger.warning(
+                            f"[dsl][SHADOW] paired_stop_sizing WOULD HAVE EXITED "
+                            f"{self.coin}_{self.side} at {mark_px} "
+                            f"({elapsed_min:.0f}min, loss {_loss_pct:.2f}% >= "
+                            f"shadow cap {_shadow_eff:.2f}% spot; live cap "
+                            f"{effective_max_loss:.2f}% spot; shadow max_loss_pct "
+                            f"{_shadow_max_loss:.2f}%, roe_cap {pol.max_loss_roe_pct}/{lev}x) "
+                            f"— NOT exiting (shadow accrual, B)")
+                        self._paired_stop_shadow_logged = True
+        except Exception as e:  # noqa: BLE001 — accrual must never break the loop
+            logger.debug(f"[dsl] A/B shadow accrual skipped: {e}")
 
         # ── Stale-flat timeout ────────────────────────────────────────
         # Only for positions that never armed phase-2: peak profit < protect.
@@ -661,6 +718,8 @@ def _tracker_to_dict(t: DSLTracker) -> Dict[str, Any]:
         "mark_peak_px": t.mark_peak_px,
         "consecutive_breaches": t.consecutive_breaches,
         "last_floor": t._last_floor,
+        "early_cut_shadow_logged": t._early_cut_shadow_logged,
+        "paired_stop_shadow_logged": t._paired_stop_shadow_logged,
         "policy": asdict(t.policy),
     }
 
@@ -709,6 +768,8 @@ def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
     t.consecutive_breaches = int(d.get("consecutive_breaches", 0))
     lf = d.get("last_floor")
     t._last_floor = float(lf) if lf is not None else None
+    t._early_cut_shadow_logged = bool(d.get("early_cut_shadow_logged", False))
+    t._paired_stop_shadow_logged = bool(d.get("paired_stop_shadow_logged", False))
     return t
 
 
