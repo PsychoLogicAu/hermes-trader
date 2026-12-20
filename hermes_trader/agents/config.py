@@ -125,6 +125,10 @@ TRIGGER_CONFIG: Dict[str, Any] = {
         # top-decile class (~4pp) as hot= in the line. Accrual-only until the
         # n>=40 cross-regime re-judge (see WATCHLIST C.21).
         "fav_tail_shadow": {"enabled": False, "threshold_pp": 4.0},
+        # A/B shadow signals (2026-12-20, owner request): log-only accrual.
+        # A: early-cut at -1.5% spot; B: paired max_loss_pct 2.0 + risk_per_trade_pct 0.0021.
+        "early_cut_shadow": {"enabled": False, "depth_pct": 1.5},
+        "paired_stop_sizing_shadow": {"enabled": False, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021},
         # Daily giveback lock — once day peaks, no new entries if PnL retraces > halt_pct
         "daily_giveback_halt_pct": 0.0,
         "daily_giveback_min_peak_usd": 20.0,

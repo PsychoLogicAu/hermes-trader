@@ -48,7 +48,7 @@ from hermes_trader.agents.dsl_exit import (
 )
 from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
-from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check
+from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float
 from hermes_trader.agents.chase_shadow import log_chase_shadow
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
@@ -1036,6 +1036,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     never loop.
     """
     config = read_agent_config()
+    if not isinstance(config, dict):
+        config = {}
     mode = str(config.get("mode", "OFF")).upper()
 
     if mode == "OFF":
@@ -1725,6 +1727,40 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 f"[executor] primary-stop equal-risk sizing {coin}: notional ${trade_notional:.0f} "
                 f"(risk ${trade_notional*_stop_frac:.2f} @ {_stop_frac*100:.2f}% stop"
                 f"{', clamped:'+','.join(_clamped) if _clamped else ''})")
+            # ── B shadow sizing (paired max_loss_pct 2.0 + risk_per_trade_pct 0.0021)
+            # Log-only: never touches trade_notional. Config block
+            # `paired_stop_sizing_shadow` {enabled, max_loss_pct, risk_per_trade_pct}.
+            try:
+                _ps_shadow = config.get("paired_stop_sizing_shadow", {}) or {}
+                if isinstance(_ps_shadow, dict) and _ps_shadow.get("enabled") is True:
+                    _shadow_risk_pct = _shadow_finite_float(_ps_shadow.get("risk_per_trade_pct"))
+                    _shadow_max_loss = _shadow_finite_float(_ps_shadow.get("max_loss_pct"))
+                    if _shadow_risk_pct is not None and _shadow_risk_pct > 0 \
+                            and _shadow_max_loss is not None and _shadow_max_loss > 0:
+                        _shadow_stop_frac = min(_shadow_max_loss, _max_roe / _lev) / 100.0
+                        if math.isfinite(_shadow_stop_frac) and _shadow_stop_frac > 0:
+                            _shadow_notional = (_shadow_risk_pct * size_equity) / _shadow_stop_frac
+                            _shadow_clamped = []
+                            if _shadow_notional > _max_by_lev:
+                                _shadow_notional = _max_by_lev
+                                _shadow_clamped.append("max_leverage")
+                            if _cap > 0 and _shadow_notional > _cap:
+                                _shadow_notional = _cap
+                                _shadow_clamped.append("notional_cap")
+                            logger.warning(
+                                f"[gate][SHADOW] paired_stop_sizing WOULD HAVE SIZED {coin} "
+                                f"notional ${_shadow_notional:.0f} (risk "
+                                f"${_shadow_notional*_shadow_stop_frac:.2f} @ "
+                                f"{_shadow_stop_frac*100:.2f}% shadow stop; shadow "
+                                f"max_loss_pct {_shadow_max_loss:.2f}%, shadow "
+                                f"risk_per_trade_pct {_shadow_risk_pct:.4f}; live "
+                                f"notional ${trade_notional:.0f}, live risk_per_trade_pct "
+                                f"{_risk_pct:.4f}, live stop {_stop_frac*100:.2f}%, "
+                                f"leverage {_lev_cap}x, analysis_id {analysis['id']}"
+                                f"{', clamped:'+','.join(_shadow_clamped) if _shadow_clamped else ''}) "
+                                f"— NOT resizing (shadow accrual, B)")
+            except Exception as e:  # noqa: BLE001 — accrual must never break the loop
+                logger.debug(f"[executor] paired_stop_sizing shadow accrual skipped: {e}")
         else:
             _sz = atr_equal_risk_notional(
                 equity=size_equity,
