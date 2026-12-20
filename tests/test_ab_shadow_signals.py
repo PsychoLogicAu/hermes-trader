@@ -39,6 +39,7 @@ def test_shadow_finite_float_rejects_json_booleans():
     assert _shadow_finite_float(True) is None
     assert _shadow_finite_float(False) is None
     assert _shadow_finite_float(1.5) == 1.5
+    assert _shadow_finite_float("1.5") == 1.5
     assert _shadow_finite_float(float("inf")) is None
     assert _shadow_finite_float("1e999") is None
 
@@ -389,6 +390,22 @@ def test_dsl_check_config_read_failure_returns_live_verdict(tmp_path, monkeypatc
     assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
 
 
+def test_dsl_shadow_numeric_strings_are_accepted(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
+        "early_cut_shadow": {"enabled": True, "depth_pct": "1.5"},
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": "2.0", "risk_per_trade_pct": "0.0021",
+        },
+    })
+    t = _tracker(tmp_path, monkeypatch, leverage=5)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(98.0)
+    assert v.exit is False
+    assert len(_records(caplog, "early_cut WOULD HAVE EXITED")) == 1
+    assert len(_records(caplog, "paired_stop_sizing WOULD HAVE EXITED")) == 1
+
+
 def test_dsl_shadow_reads_real_config_store_root_blocks(tmp_path, monkeypatch, caplog):
     import hermes_trader.agents.config_store as cs
 
@@ -572,3 +589,32 @@ def test_executor_paired_stop_shadow_sizing_clamps_to_notional_cap(monkeypatch, 
     assert "clamped:notional_cap" in msg
     # Live sizing is also cap-bound here: 50 notional / mid 100 = 0.5 coin.
     assert abs(captured["size"] - 0.5) < 1e-6
+
+
+def test_executor_paired_stop_shadow_sizing_numeric_strings_accepted(monkeypatch, caplog):
+    from test_cleanup import _analysis, _exec_baseline
+
+    cfg = {
+        "leverage": 5,
+        "dsl_exit": {
+            "max_loss_pct": 5.0, "max_loss_roe_pct": 30.0,
+            "protect_pct": 0.5, "retrace_threshold": 0.3,
+            "hard_timeout_minutes": 180.0,
+        },
+        "atr_risk_sizing": {
+            "enabled": True, "risk_per_trade_pct": 0.0053,
+            "sizing_basis": "primary_stop",
+        },
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": "2.0", "risk_per_trade_pct": "0.0021",
+        },
+    }
+    ex, captured, _ = _exec_baseline(monkeypatch, cfg)
+    caplog.set_level(logging.WARNING)
+
+    r = ex.maybe_execute(_analysis())
+    assert r["executed"] is True, r
+    recs = _records(caplog, "paired_stop_sizing WOULD HAVE SIZED")
+    assert len(recs) == 1
+    assert "WOULD HAVE SIZED BTC notional $105" in recs[0].getMessage()
+    assert abs(captured["size"] - 1.06) < 1e-6
