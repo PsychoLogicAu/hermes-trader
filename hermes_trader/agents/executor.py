@@ -48,7 +48,7 @@ from hermes_trader.agents.dsl_exit import (
 )
 from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
-from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check
+from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _as_finite_float
 from hermes_trader.agents.chase_shadow import log_chase_shadow
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
@@ -1731,10 +1731,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             try:
                 _ps_shadow = config.get("paired_stop_sizing_shadow", {}) or {}
                 if isinstance(_ps_shadow, dict) and _ps_shadow.get("enabled") is True:
-                    _shadow_risk_pct = float(_ps_shadow.get("risk_per_trade_pct", 0.0) or 0.0)
-                    _shadow_max_loss = float(_ps_shadow.get("max_loss_pct", 0.0) or 0.0)
-                    if math.isfinite(_shadow_risk_pct) and _shadow_risk_pct > 0 \
-                            and math.isfinite(_shadow_max_loss) and _shadow_max_loss > 0:
+                    _shadow_risk_pct = _as_finite_float(_ps_shadow.get("risk_per_trade_pct"))
+                    _shadow_max_loss = _as_finite_float(_ps_shadow.get("max_loss_pct"))
+                    if _shadow_risk_pct is not None and _shadow_risk_pct > 0 \
+                            and _shadow_max_loss is not None and _shadow_max_loss > 0:
                         _shadow_stop_frac = min(_shadow_max_loss, _max_roe / _lev) / 100.0
                         if math.isfinite(_shadow_stop_frac) and _shadow_stop_frac > 0:
                             _shadow_notional = (_shadow_risk_pct * size_equity) / _shadow_stop_frac

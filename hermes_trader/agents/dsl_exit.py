@@ -36,6 +36,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from hermes_trader.agents.risk_gates import _as_finite_float
+
 logger = logging.getLogger(__name__)
 
 # Persist tracker state so a daemon restart doesn't lose peak/floor ratchets.
@@ -425,13 +427,20 @@ class DSLTracker:
         # A: early-cut at -1.5% spot (shadow-only; never exits).
         # B: paired max_loss_pct 2.0 + risk_per_trade_pct 0.0021 (shadow-only;
         #    never resizes or exits live). Both read root config blocks.
+        # Each signal gets its own try/except so a malformed A block cannot
+        # suppress valid B accrual (and vice versa).
         try:
             _shadow_root = _shadow_config()
+        except Exception as e:  # noqa: BLE001 — shadow accrual must never break the loop
+            logger.debug(f"[dsl] shadow config read failed: {e}")
+            _shadow_root = {}
+        _shadow_flags_changed = False
+        try:
             _early_cfg = _shadow_root.get("early_cut_shadow", {}) or {}
             if isinstance(_early_cfg, dict) and _early_cfg.get("enabled") is True \
                     and not self._early_cut_shadow_logged:
-                _early_depth = float(_early_cfg.get("depth_pct", 0.0) or 0.0)
-                if math.isfinite(_early_depth) and _early_depth > 0 \
+                _early_depth = _as_finite_float(_early_cfg.get("depth_pct"))
+                if _early_depth is not None and _early_depth > 0 \
                         and math.isfinite(upct) and upct <= -_early_depth:
                     logger.warning(
                         f"[dsl][SHADOW] early_cut WOULD HAVE EXITED "
@@ -441,11 +450,15 @@ class DSLTracker:
                         f"peak {self.peak_px}, leverage {lev}x) — NOT exiting "
                         f"(shadow accrual, A)")
                     self._early_cut_shadow_logged = True
+                    _shadow_flags_changed = True
+        except Exception as e:  # noqa: BLE001 — accrual must never break the loop
+            logger.debug(f"[dsl] early_cut shadow accrual skipped: {e}")
+        try:
             _paired_cfg = _shadow_root.get("paired_stop_sizing_shadow", {}) or {}
             if isinstance(_paired_cfg, dict) and _paired_cfg.get("enabled") is True \
                     and not self._paired_stop_shadow_logged:
-                _shadow_max_loss = float(_paired_cfg.get("max_loss_pct", 0.0) or 0.0)
-                if math.isfinite(_shadow_max_loss) and _shadow_max_loss > 0 \
+                _shadow_max_loss = _as_finite_float(_paired_cfg.get("max_loss_pct"))
+                if _shadow_max_loss is not None and _shadow_max_loss > 0 \
                         and math.isfinite(upct):
                     _shadow_eff = min(_shadow_max_loss, float(pol.max_loss_roe_pct) / lev)
                     _loss_pct = max(0.0, -upct)
@@ -459,8 +472,13 @@ class DSLTracker:
                             f"{_shadow_max_loss:.2f}%, roe_cap {pol.max_loss_roe_pct}/{lev}x) "
                             f"— NOT exiting (shadow accrual, B)")
                         self._paired_stop_shadow_logged = True
+                        _shadow_flags_changed = True
         except Exception as e:  # noqa: BLE001 — accrual must never break the loop
-            logger.debug(f"[dsl] A/B shadow accrual skipped: {e}")
+            logger.debug(f"[dsl] paired_stop_sizing shadow accrual skipped: {e}")
+        if _shadow_flags_changed:
+            # Persist immediately: several live-exit early returns below do not
+            # reach the normal floor/peak save path.
+            _save_state()
 
         # ── Stale-flat timeout ────────────────────────────────────────
         # Only for positions that never armed phase-2: peak profit < protect.
