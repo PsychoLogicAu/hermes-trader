@@ -36,7 +36,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from hermes_trader.agents.risk_gates import _as_finite_float
+from hermes_trader.agents.risk_gates import _shadow_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -439,7 +439,7 @@ class DSLTracker:
             _early_cfg = _shadow_root.get("early_cut_shadow", {}) or {}
             if isinstance(_early_cfg, dict) and _early_cfg.get("enabled") is True \
                     and not self._early_cut_shadow_logged:
-                _early_depth = _as_finite_float(_early_cfg.get("depth_pct"))
+                _early_depth = _shadow_finite_float(_early_cfg.get("depth_pct"))
                 if _early_depth is not None and _early_depth > 0 \
                         and math.isfinite(upct) and upct <= -_early_depth:
                     logger.warning(
@@ -457,7 +457,7 @@ class DSLTracker:
             _paired_cfg = _shadow_root.get("paired_stop_sizing_shadow", {}) or {}
             if isinstance(_paired_cfg, dict) and _paired_cfg.get("enabled") is True \
                     and not self._paired_stop_shadow_logged:
-                _shadow_max_loss = _as_finite_float(_paired_cfg.get("max_loss_pct"))
+                _shadow_max_loss = _shadow_finite_float(_paired_cfg.get("max_loss_pct"))
                 if _shadow_max_loss is not None and _shadow_max_loss > 0 \
                         and math.isfinite(upct):
                     _shadow_eff = min(_shadow_max_loss, float(pol.max_loss_roe_pct) / lev)

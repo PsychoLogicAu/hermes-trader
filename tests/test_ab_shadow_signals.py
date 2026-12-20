@@ -33,6 +33,16 @@ def _records(caplog, marker):
     return [r for r in caplog.records if marker in r.getMessage()]
 
 
+def test_shadow_finite_float_rejects_json_booleans():
+    from hermes_trader.agents.risk_gates import _shadow_finite_float
+
+    assert _shadow_finite_float(True) is None
+    assert _shadow_finite_float(False) is None
+    assert _shadow_finite_float(1.5) == 1.5
+    assert _shadow_finite_float(float("inf")) is None
+    assert _shadow_finite_float("1e999") is None
+
+
 def test_early_cut_shadow_logs_once_and_never_exits(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
         "early_cut_shadow": {"enabled": True, "depth_pct": 1.5},
@@ -280,7 +290,7 @@ def test_dsl_shadow_enabled_is_strict(tmp_path, monkeypatch, caplog):
 
 
 def test_dsl_shadow_numeric_finite_matrix(tmp_path, monkeypatch, caplog):
-    for depth in (float("inf"), float("nan"), "1e999", "-inf", 0, -1):
+    for depth in (float("inf"), float("nan"), "1e999", "-inf", 0, -1, True, False):
         monkeypatch.setattr(dsl_exit, "_shadow_config", lambda depth=depth: {
             "early_cut_shadow": {"enabled": True, "depth_pct": depth},
         })
@@ -292,10 +302,40 @@ def test_dsl_shadow_numeric_finite_matrix(tmp_path, monkeypatch, caplog):
 
 
 def test_dsl_paired_stop_shadow_numeric_finite_matrix(tmp_path, monkeypatch, caplog):
-    for max_loss in (float("inf"), float("nan"), "1e999", "-inf", 0, -1):
+    for max_loss in (float("inf"), float("nan"), "1e999", "-inf", 0, -1, True, False):
         monkeypatch.setattr(dsl_exit, "_shadow_config", lambda max_loss=max_loss: {
             "paired_stop_sizing_shadow": {
                 "enabled": True, "max_loss_pct": max_loss, "risk_per_trade_pct": 0.0021,
+            },
+        })
+        t = _tracker(tmp_path, monkeypatch, leverage=5)
+        caplog.set_level(logging.WARNING)
+        v = t.check(98.0)
+        assert v.exit is False
+        assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+
+def test_dsl_paired_stop_shadow_inf_at_roe_boundary_is_inert(tmp_path, monkeypatch, caplog):
+    # leverage=20 makes the ROE cap 30/20 = 1.5 bind; bare float(inf) would
+    # still produce a 1.50% shadow cap and emit a garbled marker.
+    for max_loss in (float("inf"), float("nan"), "1e999", True):
+        monkeypatch.setattr(dsl_exit, "_shadow_config", lambda max_loss=max_loss: {
+            "paired_stop_sizing_shadow": {
+                "enabled": True, "max_loss_pct": max_loss, "risk_per_trade_pct": 0.0021,
+            },
+        })
+        t = _tracker(tmp_path, monkeypatch, leverage=20)
+        caplog.set_level(logging.WARNING)
+        v = t.check(98.5)
+        assert v.exit is True and "max_loss" in v.reason  # live ROE cap still fires
+        assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+
+def test_dsl_paired_stop_shadow_enabled_is_strict(tmp_path, monkeypatch, caplog):
+    for enabled in ("false", 1, "true", None):
+        monkeypatch.setattr(dsl_exit, "_shadow_config", lambda enabled=enabled: {
+            "paired_stop_sizing_shadow": {
+                "enabled": enabled, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
             },
         })
         t = _tracker(tmp_path, monkeypatch, leverage=5)
@@ -413,6 +453,16 @@ def test_executor_paired_stop_shadow_sizing_strict_and_finite(monkeypatch, caplo
         {"enabled": True, "max_loss_pct": float("inf"), "risk_per_trade_pct": 0.0021},
         {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": float("nan")},
         {"enabled": True, "max_loss_pct": "1e999", "risk_per_trade_pct": 0.0021},
+        {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": float("inf")},
+        {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": "1e999"},
+        {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0},
+        {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": -1},
+        {"enabled": True, "max_loss_pct": 2.0},
+        {"enabled": True, "risk_per_trade_pct": 0.0021},
+        {"enabled": True, "max_loss_pct": True, "risk_per_trade_pct": 0.0021},
+        {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": True},
+        {"enabled": True, "max_loss_pct": False, "risk_per_trade_pct": 0.0021},
+        {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": False},
     ):
         ex, captured, _ = _exec_baseline(monkeypatch, {
             **base, "paired_stop_sizing_shadow": shadow,
@@ -422,3 +472,36 @@ def test_executor_paired_stop_shadow_sizing_strict_and_finite(monkeypatch, caplo
         assert r["executed"] is True, r
         assert _records(caplog, "paired_stop_sizing WOULD HAVE SIZED") == []
         assert abs(captured["size"] - 1.06) < 1e-6
+
+
+def test_executor_paired_stop_shadow_sizing_clamps_to_notional_cap(monkeypatch, caplog):
+    from test_cleanup import _analysis, _exec_baseline
+
+    cfg = {
+        "leverage": 5,
+        "max_trade_notional_usd": 50,
+        "dsl_exit": {
+            "max_loss_pct": 5.0, "max_loss_roe_pct": 30.0,
+            "protect_pct": 0.5, "retrace_threshold": 0.3,
+            "hard_timeout_minutes": 180.0,
+        },
+        "atr_risk_sizing": {
+            "enabled": True, "risk_per_trade_pct": 0.0053,
+            "sizing_basis": "primary_stop",
+        },
+        "paired_stop_sizing_shadow": {
+            "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
+        },
+    }
+    ex, captured, _ = _exec_baseline(monkeypatch, cfg)
+    caplog.set_level(logging.WARNING)
+
+    r = ex.maybe_execute(_analysis())
+    assert r["executed"] is True, r
+    recs = _records(caplog, "paired_stop_sizing WOULD HAVE SIZED")
+    assert len(recs) == 1
+    msg = recs[0].getMessage()
+    assert "notional $50" in msg
+    assert "clamped:notional_cap" in msg
+    # Live sizing is also cap-bound here: 50 notional / mid 100 = 0.5 coin.
+    assert abs(captured["size"] - 0.5) < 1e-6

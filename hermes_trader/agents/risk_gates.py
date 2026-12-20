@@ -4394,6 +4394,17 @@ def _as_finite_float(raw: Any) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
+def _shadow_finite_float(raw: Any) -> Optional[float]:
+    """Shadow-only config numeric knob.
+
+    JSON booleans are rejected explicitly: ``float(True)`` would otherwise
+    coerce to 1.0 and arm a shadow marker from a malformed ``true`` value.
+    """
+    if isinstance(raw, bool):
+        return None
+    return _as_finite_float(raw)
+
+
 def aligned_short_lane_emit(
     candidates: List[Dict[str, Any]],
     lane_cfg: Dict[str, Any],
