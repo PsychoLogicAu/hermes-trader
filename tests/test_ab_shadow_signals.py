@@ -365,6 +365,30 @@ def test_dsl_shadow_absent_keys_are_inert(tmp_path, monkeypatch, caplog):
         assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
 
 
+def test_shadow_config_read_failure_is_fail_open(monkeypatch):
+    import hermes_trader.agents.config_store as cs
+
+    def boom():
+        raise RuntimeError("synthetic config failure")
+
+    monkeypatch.setattr(cs, "read_agent_config", boom)
+    assert dsl_exit._shadow_config() == {}
+
+
+def test_dsl_check_config_read_failure_returns_live_verdict(tmp_path, monkeypatch, caplog):
+    def boom():
+        raise RuntimeError("synthetic config failure")
+
+    monkeypatch.setattr(dsl_exit, "_shadow_config", boom)
+    t = _tracker(tmp_path, monkeypatch, leverage=5)
+    caplog.set_level(logging.WARNING)
+
+    v = t.check(95.0)
+    assert v.exit is True and "max_loss" in v.reason
+    assert _records(caplog, "early_cut WOULD HAVE EXITED") == []
+    assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+
 def test_dsl_shadow_reads_real_config_store_root_blocks(tmp_path, monkeypatch, caplog):
     import hermes_trader.agents.config_store as cs
 
@@ -394,31 +418,51 @@ def test_legacy_state_defaults_shadow_flags_false(tmp_path, monkeypatch):
 
 
 def test_early_return_persists_shadow_flags(tmp_path, monkeypatch, caplog):
-    state_file = tmp_path / "dsl.json"
-    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(state_file))
-    monkeypatch.setattr(dsl_exit, "_shadow_config", lambda: {
-        "paired_stop_sizing_shadow": {
+    cases = (
+        ("a_only", {"early_cut_shadow": {"enabled": True, "depth_pct": 1.5}}, "early_cut_shadow_logged"),
+        ("b_only", {"paired_stop_sizing_shadow": {
             "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
-        },
-    })
-    t = _tracker(tmp_path, monkeypatch, leverage=5)
-    monkeypatch.setattr(dsl_exit, "_active_positions", {"BTC_long": t})
+        }}, "paired_stop_shadow_logged"),
+        ("both", {
+            "early_cut_shadow": {"enabled": True, "depth_pct": 1.5},
+            "paired_stop_sizing_shadow": {
+                "enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021,
+            },
+        }, "both"),
+    )
+    for idx, (name, shadow_cfg, expected) in enumerate(cases):
+        state_file = tmp_path / f"dsl_{name}.json"
+        monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(state_file))
+        monkeypatch.setattr(dsl_exit, "_shadow_config", lambda shadow_cfg=shadow_cfg: shadow_cfg)
+        t = _tracker(tmp_path, monkeypatch, leverage=5)
+        monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(state_file))
+        monkeypatch.setattr(dsl_exit, "_active_positions", {"BTC_long": t})
 
-    legacy = dsl_exit._tracker_to_dict(t)
-    legacy.pop("early_cut_shadow_logged")
-    legacy.pop("paired_stop_shadow_logged")
-    state_file.write_text(json.dumps({"version": 1, "positions": [legacy]}))
+        legacy = dsl_exit._tracker_to_dict(t)
+        legacy.pop("early_cut_shadow_logged")
+        legacy.pop("paired_stop_shadow_logged")
+        state_file.write_text(json.dumps({"version": 1, "positions": [legacy]}))
 
-    caplog.set_level(logging.WARNING)
-    v = t.check(95.0)  # live max_loss early return
-    assert v.exit is True and "max_loss" in v.reason
-    assert t._paired_stop_shadow_logged is True
+        caplog.set_level(logging.WARNING)
+        v = t.check(95.0)  # live max_loss early return
+        assert v.exit is True and "max_loss" in v.reason, name
 
-    data = json.loads(state_file.read_text())
-    row = next(p for p in data["positions"] if p["coin"] == "BTC" and p["side"] == "long")
-    assert row["paired_stop_shadow_logged"] is True
-    t2 = dsl_exit._tracker_from_dict(row)
-    assert t2._paired_stop_shadow_logged is True
+        if expected in ("early_cut_shadow_logged", "both"):
+            assert t._early_cut_shadow_logged is True, name
+        if expected in ("paired_stop_shadow_logged", "both"):
+            assert t._paired_stop_shadow_logged is True, name
+
+        data = json.loads(state_file.read_text())
+        row = next(p for p in data["positions"] if p["coin"] == "BTC" and p["side"] == "long")
+        if expected in ("early_cut_shadow_logged", "both"):
+            assert row["early_cut_shadow_logged"] is True, name
+        if expected in ("paired_stop_shadow_logged", "both"):
+            assert row["paired_stop_shadow_logged"] is True, name
+        t2 = dsl_exit._tracker_from_dict(row)
+        if expected in ("early_cut_shadow_logged", "both"):
+            assert t2._early_cut_shadow_logged is True, name
+        if expected in ("paired_stop_shadow_logged", "both"):
+            assert t2._paired_stop_shadow_logged is True, name
 
 
 def test_executor_paired_stop_shadow_sizing_clamps_to_leverage_cap(monkeypatch, caplog):
@@ -483,6 +527,8 @@ def test_executor_paired_stop_shadow_sizing_strict_and_finite(monkeypatch, caplo
         {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": True},
         {"enabled": True, "max_loss_pct": False, "risk_per_trade_pct": 0.0021},
         {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": False},
+        {"enabled": True, "max_loss_pct": 0, "risk_per_trade_pct": 0.0021},
+        {"enabled": True, "max_loss_pct": -1, "risk_per_trade_pct": 0.0021},
         {"max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021},
     ):
         ex, captured, _ = _exec_baseline(monkeypatch, {
