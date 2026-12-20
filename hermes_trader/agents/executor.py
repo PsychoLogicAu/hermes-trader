@@ -1036,6 +1036,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     never loop.
     """
     config = read_agent_config()
+    if not isinstance(config, dict):
+        config = {}
     mode = str(config.get("mode", "OFF")).upper()
 
     if mode == "OFF":

@@ -345,6 +345,26 @@ def test_dsl_paired_stop_shadow_enabled_is_strict(tmp_path, monkeypatch, caplog)
         assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
 
 
+def test_dsl_shadow_absent_keys_are_inert(tmp_path, monkeypatch, caplog):
+    cases = (
+        {},
+        {"early_cut_shadow": {}},
+        {"early_cut_shadow": {"enabled": True}},
+        {"early_cut_shadow": {"depth_pct": 1.5}},
+        {"paired_stop_sizing_shadow": {}},
+        {"paired_stop_sizing_shadow": {"enabled": True}},
+        {"paired_stop_sizing_shadow": {"max_loss_pct": 2.0}},
+    )
+    for cfg in cases:
+        monkeypatch.setattr(dsl_exit, "_shadow_config", lambda cfg=cfg: cfg)
+        t = _tracker(tmp_path, monkeypatch, leverage=5)
+        caplog.set_level(logging.WARNING)
+        v = t.check(98.0)
+        assert v.exit is False
+        assert _records(caplog, "early_cut WOULD HAVE EXITED") == []
+        assert _records(caplog, "paired_stop_sizing WOULD HAVE EXITED") == []
+
+
 def test_dsl_shadow_reads_real_config_store_root_blocks(tmp_path, monkeypatch, caplog):
     import hermes_trader.agents.config_store as cs
 
@@ -463,6 +483,7 @@ def test_executor_paired_stop_shadow_sizing_strict_and_finite(monkeypatch, caplo
         {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": True},
         {"enabled": True, "max_loss_pct": False, "risk_per_trade_pct": 0.0021},
         {"enabled": True, "max_loss_pct": 2.0, "risk_per_trade_pct": False},
+        {"max_loss_pct": 2.0, "risk_per_trade_pct": 0.0021},
     ):
         ex, captured, _ = _exec_baseline(monkeypatch, {
             **base, "paired_stop_sizing_shadow": shadow,
@@ -501,7 +522,7 @@ def test_executor_paired_stop_shadow_sizing_clamps_to_notional_cap(monkeypatch, 
     recs = _records(caplog, "paired_stop_sizing WOULD HAVE SIZED")
     assert len(recs) == 1
     msg = recs[0].getMessage()
-    assert "notional $50" in msg
+    assert "WOULD HAVE SIZED BTC notional $50" in msg
     assert "clamped:notional_cap" in msg
     # Live sizing is also cap-bound here: 50 notional / mid 100 = 0.5 coin.
     assert abs(captured["size"] - 0.5) < 1e-6
