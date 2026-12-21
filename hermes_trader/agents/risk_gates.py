@@ -8,11 +8,16 @@ from __future__ import annotations
 import logging
 import math
 import time
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 from hermes_trader.agents.config_store import (
+    JsonUnderflowFloat,
     apply_seat_gate_bars,
+    canonical_config_key,
+    canonicalize_neutral_keys,
     effective_conf_floor,
+    is_neutral_config_key,
     read_model_profile_for_model,
 )
 
@@ -42,9 +47,9 @@ def _as_bool(raw: Any, default: bool = False) -> Any:
     return _BAD_CFG
 
 
-def _num(raw: Any, default: float, minimum: float = 0.0) -> Any:
+def _num(raw: Any, default: Any, minimum: float = 0.0) -> Any:
     """Strict config number: absent -> default; malformed/non-finite/negative
-    -> _BAD_CFG so the gate fails OPEN."""
+    -> _BAD_CFG so the caller can select its posture."""
     if raw is None:
         return default
     if isinstance(raw, bool):
@@ -1867,10 +1872,55 @@ def equity_risk_cap(ctx: GateContext, max_total_notional_pct: float) -> GateResu
     }
 
 
+def _neutral_funding_unknown(
+        funding_data: Any, coin_class: str, by_class: Dict[str, Any]) -> bool:
+    """Whether an armed neutral bar cannot trust the funding payload.
+
+    This is called only when the new neutral key is present. A missing assets
+    key remains compatible with legacy callers; a present empty/malformed list
+    is not proof of a neutral market. Regime values are checked explicitly so
+    UNKNOWN/BOGUS/non-string data cannot take the legacy NEUTRAL path.
+    """
+    if not isinstance(funding_data, dict) or not isinstance(by_class, dict):
+        return True
+    valid_regimes = {"NEUTRAL", "LONG_CROWDED", "SHORT_CROWDED"}
+    if "regimes_by_class" in funding_data:
+        raw_by_class = funding_data["regimes_by_class"]
+        if not isinstance(raw_by_class, dict):
+            return True
+        if coin_class in raw_by_class:
+            class_regime = raw_by_class[coin_class]
+            if (not isinstance(class_regime, str)
+                    or class_regime not in valid_regimes):
+                return True
+    if "regime" in funding_data:
+        top_regime = funding_data["regime"]
+        if (not isinstance(top_regime, str)
+                or top_regime not in valid_regimes):
+            return True
+    if "assets" in funding_data:
+        assets = funding_data["assets"]
+        if not isinstance(assets, list) or not assets:
+            return True
+        for entry in assets:
+            if not isinstance(entry, dict):
+                return True
+            asset = entry.get("asset")
+            if not isinstance(asset, str) or not asset.strip():
+                return True
+    class_regime = by_class.get(coin_class)
+    top_regime = funding_data.get("regime")
+    if not class_regime and not top_regime:
+        return True
+    return False
+
+
 def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
                        block_counter_trend_bypass: bool = False,
                        crowded_with_min_conf: float = 0.0,
-                       no_composite_escape: bool = False) -> GateResult:
+                       no_composite_escape: bool = False,
+                       neutral_crowded_with_min_conf: Any = _CFG_ABSENT,
+                       neutral_crowded_with_shadow: Any = True) -> GateResult:
     """Block counter-regime trades unless conviction OR own-coin signal clears the bar.
 
       - aligned with regime → pass
@@ -1910,6 +1960,16 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
     cohort it was built from (n=14, net −$54.83) entered through the score hatch
     on fresh-breakout hype scans; every block logs a loud
     `[gate][COUNTER-TREND-BLOCK]` WARNING for the forward counterfactual review.
+
+    `neutral_crowded_with_min_conf` independently extends the with-crowd
+    squeeze check to trend-neutral SHORT_CROWDED shorts. It is ABSENT-inert:
+    the old neutral pass is returned byte-identically until the key is present.
+    A positive value is a confidence floor (`0` = off); `neutral_crowded_with_shadow`
+    defaults to true, returning a structural pass with `shadow_would_block` and
+    a warning. Explicit false makes a below-bar trade block `via:crowded_squeeze`.
+    Malformed values are inert + warning in shadow, and fail closed + warning
+    when shadow is explicitly false. The existing `crowded_with_min_conf` remains
+    scoped to the aligned branch.
     """
     from hermes_trader.agents.market_regime import detect_regime
     regime = detect_regime(ctx.coin)
@@ -1930,15 +1990,26 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
     # signal. Without this, a SHORT_CROWDED crypto regime would gate longs
     # on oil (xyz:CL) and semis (xyz:ARM) — those have their own funding
     # markets and shouldn't be evaluated by the crypto crowd.
+    funding_unknown = False
     try:
         from hermes_trader.agents.hyperfeed import market_get_funding_regime
         from hermes_trader.agents.market_regime import classify_asset
         funding_data = market_get_funding_regime()
+        if not isinstance(funding_data, dict):
+            raise ValueError("funding regime response is not an object")
         coin_class = classify_asset(ctx.coin)
         by_class = funding_data.get("regimes_by_class") or {}
-        funding_regime = by_class.get(coin_class) or funding_data.get("regime", "NEUTRAL")
+        # Keep the legacy extraction and result metadata verbatim. The new
+        # unknown check is conditional on the neutral key and never overwrites
+        # the funding regime used by aligned/counter-funding calculations.
+        funding_regime = (
+            by_class.get(coin_class) or funding_data.get("regime", "NEUTRAL"))
+        if neutral_crowded_with_min_conf is not _CFG_ABSENT:
+            funding_unknown = _neutral_funding_unknown(
+                funding_data, coin_class, by_class)
     except Exception:
         funding_regime = "NEUTRAL"
+        funding_unknown = neutral_crowded_with_min_conf is not _CFG_ABSENT
 
     # Symmetric counter-funding-regime detection.
     against_funding = (
@@ -1986,8 +2057,124 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
                                f"have {ctx.confidence:.2f}")}
         return {"pass": True, "via": "aligned", **{**base, "with_crowd": with_crowd}}
 
-    # Trend-regime neutral and not against funding regime → pass.
+    # Trend-regime neutral and not against funding regime → pass, unless the
+    # independently scoped neutral with-crowd bar is armed.
     if regime == "neutral" and not against_funding:
+        neutral_target = (
+            (with_crowd and funding_regime == "SHORT_CROWDED"
+             and ctx.trade_side == "short")
+            or (funding_unknown
+                and ctx.trade_side == "short"
+                and neutral_crowded_with_min_conf is not _CFG_ABSENT)
+        )
+        if neutral_target and neutral_crowded_with_min_conf is not _CFG_ABSENT:
+            neutral_context = {
+                **base,
+                "funding": "UNKNOWN" if funding_unknown else funding_regime,
+                "with_crowd": with_crowd and not funding_unknown,
+                "crowd_scope": "neutral",
+            }
+            if funding_unknown:
+                neutral_context["funding_unknown"] = True
+            # Parse inside the gate, not at eval_all_gates: absent is inert,
+            # while present-but-malformed follows the selected posture.
+            lexical_raw = neutral_crowded_with_min_conf
+            if isinstance(lexical_raw, JsonUnderflowFloat):
+                lexical_raw = lexical_raw.lexeme
+            # Python float() and Decimal() accept Unicode decimal digits. The
+            # new knob accepts ASCII numeric strings only; a non-ASCII string
+            # bar is malformed rather than silently becoming a numeric value.
+            bar: Any = _BAD_CFG
+            if not (isinstance(lexical_raw, str) and not lexical_raw.isascii()):
+                bar = _num(neutral_crowded_with_min_conf, _BAD_CFG, minimum=0.0)
+            # float() underflows tiny nonzero lexical values to signed zero;
+            # Decimal preserves their sign/nonzero value so they cannot take
+            # the `bar <= 0` off path. JSON ingestion preserves those lexemes
+            # in JsonUnderflowFloat; keep legacy _num behavior elsewhere.
+            if (isinstance(lexical_raw, str)
+                    and bar is not _BAD_CFG and bar == 0.0):
+                # A zero significand is explicitly off even when an extreme
+                # exponent makes Decimal parsing fail. Nonzero lexemes must
+                # never reach the off branch after float underflow.
+                significand = lexical_raw.strip().lower().split("e", 1)[0]
+                if any(char in "123456789" for char in significand):
+                    try:
+                        lexical_bar = Decimal(lexical_raw.strip())
+                    except (InvalidOperation, ValueError, OverflowError):
+                        # A nonzero lexical value Decimal cannot parse is
+                        # malformed, not an explicit zero and therefore not off.
+                        bar = _BAD_CFG
+                    else:
+                        if lexical_bar.is_finite() and lexical_bar != 0:
+                            bar = _BAD_CFG
+            if bar is not _BAD_CFG and bar <= 0:
+                return {"pass": True, "via": "neutral", **base}
+            armed_context = {
+                **neutral_context,
+                "neutral_crowded_with_min_conf": (
+                    float(bar) if bar is not _BAD_CFG else None
+                ),
+            }
+            if (not funding_unknown and isinstance(bar, (int, float))
+                    and ctx.confidence >= bar):
+                return {"pass": True, "via": "neutral", **armed_context}
+
+            raw_shadow = neutral_crowded_with_shadow
+            shadow = (
+                _BAD_CFG if isinstance(raw_shadow, JsonUnderflowFloat)
+                else _as_bool(raw_shadow, True)
+            )
+            if isinstance(raw_shadow, (int, float)) and not isinstance(raw_shadow, bool):
+                try:
+                    if not math.isfinite(float(raw_shadow)):
+                        shadow = _BAD_CFG
+                except (TypeError, ValueError, OverflowError):
+                    shadow = _BAD_CFG
+            if shadow is _BAD_CFG:
+                logger.warning(
+                    "[gate] neutral_crowded_with_shadow is malformed; "
+                    "defaulting to shadow (fix the key)")
+                shadow = True
+            if bar is _BAD_CFG:
+                reason = (
+                    f"neutral_crowded_with_min_conf={neutral_crowded_with_min_conf!r} "
+                    "is not a finite non-negative confidence bar"
+                )
+                logger.warning(f"[gate] {reason}")
+                if shadow:
+                    return {"pass": True, "via": "neutral", **base}
+                return {
+                    "pass": False, "via": "crowded_squeeze",
+                    **neutral_context, "reason": reason + " — failing CLOSED",
+                    "malformed": True,
+                }
+
+            if funding_unknown:
+                reason = (
+                    "funding regime is unknown; neutral with-crowd squeeze risk "
+                    "cannot be cleared"
+                )
+            else:
+                reason = (
+                    f"neutral with-crowd {ctx.trade_side} into {funding_regime} "
+                    f"(squeeze risk) — need conf >= {bar:.2f}, "
+                    f"have {ctx.confidence:.2f}"
+                )
+            if shadow:
+                logger.warning(
+                    f"[gate][SHADOW] neutral_crowded_with WOULD HAVE BLOCKED "
+                    f"{ctx.coin} {ctx.trade_side.upper()} "
+                    f"(conf {ctx.confidence:.2f}, bar {bar:.2f}): {reason} — "
+                    f"NOT blocking (shadow mode)")
+                return {
+                    "pass": True, "via": "neutral",
+                    **armed_context, "shadow_would_block": True,
+                    "reason": reason,
+                }
+            return {
+                "pass": False, "via": "crowded_squeeze",
+                **armed_context, "reason": reason,
+            }
         return {"pass": True, "via": "neutral", **base}
 
     # Past here the trade is counter-trend and/or against the funding crowd —
@@ -2063,6 +2250,11 @@ def news_blackout_gate(ctx: GateContext) -> GateResult:
 
 def _cfg(config: Dict[str, Any], key: str, default: Any) -> Any:
     """Read a config value tolerating snake_case or camelCase keys."""
+    if not isinstance(config, dict):
+        return default
+    if is_neutral_config_key(key):
+        normalized = canonicalize_neutral_keys(config)
+        return normalized.get(canonical_config_key(key), default)
     if key in config:
         return config[key]
     parts = key.split("_")
@@ -4111,6 +4303,10 @@ def eval_all_gates(
         float(_cfg(effective_config, "crowded_with_min_conf", 0.0) or 0.0),
         no_composite_escape=bool(
             _cfg(effective_config, "counter_regime_no_composite_escape", False)),
+        neutral_crowded_with_min_conf=_cfg(
+            effective_config, "neutral_crowded_with_min_conf", _CFG_ABSENT),
+        neutral_crowded_with_shadow=_cfg(
+            effective_config, "neutral_crowded_with_shadow", True),
     )
     results["news"] = news_blackout_gate(ctx)
     # Shadow by default (see gate docstring): structurally passes and logs a

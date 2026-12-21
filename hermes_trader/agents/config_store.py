@@ -4,10 +4,232 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import re
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
+
+
+_JSON_NUMBER_RE = re.compile(
+    r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+)
+
+
+def is_json_number_lexeme(lexeme: str) -> bool:
+    """Return whether *lexeme* is exactly one JSON number, ASCII only."""
+    return isinstance(lexeme, str) and _JSON_NUMBER_RE.fullmatch(lexeme) is not None
+
+
+class JsonUnderflowFloat(float):
+    """Float-compatible sentinel for a nonzero JSON number that underflowed.
+
+    The original lexeme lets the new neutral gate distinguish a tiny malformed
+    bar from an explicit numeric zero. Unrelated config consumers retain normal
+    float behavior; config_jsonable serializes only the new neutral keys as
+    lossless strings and converts unrelated sentinels back to plain floats.
+    """
+
+    lexeme: str
+    _float_value: float
+
+    def __new__(cls, lexeme: str) -> "JsonUnderflowFloat":
+        obj = super().__new__(cls, float(lexeme))
+        obj.lexeme = lexeme
+        obj._float_value = float(lexeme)
+        return obj
+
+    def __float__(self) -> float:
+        return self._float_value
+
+    def __repr__(self) -> str:
+        return self.lexeme
+
+
+_NEUTRAL_ALIASES = {
+    "neutralCrowdedWithMinConf": "neutral_crowded_with_min_conf",
+    "neutralCrowdedWithShadow": "neutral_crowded_with_shadow",
+}
+_NEUTRAL_CONFIG_KEYS = {
+    "neutral_crowded_with_min_conf", "neutral_crowded_with_shadow",
+    *_NEUTRAL_ALIASES,
+}
+_NEUTRAL_CONFLICT = "<conflicting neutral config aliases>"
+
+
+def canonical_config_key(key: Any) -> Any:
+    """Map a supported neutral-crowd alias to its canonical snake key."""
+    return _NEUTRAL_ALIASES.get(key, key) if isinstance(key, str) else key
+
+
+def is_neutral_config_key(key: Any) -> bool:
+    """Return whether *key* is a lossless neutral-crowd config alias."""
+    return isinstance(key, str) and key in _NEUTRAL_CONFIG_KEYS
+
+
+_ALIAS_INVALID = object()
+
+
+def _numeric_alias_value(raw: Any) -> Any:
+    """Return the finite numeric value used by the neutral bar, if any."""
+    if isinstance(raw, bool) or isinstance(raw, JsonUnderflowFloat):
+        return _ALIAS_INVALID
+    if isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return _ALIAS_INVALID
+        return value if math.isfinite(value) else _ALIAS_INVALID
+    if isinstance(raw, str) and raw.isascii():
+        try:
+            value = float(raw.strip())
+        except (TypeError, ValueError, OverflowError):
+            return _ALIAS_INVALID
+        if value == 0.0:
+            significand = raw.strip().lower().split("e", 1)[0]
+            if any(char in "123456789" for char in significand):
+                return _ALIAS_INVALID
+        return value if math.isfinite(value) else _ALIAS_INVALID
+    return _ALIAS_INVALID
+
+
+def _shadow_alias_value(raw: Any) -> Any:
+    """Return the boolean coercion used by neutral shadow, if unambiguous."""
+    if isinstance(raw, JsonUnderflowFloat):
+        return _ALIAS_INVALID
+    if raw is None:
+        return True  # _as_bool(raw, True) default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in ("true", "1", "yes", "on"):
+            return True
+        if value in ("false", "0", "no", "off"):
+            return False
+        return _ALIAS_INVALID
+    if isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return _ALIAS_INVALID
+        return raw != 0 if math.isfinite(value) else _ALIAS_INVALID
+    return _ALIAS_INVALID
+
+
+def _same_neutral_value(left: Any, right: Any, key: Any = None) -> bool:
+    """Compare aliases using the selected key's accepted coercion rules."""
+    if key == "neutral_crowded_with_min_conf":
+        if isinstance(left, JsonUnderflowFloat) or isinstance(right, JsonUnderflowFloat):
+            return (isinstance(left, JsonUnderflowFloat)
+                    and isinstance(right, JsonUnderflowFloat)
+                    and left.lexeme == right.lexeme)
+        left_value = _numeric_alias_value(left)
+        right_value = _numeric_alias_value(right)
+        if left_value is not _ALIAS_INVALID and right_value is not _ALIAS_INVALID:
+            return left_value == right_value
+    elif key == "neutral_crowded_with_shadow":
+        left_value = _shadow_alias_value(left)
+        right_value = _shadow_alias_value(right)
+        if left_value is not _ALIAS_INVALID and right_value is not _ALIAS_INVALID:
+            return left_value == right_value
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, JsonUnderflowFloat):
+        return left.lexeme == right.lexeme
+    if isinstance(left, float):
+        return left == right or (math.isnan(left) and math.isnan(right))
+    try:
+        return bool(left == right)
+    except Exception:
+        return False
+
+
+def canonicalize_neutral_keys(config: Any) -> Any:
+    """Collapse neutral snake/camel aliases without choosing a conflict.
+
+    A conflicting pair becomes an ASCII malformed marker. The restrictive gate
+    therefore fails closed (or defaults to shadow), rather than silently
+    selecting whichever alias happened to be written first.
+    """
+    if not isinstance(config, dict):
+        return config
+    out = dict(config)
+    for alias, canonical in _NEUTRAL_ALIASES.items():
+        if alias not in config:
+            continue
+        if canonical not in config:
+            out[canonical] = config[alias]
+        elif not _same_neutral_value(config[canonical], config[alias], canonical):
+            out[canonical] = _NEUTRAL_CONFLICT
+        out.pop(alias, None)
+    return out
+
+
+def config_jsonable(value: Any, key: Any = None) -> Any:
+    """Make config JSON-safe without changing unrelated numeric semantics.
+
+    Neutral scalar values retain underflow/non-finite source text as strings;
+    unrelated underflow sentinels become ordinary floats again. Dict keys are
+    canonicalized so aliases cannot survive as duplicate effective settings.
+    """
+    if isinstance(value, JsonUnderflowFloat):
+        return value.lexeme if is_neutral_config_key(key) else float(value)
+    if (isinstance(value, float) and is_neutral_config_key(key)
+            and not math.isfinite(value)):
+        return str(value)
+    if isinstance(value, dict):
+        normalized = canonicalize_neutral_keys(value)
+        return {
+            config_jsonable(item_key): config_jsonable(
+                item, key if is_neutral_config_key(key) else item_key
+            )
+            for item_key, item in normalized.items()
+        }
+    if isinstance(value, list):
+        return [config_jsonable(item, key) for item in value]
+    if isinstance(value, tuple):
+        return tuple(config_jsonable(item, key) for item in value)
+    return value
+
+
+def parse_json_float(lexeme: str) -> Any:
+    """Parse an ASCII JSON number without losing nonzero values to underflow.
+
+    Nonzero lexemes that become signed zero are wrapped with their source text;
+    ordinary values and mathematical zeroes remain ordinary floats. Python's
+    Unicode-digit and other non-JSON float extensions are rejected.
+    """
+    if not is_json_number_lexeme(lexeme):
+        raise ValueError(f"not a JSON number lexeme: {lexeme!r}")
+    value = float(lexeme)
+    if value != 0.0:
+        return value
+    # JSON's significand is everything before e/E. A nonzero digit there means
+    # the mathematical value is nonzero even when float() underflowed it.
+    significand = lexeme.lower().split("e", 1)[0]
+    if any(char in "123456789" for char in significand):
+        return JsonUnderflowFloat(lexeme)
+    return value
+
+
+def parse_scalar_float(lexeme: str) -> Any:
+    """Parse an ASCII CLI/dashboard float without losing underflow lexemes.
+
+    Unlike the JSON parser, this retains the historical acceptance of ASCII
+    Python float forms; non-ASCII numeric extensions are rejected so they stay
+    strings and are handled as malformed by restrictive gates.
+    """
+    if not isinstance(lexeme, str) or not lexeme.isascii():
+        raise ValueError(f"not an ASCII scalar number: {lexeme!r}")
+    value = float(lexeme)
+    if value == 0.0:
+        significand = lexeme.lower().split("e", 1)[0]
+        if any(char in "123456789" for char in significand):
+            return JsonUnderflowFloat(lexeme)
+    return value
+
 
 # Use absolute path based on this file's location (hermes-trader project root)
 # __file__ = .../hermes-trader/hermes_trader/agents/config_store.py
@@ -50,7 +272,7 @@ def read_model_profile(name: str) -> Dict[str, Any]:
     path = os.path.join(MODEL_CONFIG_DIR, f"{name}.json")
     try:
         with open(path, "r") as f:
-            profile = json.load(f)
+            profile = json.load(f, parse_float=parse_json_float)
         if isinstance(profile, dict):
             return profile
         logger.warning(f"[config] model profile {path} is not an object — ignored")
@@ -142,19 +364,27 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
     name = str(model_name or "").strip()
     if not name:
         return config
-    bars = read_model_profile_for_model(name).get("gate_bars")
+    bars = canonicalize_neutral_keys(
+        read_model_profile_for_model(name).get("gate_bars")
+    )
     if not isinstance(bars, dict) or not bars:
         return config
-    out = dict(config)
+    out = canonicalize_neutral_keys(dict(config))
+
     # Tape-age SHORT quality bar is a global entry filter (owner ruling
     # 2026-12-17/18): seat-profile gate_bars must not override/loosen it
     # (reviewer adversarial probe 2026-12-18). Ignore that key loudly.
     _PROTECTED_SEAT_GATE_BARS = frozenset({"tape_age_gate"})
     for key, bar in bars.items():
+        key = canonical_config_key(key)
         if key in _PROTECTED_SEAT_GATE_BARS:
-            logger.warning(f"[config] seat gate_bars {key} ignored for {name} — "
-                           "global SHORT quality bar stays top-level")
+            logger.warning(
+                f"[config] seat gate_bars {key} ignored for {name} — "
+                "global SHORT quality bar stays top-level"
+            )
             continue
+        if is_neutral_config_key(key):
+            bar = canonicalize_neutral_keys(bar)
         base = out.get(key)
         if isinstance(base, dict) and isinstance(bar, dict):
             out[key] = {**base, **bar}
@@ -168,6 +398,9 @@ def seat_gate_cfg(config: Dict[str, Any], key: str, model_name: str,
     """Single-gate-key convenience over apply_seat_gate_bars (same
     contract: hot, fail-open, profile overrides the config block)."""
     merged = apply_seat_gate_bars(config, model_name)
+    if is_neutral_config_key(key):
+        merged = canonicalize_neutral_keys(merged)
+        key = canonical_config_key(key)
     return merged.get(key, default) if isinstance(merged, dict) else default
 
 
@@ -330,15 +563,17 @@ def read_agent_config() -> Dict[str, Any]:
     """Read the agent config from .agent-config.json."""
     try:
         with open(CONFIG_PATH, "r") as f:
-            return json.load(f)
+            return canonicalize_neutral_keys(
+                json.load(f, parse_float=parse_json_float)
+            )
     except (FileNotFoundError, json.JSONDecodeError):
         return dict(DEFAULT_CONFIG)
 
 
 def write_agent_config(cfg: Dict[str, Any]) -> None:
-    """Write the agent config to .agent-config.json (atomic replace)."""
+    """Write the agent config atomically without losing underflow lexemes."""
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
+        json.dump(config_jsonable(cfg), f, indent=2)
     os.replace(tmp, CONFIG_PATH)
     logger.info(f"[config] written {len(cfg)} keys to {CONFIG_PATH}")

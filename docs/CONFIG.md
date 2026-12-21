@@ -147,6 +147,12 @@ For trades against the BTC/SP500 regime trend, AI confidence must clear this OR 
 ### `crowded_with_min_conf` (float 0-1, default `0` = off)
 **SHORT_CROWDED squeeze caution** (2026-06-06). A trend-aligned trade that is ALSO *with the crowd* (a short into `SHORT_CROWDED` funding, or a long into `LONG_CROWDED`) normally gets a free "aligned" pass — but those are exactly what gets squeezed on a reversal. When set, such a trade must clear this confidence bar or it's blocked `via:crowded_squeeze`. Filters squeeze-prone weak entries while letting strong setups through. `0.80` is a moderate filter; too high neuters the down-short edge (SHORT_CROWDED is common in downtrends). `0` disables.
 
+### `neutral_crowded_with_min_conf` (float 0-1, default absent = inert; `0` = off)
+Independent confidence bar for a **trend-neutral short into `SHORT_CROWDED`** funding. The existing `crowded_with_min_conf` remains aligned-only. When this new key is absent, the neutral pass is unchanged; a positive value applies the same with-crowd squeeze check on the neutral branch. A below-bar trade is blocked `via:crowded_squeeze` only when `neutral_crowded_with_shadow` is explicitly `false`.
+
+### `neutral_crowded_with_shadow` (bool, default `true`)
+Posture for `neutral_crowded_with_min_conf`. Default `true` structurally passes below-bar trades, adds `shadow_would_block`, and logs `[gate][SHADOW] neutral_crowded_with WOULD HAVE BLOCKED` for counterfactual accrual. Set `false` to enforce the bar. A malformed bar is inert plus a warning in shadow and fails closed plus a warning when shadow is explicitly false; an absent bar never warns or changes behavior. Both keys may also be placed in a seat profile's `gate_bars` block; the profile overrides the top-level fallback.
+
 ### `tp_scale_fraction` (float 0-1, default `0.5`)
 Fraction of a position auto-banked at the take-profit target via a server-side reduce-only TP trigger placed at entry (`1 ATR` past entry). Banks e.g. half at target while the rest rides the DSL trail — captures profit instead of round-tripping into the trailing stop. `0` = no TP scale-out (trail only).
 
