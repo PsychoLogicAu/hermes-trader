@@ -788,7 +788,8 @@ def test_maybe_execute_profile_gate_bars_cannot_loosen_tape_age(monkeypatch):
     a = _analysis(verdict="SHORT", side="short", confidence=0.85,
                   composite_score=50.0, downtrend_momentum_fired=True,
                   volume_spike_fired=True, breakout_fired=True,
-                  market_volume_24h_usd=1_000_000_000.0)
+                  market_volume_24h_usd=1_000_000_000.0,
+                  primary_model="seat-x")
     r = ex.maybe_execute(a)
     assert r["executed"] is False
     assert any("tape_age: SHORT" in x for x in r.get("blocked_by", []))
