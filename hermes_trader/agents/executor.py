@@ -1326,14 +1326,19 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
 
     _runner_cfg = config.get("runner_entry_gate") or {}
     # One tape-age observation per decision, shared by runner and classic.
+    # Keep the handoff on the decision dict so existing two-argument runner
+    # gate mocks/callers remain compatible.
     _tape_age_cache: Dict[str, Any] = {}
+    analysis["_tape_age_cache"] = _tape_age_cache
     _sidestep_bypasses_runner = (
         bool(analysis.get("sidestep_override"))
         and bool(_runner_cfg.get("bypass_sidestep_overrides", False))
     )
     if not _sidestep_bypasses_runner:
-        runner_block = _runner_entry_block_reason(
-            analysis, config, tape_age_cache=_tape_age_cache)
+        try:
+            runner_block = _runner_entry_block_reason(analysis, config)
+        finally:
+            analysis.pop("_tape_age_cache", None)
         if runner_block:
             coin = analysis.get("coin") or "unknown"
             side = analysis.get("side", "long") or "long"
@@ -1349,6 +1354,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             _attach_timestral_to_result(result, coin, side)
             _attach_expert_select_to_result(result, coin, side)
             return result
+
+    # Sidestep bypasses the runner; either way the temporary handoff key is
+    # gone before any later early return or ledger snapshot.
+    analysis.pop("_tape_age_cache", None)
 
     # Decision-voice entry trap-veto (clef-gate scope Change 2) — same site
     # and same forensics path as the runner gate; shadow_mode logs the
@@ -2069,9 +2078,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # when THIS entry got in via the LIVE late-chase bypass — consumed by
         # timesfm_tail_trigger_gate's lane-scoped block (B.49, 2026-10-27).
         entry_class=analysis.get("_entry_class"),
-        tape_age_h=_tape_age_cache.get("value"),
-        tape_age_h_loaded=bool(_tape_age_cache.get("loaded", False)),
     )
+    ctx.tape_age_h = _tape_age_cache.get("value")
+    ctx.tape_age_h_loaded = bool(_tape_age_cache.get("loaded", False))
 
     # CHASE-SHADOW accrual (t_c95ea397): ONE log-only line per SHORT entry
     # evaluation — the chase-crash discriminator (dd24h <= -8% under the 24h
@@ -4042,8 +4051,7 @@ def _late_chase_volume_accrual(gate: Dict[str, Any], coin: str, side: str,
                      f"failed for {coin}: {e}")
 
 
-def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any],
-                               tape_age_cache: Optional[Dict[str, Any]] = None) -> str:
+def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any]) -> str:
     """Block entries that are not fresh runner setups.
 
     The live ledger's repeated loss mode is not "no runners exist"; it is broad
@@ -4386,11 +4394,12 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any],
                     _taage_min = None
         if _taage_min is not None:
             _taage_age = _coin_tape_age_read(coin)
-            if tape_age_cache is not None:
+            _cache = analysis.get("_tape_age_cache")
+            if isinstance(_cache, dict):
                 # Hand the exact decision result (including None) to the
                 # classic GateContext; this is one read per admission attempt.
-                tape_age_cache["loaded"] = True
-                tape_age_cache["value"] = _taage_age
+                _cache["loaded"] = True
+                _cache["value"] = _taage_age
             if _taage_age is None:
                 pass  # data gap -> no opinion (fail-open)
             elif _taage_age < _taage_min:

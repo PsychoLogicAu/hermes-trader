@@ -746,6 +746,7 @@ def test_maybe_execute_shadow_logs_classic_marker(monkeypatch, caplog):
         r = ex.maybe_execute(a)
     assert r["executed"] is True
     assert calls == [a["coin"]]  # runner + classic share one per-decision read
+    assert "_tape_age_cache" not in a  # no private handoff in later snapshots
     assert "[gate][SHADOW] tape_age WOULD HAVE BLOCKED" in caplog.text
     assert "[gate][TAPE-AGE][SHADOW] WOULD SKIP" in caplog.text
     assert caplog.text.count("[gate][SHADOW] tape_age WOULD HAVE BLOCKED") == 1
