@@ -96,6 +96,31 @@ def test_direct_read_honors_requested_count_and_window(monkeypatch, use_marketd)
     assert seen["limit"] == 1
 
 
+@pytest.mark.parametrize("count", [0, -2])
+@pytest.mark.parametrize("mode", ["direct", "marketd", "fallback"])
+def test_nonpositive_count_returns_empty_without_reads(monkeypatch, count, mode):
+    direct_calls = []
+
+    def _series(*args, **kwargs):
+        direct_calls.append((args, kwargs))
+        return [{"t": 1, "c": 1.0}]
+
+    monkeypatch.setattr(candlestore, "series", _series)
+    sess = _Session(_Resp({"bars": []}))
+    monkeypatch.setattr(hl, "_get_session", lambda: sess)
+    if mode == "direct":
+        monkeypatch.delenv("HERMES_MARKETD_READS", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_MARKETD_READS", "on")
+        monkeypatch.setenv("HERMES_MARKETD_URL", "http://marketd:8300")
+    if mode == "fallback":
+        sess.behaviour = ConnectionError("forced fallback")
+
+    assert hl.fetch_confirmed_series("ETH", "1h", count) == []
+    assert direct_calls == []
+    assert sess.calls == []
+
+
 def test_gate_strict_typo_does_not_enable(monkeypatch):
     monkeypatch.setenv("HERMES_MARKETD_READS", "false")   # truthy-in-python trap
     want = _marker(monkeypatch)

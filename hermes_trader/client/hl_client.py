@@ -284,7 +284,9 @@ def _direct_series(coin: str, interval: str,
     try:
         if count is None:
             return candlestore.series(coin, interval) or []
-        n = max(1, int(count))
+        n = int(count)
+        if n <= 0:
+            return []
         t1 = int(time.time() * 1000)
         rows = candlestore.series(coin, interval, t1_ms=t1, limit=n) or []
         return rows[-n:]
@@ -314,6 +316,12 @@ def fetch_confirmed_series(coin: str, interval: str,
     The forming candle is dropped on both paths (the store never holds it).
     Returns ascending dicts ``{t,o,h,l,c,v}``.
     """
+    if count is not None:
+        try:
+            if int(count) <= 0:
+                return []
+        except (TypeError, ValueError, OverflowError):
+            return []
     if not _marketd_reads_on():
         return _direct_series(coin, interval, count)
     url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
@@ -326,7 +334,7 @@ def fetch_confirmed_series(coin: str, interval: str,
         return _direct_series(coin, interval, count)
     ms = _MS_PER_CANDLE.get(interval, 300_000)
     t1 = int(time.time() * 1000)
-    t0 = t1 - ms * max(1, int(count))
+    t0 = t1 - ms * int(count)
     try:
         resp = _get_session().get(
             f"{url}/candles_range",
@@ -341,7 +349,7 @@ def fetch_confirmed_series(coin: str, interval: str,
         # comprehension sits INSIDE the try (audit round-2 F5): a 200 body with
         # malformed bars must fail open, never raise out of this helper.
         confirmed = [b for b in bars if int(b["t"]) + ms <= t1]
-        confirmed = confirmed[-max(1, int(count)):]
+        confirmed = confirmed[-int(count):]
         _READ_LATCH["fails"] = 0
         _READ_LATCH["until"] = 0.0
         return confirmed
