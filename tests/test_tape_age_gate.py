@@ -544,6 +544,22 @@ def test_helper_producer_shape_and_fetch_args(monkeypatch):
     assert age == pytest.approx(2.0)
 
 
+def test_nonfinite_close_is_no_opinion_in_runner_and_classic(monkeypatch):
+    now_ms = 1_700_000_000_000
+    bars = [{"t": now_ms - (31 - i) * 3_600_000, "c": 100.0}
+            for i in range(31)]
+    bars[-1]["c"] = float("-inf")
+    monkeypatch.setattr(hl_client, "fetch_confirmed_series",
+                        lambda coin, interval, count: bars)
+    monkeypatch.setattr(time, "time", lambda: now_ms / 1000.0)
+
+    assert coin_tape_age_read("TEST") is None
+    # Both consumers must treat the producer gap as fail-open, never as a
+    # finite age that can veto a SHORT.
+    assert tape_age_gate(_ctx(), CFG_LIVE) == {"pass": True}
+    assert _runner_entry_block_reason(_analysis(), _config("live")) == ""
+
+
 def test_helper_bool_age_none(monkeypatch):
     monkeypatch.setattr(hl_client, "fetch_confirmed_series",
                         lambda coin, interval, count: [{"t": 1, "c": 1.0}])

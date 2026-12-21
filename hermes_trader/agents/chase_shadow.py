@@ -38,6 +38,7 @@ deploy; flip false in the config repo to silence without a rebuild.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -58,14 +59,21 @@ def coin_features(bars: List[Dict[str, Any]], tdec_ms: int) -> Optional[Dict[str
     conf = [b for b in bars if b["t"] + H_MS <= tdec_ms]
     if len(conf) < 30:
         return None
-    cl = [float(b["c"]) for b in conf]
+    try:
+        cl = [float(b["c"]) for b in conf]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    # Non-finite CLOSE input is a data gap, not a numeric feature: min/index/EMA
+    # arithmetic can otherwise turn -Infinity into a finite tape age and veto.
+    if not all(math.isfinite(x) for x in cl):
+        return None
     win = cl[-300:]
     e = win[0]
     for x in win:
         e = 0.4 * x + 0.6 * e
     last = cl[-1]
     w24 = conf[-24:]
-    w24c = [float(b["c"]) for b in w24]
+    w24c = cl[-24:]
     lo = min(w24c)
     lo_t = int(w24[w24c.index(lo)]["t"])
     return {
