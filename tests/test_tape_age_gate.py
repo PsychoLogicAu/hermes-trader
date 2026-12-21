@@ -983,3 +983,73 @@ def test_maybe_execute_live_blocked_classic_no_marker(monkeypatch, caplog):
     assert r["executed"] is False
     assert any("tape_age: SHORT" in x for x in r.get("blocked_by", []))
     assert "[gate][SHADOW] tape_age WOULD HAVE BLOCKED" not in caplog.text
+
+
+@pytest.mark.parametrize("runner_enabled", [True, False])
+@pytest.mark.parametrize("empty", [False, True])
+def test_maybe_execute_shares_coin_330_observation(monkeypatch, runner_enabled, empty):
+    """Runner, chase, and classic must not each fetch the same coin series."""
+    from test_cleanup import _analysis, _exec_baseline
+    ex, _, _ = _exec_baseline(monkeypatch, {
+        "runner_entry_gate": {"enabled": runner_enabled, "min_confidence": 0.65,
+                              "min_composite": 30.0, "allow_shorts": True},
+        "tape_age_gate": dict(CFG_SHADOW),
+        "chase_shadow": {"enabled": True},
+    })
+    now_ms = int(time.time() * 1000)
+
+    def _bars(count):
+        return [{"t": now_ms - (count - i) * 3_600_000,
+                 "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1.0}
+                for i in range(count)]
+
+    calls = []
+
+    def _fetch(coin, interval, count):
+        calls.append((coin, interval, count))
+        if empty and count == 330:
+            return []
+        return _bars(count)
+
+    monkeypatch.setattr(hl_client, "fetch_confirmed_series", _fetch)
+    a = _analysis(verdict="SHORT", side="short", confidence=0.85,
+                  composite_score=50.0, downtrend_momentum_fired=True,
+                  volume_spike_fired=True, breakout_fired=True,
+                  market_volume_24h_usd=1_000_000_000.0)
+    r = ex.maybe_execute(a)
+    assert r["executed"] is True
+    assert calls.count(("BTC", "1h", 330)) == 1
+    assert calls.count(("BTC", "1h", 60)) == 1
+
+
+def test_maybe_execute_cached_none_skips_classic_helper(monkeypatch):
+    """A runner data gap is loaded=None, not an unread classic context."""
+    from test_cleanup import _analysis, _exec_baseline
+    ex, _, _ = _exec_baseline(monkeypatch, {
+        "runner_entry_gate": {"enabled": True, "min_confidence": 0.65,
+                              "min_composite": 30.0, "allow_shorts": True},
+        "tape_age_gate": dict(CFG_SHADOW),
+        "chase_shadow": {"enabled": False},
+    })
+    runner_calls, classic_calls = [], []
+
+    def _runner_read(coin):
+        runner_calls.append(coin)
+        return None
+
+    def _classic_read(coin):
+        classic_calls.append(coin)
+        return None
+
+    monkeypatch.setattr(executor, "_coin_tape_age_read", _runner_read)
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", _classic_read)
+    monkeypatch.setattr(executor, "log_chase_shadow", lambda *args, **kwargs: None)
+    a = _analysis(verdict="SHORT", side="short", confidence=0.85,
+                  composite_score=50.0, downtrend_momentum_fired=True,
+                  volume_spike_fired=True, breakout_fired=True,
+                  market_volume_24h_usd=1_000_000_000.0)
+    r = ex.maybe_execute(a)
+    assert r["executed"] is True
+    assert runner_calls == [a["coin"]]
+    assert classic_calls == []
+    assert "_tape_age_cache" not in a

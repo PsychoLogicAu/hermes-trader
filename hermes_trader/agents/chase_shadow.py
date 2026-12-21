@@ -37,9 +37,11 @@ deploy; flip false in the config repo to silence without a rebuild.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
-from typing import Any, Dict, List, Optional
+from contextlib import contextmanager
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +85,56 @@ def coin_features(bars: List[Dict[str, Any]], tdec_ms: int) -> Optional[Dict[str
         "tape_age_h": (tdec_ms - lo_t) / 3_600_000.0,
         "mark": last,
     }
+
+
+_DECISION_COIN_CACHE: contextvars.ContextVar[Optional[Dict[str, Dict[str, Any]]]] = (
+    contextvars.ContextVar("hermes_trader_decision_coin_cache", default=None)
+)
+
+
+@contextmanager
+def decision_coin_cache():
+    """Share one coin 1h/330 observation across a single admission decision.
+
+    The context is intentionally scoped: direct helper calls outside an
+    admission retain their legacy read behavior, while runner, chase, and
+    classic consumers in one maybe_execute call reuse the same bars/features.
+    """
+    cache: Dict[str, Dict[str, Any]] = {}
+    token = _DECISION_COIN_CACHE.set(cache)
+    try:
+        yield
+    finally:
+        _DECISION_COIN_CACHE.reset(token)
+
+
+def coin_features_for_decision(
+        coin: str, now_ms: int
+) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, float]]]:
+    """Return confirmed coin bars and features, cached per decision.
+
+    Empty bars, a no-opinion feature result, and provider exceptions are all
+    cached when the decision scope is active.  In particular, a cached None
+    is a completed observation, not an invitation to fetch again.
+    """
+    cache = _DECISION_COIN_CACHE.get()
+    if cache is not None and coin in cache:
+        entry = cache[coin]
+        if "error" in entry:
+            raise entry["error"]
+        return entry["bars"], entry["features"]
+
+    from hermes_trader.client import hl_client as _hl
+    try:
+        bars = _hl.fetch_confirmed_series(coin, "1h", 330)
+        features = coin_features(bars, now_ms) if bars else None
+    except Exception as e:
+        if cache is not None:
+            cache[coin] = {"error": e}
+        raise
+    if cache is not None:
+        cache[coin] = {"bars": bars, "features": features}
+    return bars, features
 
 
 def btc_features(bars: List[Dict[str, Any]], tdec_ms: int) -> Dict[str, Optional[float]]:
@@ -161,13 +213,10 @@ def log_chase_shadow(coin: str, trade_side: Any, config: Any,
             now_ms = int(time.time() * 1000)
         bar_pct = float(cfg.get("dd24h_bar_pct", _DEFAULT_BAR_PCT))
 
-        # Marketd-first series (zero-weight candles_range) when
-        # HERMES_MARKETD_READS is on; direct store read otherwise / on fault.
-        # coin_features needs >=30 confirmed bars and scores a 300-close EMA
-        # window -> 330; btc_features only needs 26 closes -> 60.
-        coin_bars = _hl.fetch_confirmed_series(coin, "1h", 330)
+        # Share the coin 330-bar observation with tape-age in this admission;
+        # BTC has a separate, smaller feature window.
+        coin_bars, cf = coin_features_for_decision(coin, now_ms)
         btc_bars = _hl.fetch_confirmed_series("BTC", "1h", 60)
-        cf = coin_features(coin_bars, now_ms) if coin_bars else None
         bf = btc_features(btc_bars, now_ms)
 
         # Re-entry lens (t_c95ea397 checkpoint, 11-21 plummet analysis): the

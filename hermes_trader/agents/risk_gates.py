@@ -2978,17 +2978,16 @@ TAPE_AGE_MAX_H = 24.0
 def coin_tape_age_read(coin: str) -> Optional[float]:
     """Zero-weight confirmed 1h series -> tape_age_h (hours since 24h-low close).
 
-    Module-level indirection over hl_client.fetch_confirmed_series (marketd
-    candles_range, zero weight) + chase_shadow.coin_features so tests can
-    monkeypatch it. None on data gap / thin history (<30 bars) / non-finite.
-    Fail-open: any provider raise degrades to None, never escapes a gate.
+    Uses chase_shadow's per-decision coin-features observation so runner,
+    chase, and classic consumers share one bounded read.  Module-level
+    indirection remains over that helper so tests can monkeypatch it.  None on
+    data gap / thin history (<30 bars) / non-finite.  Fail-open: any provider
+    raise degrades to None, never escapes a gate.
     """
     try:
         import time
-        from hermes_trader.client.hl_client import fetch_confirmed_series
-        from hermes_trader.agents.chase_shadow import coin_features
-        bars = fetch_confirmed_series(coin, "1h", 330)
-        cf = coin_features(bars, int(time.time() * 1000)) if bars else None
+        from hermes_trader.agents.chase_shadow import coin_features_for_decision
+        _bars, cf = coin_features_for_decision(coin, int(time.time() * 1000))
         if not isinstance(cf, dict):
             return None
         raw_age = cf.get("tape_age_h")

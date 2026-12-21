@@ -49,7 +49,7 @@ from hermes_trader.agents.dsl_exit import (
 from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
 from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float, coin_tape_age_read, TAPE_AGE_MIN_DEFAULT, TAPE_AGE_MAX_H
-from hermes_trader.agents.chase_shadow import log_chase_shadow
+from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
     cancel_open_orders_for_coin,
@@ -85,6 +85,15 @@ def _serialized(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         with _exec_lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def _with_decision_coin_cache(fn):
+    """Scope shared coin features to one maybe_execute admission."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with decision_coin_cache():
             return fn(*args, **kwargs)
     return wrapper
 
@@ -1028,6 +1037,7 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
 
 
 @_serialized
+@_with_decision_coin_cache
 def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Dict[str, Any]:
     """Execute an analysis through risk gates and into the market.
 
