@@ -164,6 +164,11 @@ class GateContext:
         # owner call). Default None = byte-identical for every other
         # construction site.
         entry_class: Optional[str] = None,
+        # Runner -> classic handoff for the tape-age read. `loaded` is separate
+        # from the value so a cached data gap (None) is not mistaken for an
+        # unread context and fetched again.
+        tape_age_h: Optional[float] = None,
+        tape_age_h_loaded: bool = False,
     ):
         self.confidence = confidence
         self.current_positions = current_positions
@@ -283,6 +288,8 @@ class GateContext:
         # Read by `_lane_identity_keys` for lane_min_short_volume_usd. Never
         # serialized into gate_results or the 'Trade result:' line.
         self.clause_tag: Optional[str] = None
+        self.tape_age_h = tape_age_h
+        self.tape_age_h_loaded = tape_age_h_loaded
 
 
 def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any],
@@ -3048,7 +3055,12 @@ def tape_age_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
             else:
                 return {"pass": True}
     try:
-        age = coin_tape_age_read(ctx.coin)
+        if getattr(ctx, "tape_age_h_loaded", False):
+            # The runner already read this decision (including a cached None
+            # data gap); classic must not issue a second store/API read.
+            age = getattr(ctx, "tape_age_h", None)
+        else:
+            age = coin_tape_age_read(ctx.coin)
     except Exception:
         # Helper contract is fail-open; wrap at the classic call site too so a
         # violated helper contract cannot raise into the decision path (nit).

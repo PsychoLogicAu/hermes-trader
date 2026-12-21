@@ -272,10 +272,22 @@ def _marketd_reads_on() -> bool:
     return str(raw).strip().lower() in ("1", "true", "on", "yes") if raw else False
 
 
-def _direct_series(coin: str, interval: str) -> List[Dict[str, Any]]:
-    """Legacy posture: open the managed store file directly (in-process)."""
+def _direct_series(coin: str, interval: str,
+                   count: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Legacy posture: open the managed store file directly (in-process).
+
+    When ``count`` is supplied, bound the store query to the latest N
+    confirmed rows. The unbounded legacy form remains for compatibility with
+    direct private callers, but every ``fetch_confirmed_series`` path passes
+    count.
+    """
     try:
-        return candlestore.series(coin, interval) or []
+        if count is None:
+            return candlestore.series(coin, interval) or []
+        n = max(1, int(count))
+        t1 = int(time.time() * 1000)
+        rows = candlestore.series(coin, interval, t1_ms=t1, limit=n) or []
+        return rows[-n:]
     except Exception as e:  # fail-open, same contract as harvest
         logger.warning("[hl] direct series read failed for %s %s "
                        "(fail-open, no field): %s",
@@ -303,15 +315,15 @@ def fetch_confirmed_series(coin: str, interval: str,
     Returns ascending dicts ``{t,o,h,l,c,v}``.
     """
     if not _marketd_reads_on():
-        return _direct_series(coin, interval)
+        return _direct_series(coin, interval, count)
     url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
     if not url:
-        return _direct_series(coin, interval)
+        return _direct_series(coin, interval, count)
     # Circuit breaker: after N consecutive failures skip the HTTP attempt for
     # K seconds (no per-call timeout stall). A scan must never lose minutes to
     # a hung marketd per coin (audit round-2 I8/F4).
     if time.time() < _READ_LATCH["until"]:
-        return _direct_series(coin, interval)
+        return _direct_series(coin, interval, count)
     ms = _MS_PER_CANDLE.get(interval, 300_000)
     t1 = int(time.time() * 1000)
     t0 = t1 - ms * max(1, int(count))
@@ -329,6 +341,7 @@ def fetch_confirmed_series(coin: str, interval: str,
         # comprehension sits INSIDE the try (audit round-2 F5): a 200 body with
         # malformed bars must fail open, never raise out of this helper.
         confirmed = [b for b in bars if int(b["t"]) + ms <= t1]
+        confirmed = confirmed[-max(1, int(count)):]
         _READ_LATCH["fails"] = 0
         _READ_LATCH["until"] = 0.0
         return confirmed
@@ -351,7 +364,7 @@ def fetch_confirmed_series(coin: str, interval: str,
             logger.warning("[hl] marketd series reads failed %d in a row — "
                            "skipping HTTP attempts for %.0fs (direct store)",
                            threshold, skip)
-        return _direct_series(coin, interval)
+        return _direct_series(coin, interval, count)
 
 
 def _proxy_info_post(payload: Dict[str, Any]) -> tuple:

@@ -1325,12 +1325,15 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             }
 
     _runner_cfg = config.get("runner_entry_gate") or {}
+    # One tape-age observation per decision, shared by runner and classic.
+    _tape_age_cache: Dict[str, Any] = {}
     _sidestep_bypasses_runner = (
         bool(analysis.get("sidestep_override"))
         and bool(_runner_cfg.get("bypass_sidestep_overrides", False))
     )
     if not _sidestep_bypasses_runner:
-        runner_block = _runner_entry_block_reason(analysis, config)
+        runner_block = _runner_entry_block_reason(
+            analysis, config, tape_age_cache=_tape_age_cache)
         if runner_block:
             coin = analysis.get("coin") or "unknown"
             side = analysis.get("side", "long") or "long"
@@ -2066,6 +2069,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # when THIS entry got in via the LIVE late-chase bypass — consumed by
         # timesfm_tail_trigger_gate's lane-scoped block (B.49, 2026-10-27).
         entry_class=analysis.get("_entry_class"),
+        tape_age_h=_tape_age_cache.get("value"),
+        tape_age_h_loaded=bool(_tape_age_cache.get("loaded", False)),
     )
 
     # CHASE-SHADOW accrual (t_c95ea397): ONE log-only line per SHORT entry
@@ -4037,7 +4042,8 @@ def _late_chase_volume_accrual(gate: Dict[str, Any], coin: str, side: str,
                      f"failed for {coin}: {e}")
 
 
-def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any]) -> str:
+def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any],
+                               tape_age_cache: Optional[Dict[str, Any]] = None) -> str:
     """Block entries that are not fresh runner setups.
 
     The live ledger's repeated loss mode is not "no runners exist"; it is broad
@@ -4367,6 +4373,11 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                     _taage_min = None
         if _taage_min is not None:
             _taage_age = _coin_tape_age_read(coin)
+            if tape_age_cache is not None:
+                # Hand the exact decision result (including None) to the
+                # classic GateContext; this is one read per admission attempt.
+                tape_age_cache["loaded"] = True
+                tape_age_cache["value"] = _taage_age
             if _taage_age is None:
                 pass  # data gap -> no opinion (fail-open)
             elif _taage_age < _taage_min:

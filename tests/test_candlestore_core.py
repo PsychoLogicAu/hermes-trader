@@ -68,6 +68,9 @@ def test_series_window_semantics(store):
     # either end optional
     assert len(store.series("ETH", "5m", t0_ms=T0 + 2 * 86_400_000)) == 288
     assert len(store.series("ETH", "5m", t1_ms=T0 + 86_400_000)) == 288
+    latest = store.series("ETH", "5m", limit=2)
+    assert [x["t"] for x in latest] == [x["t"] for x in all_bars[-2:]]
+    assert store.series("ETH", "5m", limit=0) == []
 
 
 def test_multi_coin_interval_isolation(store):

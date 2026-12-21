@@ -575,6 +575,15 @@ def test_classic_helper_raise_fail_open(monkeypatch):
     assert tape_age_gate(_ctx(), CFG_LIVE) == {"pass": True}
 
 
+def test_classic_cached_none_skips_helper(monkeypatch):
+    tc = _stub_classic_age(monkeypatch, 1.0)
+    ctx = _ctx()
+    ctx.tape_age_h_loaded = True
+    ctx.tape_age_h = None  # runner observed a data gap, not an unread context
+    assert tape_age_gate(ctx, CFG_LIVE) == {"pass": True}
+    assert tc == []
+
+
 def test_classic_custom_threshold_blocks_at_configured_bar(monkeypatch):
     _stub_classic_age(monkeypatch, 2.5)
     cfg = {"mode": "live", "min_tape_age_h": 3.0}
@@ -700,8 +709,14 @@ def test_maybe_execute_shadow_logs_classic_marker(monkeypatch, caplog):
                               "min_composite": 30.0, "allow_shorts": True},
         "tape_age_gate": dict(CFG_SHADOW),
     })
-    monkeypatch.setattr(executor, "_coin_tape_age_read", lambda coin: 1.0)
-    monkeypatch.setattr(risk_gates, "coin_tape_age_read", lambda coin: 1.0)
+    calls = []
+
+    def _read(coin):
+        calls.append(coin)
+        return 1.0
+
+    monkeypatch.setattr(executor, "_coin_tape_age_read", _read)
+    monkeypatch.setattr(risk_gates, "coin_tape_age_read", _read)
     a = _analysis(verdict="SHORT", side="short", confidence=0.85,
                   composite_score=50.0, downtrend_momentum_fired=True,
                   volume_spike_fired=True, breakout_fired=True,
@@ -709,6 +724,7 @@ def test_maybe_execute_shadow_logs_classic_marker(monkeypatch, caplog):
     with caplog.at_level(_lg.WARNING):
         r = ex.maybe_execute(a)
     assert r["executed"] is True
+    assert calls == [a["coin"]]  # runner + classic share one per-decision read
     assert "[gate][SHADOW] tape_age WOULD HAVE BLOCKED" in caplog.text
     assert "[gate][TAPE-AGE][SHADOW] WOULD SKIP" in caplog.text
     assert caplog.text.count("[gate][SHADOW] tape_age WOULD HAVE BLOCKED") == 1
