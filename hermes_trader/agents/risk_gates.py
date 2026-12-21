@@ -2970,6 +2970,9 @@ def mild_tape_long_veto_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
 # Runs in the classic pipeline as the twin of the runner-gate check so
 # sidestep-bypass entries face it too.
 TAPE_AGE_MIN_DEFAULT = 2.0
+# The producer examines a 24-close window; a larger threshold can never pass.
+# Treat it as malformed rather than arming an effectively universal veto.
+TAPE_AGE_MAX_H = 24.0
 
 
 def coin_tape_age_read(coin: str) -> Optional[float]:
@@ -3008,7 +3011,8 @@ def tape_age_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
       min_tape_age_h (hours; live default 2.0 on malformed-present).
     Absent block / mode off = inert. A data gap = no opinion -> pass.
     Malformed-present threshold in live mode fails CLOSED at 2.0h; in shadow
-    mode it stays INERT (observation posture). Bool threshold refused.
+    mode it stays INERT (observation posture). Bool threshold refused. Values
+    above the producer's 24h window are malformed too, never a universal bar.
     """
     if not isinstance(gate_cfg, dict):
         logger.warning("[gate][TAPE-AGE] tape_age_gate malformed (%r) — "
@@ -3052,6 +3056,15 @@ def tape_age_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
                 min_age = TAPE_AGE_MIN_DEFAULT
                 logger.warning("[gate][TAPE-AGE] live mode non-positive "
                                "threshold — fail-closed at default %.1fh" % min_age)
+            else:
+                return {"pass": True}
+        elif min_age > TAPE_AGE_MAX_H:
+            logger.warning("[gate][TAPE-AGE] min_tape_age_h %r exceeds the "
+                           "24h producer window — malformed" % raw)
+            if mode == "live":
+                min_age = TAPE_AGE_MIN_DEFAULT
+                logger.warning("[gate][TAPE-AGE] live mode malformed threshold "
+                               "— fail-closed at default %.1fh" % min_age)
             else:
                 return {"pass": True}
     try:

@@ -48,7 +48,7 @@ from hermes_trader.agents.dsl_exit import (
 )
 from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
-from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float, coin_tape_age_read, TAPE_AGE_MIN_DEFAULT
+from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float, coin_tape_age_read, TAPE_AGE_MIN_DEFAULT, TAPE_AGE_MAX_H
 from hermes_trader.agents.chase_shadow import log_chase_shadow
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
@@ -4322,7 +4322,9 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any],
     # no opinion (fail-open; a quality bar must not block off a gap).
     # Malformed-present threshold: live fails CLOSED at the documented default
     # 2.0h + WARNING; shadow stays INERT + WARNING (observation posture).
-    # Bool threshold refused. Top-level isinstance(dict) guard BEFORE any .get
+    # Bool threshold refused; values above the 24h producer window are also
+    # malformed (live default 2.0h, shadow inert) rather than a universal veto.
+    # Top-level isinstance(dict) guard BEFORE any .get
     # (truthy non-dict typo must not raise AttributeError out of the gate).
     _taage_cfg = config.get("tape_age_gate")
     _taage_mode = "off"
@@ -4370,6 +4372,17 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any],
                     # Shadow observation posture: malformed/non-positive
                     # threshold stays INERT with ZERO fetches (reviewer
                     # finding 2026-12-18; previously fetched age once).
+                    _taage_min = None
+            elif _taage_min > TAPE_AGE_MAX_H:
+                logger.warning("[gate][TAPE-AGE] min_tape_age_h %r exceeds the "
+                               "24h producer window — malformed"
+                               % _taage_min_raw)
+                if _taage_mode == "live":
+                    _taage_min = TAPE_AGE_MIN_DEFAULT
+                    logger.warning("[gate][TAPE-AGE] live mode malformed "
+                                   "threshold — fail-closed at default %.1fh"
+                                   % _taage_min)
+                else:
                     _taage_min = None
         if _taage_min is not None:
             _taage_age = _coin_tape_age_read(coin)

@@ -286,6 +286,27 @@ def test_nonfinite_threshold_shadow_inert(monkeypatch, caplog):
     assert "not a finite number" in caplog.text
 
 
+@pytest.mark.parametrize("bad", [10 ** 18, 25.0])
+def test_finite_huge_threshold_live_uses_default(monkeypatch, caplog, bad):
+    tc = _stub_classic_age(monkeypatch, 1.0)
+    with caplog.at_level(_lg.WARNING):
+        r = tape_age_gate(_ctx(), {"mode": "live", "min_tape_age_h": bad})
+    assert r["pass"] is False and "2.00h" in r["reason"]
+    assert "24h producer window" in caplog.text
+    assert tc == ["TEST"]
+
+
+@pytest.mark.parametrize("bad", [10 ** 18, 25.0])
+def test_finite_huge_threshold_shadow_inert_zero_fetch(monkeypatch, caplog, bad):
+    tc = _stub_classic_age(monkeypatch, 1.0)
+    with caplog.at_level(_lg.WARNING):
+        r = tape_age_gate(_ctx(), {"mode": "shadow", "min_tape_age_h": bad})
+    assert r == {"pass": True}
+    assert tc == []
+    assert "24h producer window" in caplog.text
+    assert "WOULD SKIP" not in caplog.text
+
+
 def test_nonpositive_threshold_live_fails_closed(monkeypatch, caplog):
     _stub_classic_age(monkeypatch, 1.0)
     with caplog.at_level(_lg.WARNING):
@@ -842,6 +863,30 @@ def test_runner_huge_int_threshold_shadow_inert(monkeypatch, caplog):
     assert tc == []
     assert "WOULD SKIP" not in caplog.text
     assert "not a finite number" in caplog.text
+
+
+@pytest.mark.parametrize("bad", [10 ** 18, 25.0])
+def test_runner_finite_huge_threshold_live_uses_default(monkeypatch, caplog, bad):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "live", "min_tape_age_h": bad}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == BLOCK
+    assert "24h producer window" in caplog.text
+    assert "fail-closed at default 2.0h" in caplog.text
+    assert tc == ["TEST"]
+
+
+@pytest.mark.parametrize("bad", [10 ** 18, 25.0])
+def test_runner_finite_huge_threshold_shadow_inert_zero_fetch(monkeypatch, caplog, bad):
+    tc = _stub_runner_age(monkeypatch, 1.0)
+    cfg = _config(None)
+    cfg["tape_age_gate"] = {"mode": "shadow", "min_tape_age_h": bad}
+    with caplog.at_level(_lg.WARNING):
+        assert _runner_entry_block_reason(_analysis(), cfg) == ""
+    assert tc == []
+    assert "24h producer window" in caplog.text
+    assert "WOULD SKIP" not in caplog.text
 
 
 def test_runner_explicit_false_master_off_byte_identity(monkeypatch, caplog):
