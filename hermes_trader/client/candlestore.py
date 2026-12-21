@@ -237,8 +237,14 @@ class CandleStore:
 
     def series(self, coin: str, interval: str,
                t0_ms: Optional[int] = None,
-               t1_ms: Optional[int] = None) -> List[Dict[str, Any]]:
-        """Bars with t0 <= t < t1 (either end optional), ascending, dicts."""
+               t1_ms: Optional[int] = None,
+               limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """Bars with t0 <= t < t1 (either end optional), ascending, dicts.
+
+        ``limit`` returns at most the latest N matching rows (still ascending)
+        and applies the LIMIT in SQL, so callers do not materialize an entire
+        coin/interval history under the store lock.
+        """
         q = "SELECT t, ohlcv FROM bars WHERE coin=? AND interval=?"
         args: list = [coin, interval]
         if t0_ms is not None:
@@ -247,9 +253,15 @@ class CandleStore:
         if t1_ms is not None:
             q += " AND t<?"
             args.append(int(t1_ms))
-        q += " ORDER BY t"
+        if limit is None:
+            q += " ORDER BY t"
+        else:
+            q += " ORDER BY t DESC LIMIT ?"
+            args.append(max(0, int(limit)))
         with self._lock:
             rows = self._con.execute(q, args).fetchall()  # materialize under lock
+        if limit is not None:
+            rows.reverse()  # latest-N query above; public contract stays ascending
         out = []
         for t, blob in rows:
             o, h, l, c, v = struct.unpack("<5f", blob)
@@ -502,9 +514,11 @@ def harvest(coin: str, interval: str, candles: Iterable[Any],
 # Convenience module-level readers (scripts/counterfactuals)
 
 def series(coin: str, interval: str, t0_ms: Optional[int] = None,
-           t1_ms: Optional[int] = None) -> List[Dict[str, Any]]:
+           t1_ms: Optional[int] = None,
+           limit: Optional[int] = None) -> List[Dict[str, Any]]:
     store = get_store()
-    return store.series(coin, interval, t0_ms, t1_ms) if store else []
+    return (store.series(coin, interval, t0_ms, t1_ms, limit=limit)
+            if store else [])
 
 
 def coverage(coin: str, interval: str) -> List[tuple]:

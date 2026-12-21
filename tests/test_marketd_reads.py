@@ -71,6 +71,56 @@ def test_gate_off_keeps_legacy_direct_read(monkeypatch):
     assert sess.calls == []                       # marketd never contacted
 
 
+@pytest.mark.parametrize("use_marketd", [False, True])
+def test_direct_read_honors_requested_count_and_window(monkeypatch, use_marketd):
+    seen = {}
+    rows = [{"t": i, "c": 1.0} for i in range(1000)]
+
+    def _series(coin, interval, t0_ms=None, t1_ms=None, limit=None):
+        seen.update(coin=coin, interval=interval, t0_ms=t0_ms,
+                    t1_ms=t1_ms, limit=limit)
+        return rows
+
+    monkeypatch.setattr(candlestore, "series", _series)
+    if use_marketd:
+        monkeypatch.setenv("HERMES_MARKETD_READS", "on")
+        monkeypatch.setenv("HERMES_MARKETD_URL", "http://marketd:8300")
+        monkeypatch.setattr(hl, "_get_session",
+                            lambda: _Session(ConnectionError("forced fallback")))
+    else:
+        monkeypatch.delenv("HERMES_MARKETD_READS", raising=False)
+
+    out = hl.fetch_confirmed_series("ETH", "1h", 1)
+    assert out == [rows[-1]]
+    assert seen["t1_ms"] is not None and seen["t0_ms"] is None
+    assert seen["limit"] == 1
+
+
+@pytest.mark.parametrize("count", [0, -2])
+@pytest.mark.parametrize("mode", ["direct", "marketd", "fallback"])
+def test_nonpositive_count_returns_empty_without_reads(monkeypatch, count, mode):
+    direct_calls = []
+
+    def _series(*args, **kwargs):
+        direct_calls.append((args, kwargs))
+        return [{"t": 1, "c": 1.0}]
+
+    monkeypatch.setattr(candlestore, "series", _series)
+    sess = _Session(_Resp({"bars": []}))
+    monkeypatch.setattr(hl, "_get_session", lambda: sess)
+    if mode == "direct":
+        monkeypatch.delenv("HERMES_MARKETD_READS", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_MARKETD_READS", "on")
+        monkeypatch.setenv("HERMES_MARKETD_URL", "http://marketd:8300")
+    if mode == "fallback":
+        sess.behaviour = ConnectionError("forced fallback")
+
+    assert hl.fetch_confirmed_series("ETH", "1h", count) == []
+    assert direct_calls == []
+    assert sess.calls == []
+
+
 def test_gate_strict_typo_does_not_enable(monkeypatch):
     monkeypatch.setenv("HERMES_MARKETD_READS", "false")   # truthy-in-python trap
     want = _marker(monkeypatch)
@@ -100,6 +150,19 @@ def test_gate_on_serves_marketd_range_and_drops_forming(monkeypatch):
     assert call["params"]["t1"] - call["params"]["t0"] == 5 * H_MS
     assert call["headers"]["X-Consumer"] == "main"
     assert call["timeout"] == 4.0
+
+
+def test_marketd_series_is_capped_to_requested_count(monkeypatch):
+    monkeypatch.setenv("HERMES_MARKETD_READS", "on")
+    monkeypatch.setenv("HERMES_MARKETD_URL", "http://marketd:8300")
+    monkeypatch.setattr(candlestore, "series",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("direct read must not happen")))
+    bars = _bars(10)
+    sess = _Session(_Resp({"bars": bars}))
+    monkeypatch.setattr(hl, "_get_session", lambda: sess)
+    out = hl.fetch_confirmed_series("ETH", "1h", 3)
+    assert out == bars[:-1][-3:]
 
 
 def test_marketd_transport_fault_falls_back_open(monkeypatch):

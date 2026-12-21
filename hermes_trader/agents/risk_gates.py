@@ -169,6 +169,11 @@ class GateContext:
         # owner call). Default None = byte-identical for every other
         # construction site.
         entry_class: Optional[str] = None,
+        # Runner -> classic handoff for the tape-age read. `loaded` is separate
+        # from the value so a cached data gap (None) is not mistaken for an
+        # unread context and fetched again.
+        tape_age_h: Optional[float] = None,
+        tape_age_h_loaded: bool = False,
     ):
         self.confidence = confidence
         self.current_positions = current_positions
@@ -288,6 +293,8 @@ class GateContext:
         # Read by `_lane_identity_keys` for lane_min_short_volume_usd. Never
         # serialized into gate_results or the 'Trade result:' line.
         self.clause_tag: Optional[str] = None
+        self.tape_age_h = tape_age_h
+        self.tape_age_h_loaded = tape_age_h_loaded
 
 
 def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any],
@@ -3134,6 +3141,145 @@ def mild_tape_long_veto_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
     return {"pass": False, "reason": reason}
 
 
+# ── Tape-age SHORT quality bar (owner ruling 2026-12-17/18, t_d6f67b77) ─────
+# Evidence (last-week ledger, 137 deduped closes = 103 wins / 34 losers,
+# FULL_NET -34.96 USDC): the recovery-short class (n=92, 69 wins / 23 losers,
+# net -20.31) turns positive when entries require tape_age_h >= 2.0 hours
+# (kept 61: 48 wins / 13 losers, WR 78.7%, kept_net +3.32, delta +23.63);
+# the full ledger kept 87 (72 wins / 15 losers, WR 82.8%, kept_net +10.67,
+# delta +45.63). The bar is a QUALITY BAR (entry filter), not a time lock
+# (D.12 precedent), and SHORT-only: LONG entries pass untouched with zero
+# fetches. `tape_age_h` is the age of the coin's 24h-low CLOSE bar
+# (chase_shadow.coin_features: (tdec_ms - lo_t) / 3_600_000.0, >=30 confirmed
+# 1h bars). A fresh low (< 2h) is the recovery-short poison this gate refuses.
+# Config block `tape_age_gate`: mode off/shadow/live, min_tape_age_h (hours).
+# Absent block / mode off = inert, zero fetches. Shadow = pass +
+# shadow_would_block marker. Live = block when tape_age_h < min_tape_age_h.
+# Data gap (coin_features None / thin history / non-finite) = no opinion ->
+# pass (fail-open; a quality bar must not block off a gap). Malformed-present
+# threshold: live fails CLOSED at the documented default 2.0h + WARNING;
+# shadow stays INERT + WARNING (observation posture). Bool threshold refused.
+# Runs in the classic pipeline as the twin of the runner-gate check so
+# sidestep-bypass entries face it too.
+TAPE_AGE_MIN_DEFAULT = 2.0
+# The producer examines a 24-close window; a larger threshold can never pass.
+# Treat it as malformed rather than arming an effectively universal veto.
+TAPE_AGE_MAX_H = 24.0
+
+
+def coin_tape_age_read(coin: str) -> Optional[float]:
+    """Zero-weight confirmed 1h series -> tape_age_h (hours since 24h-low close).
+
+    Uses chase_shadow's per-decision coin-features observation so runner,
+    chase, and classic consumers share one bounded read.  Module-level
+    indirection remains over that helper so tests can monkeypatch it.  None on
+    data gap / thin history (<30 bars) / non-finite.  Fail-open: any provider
+    raise degrades to None, never escapes a gate.
+    """
+    try:
+        import time
+        from hermes_trader.agents.chase_shadow import coin_features_for_decision
+        _bars, cf = coin_features_for_decision(coin, int(time.time() * 1000))
+        if not isinstance(cf, dict):
+            return None
+        raw_age = cf.get("tape_age_h")
+        # Producer arithmetic yields float; a bool (True==1.0) must not be
+        # read as a 1h sensor value (reviewer nit, 2026-12-18).
+        if isinstance(raw_age, bool):
+            return None
+        return _as_finite_float(raw_age)
+    except Exception:
+        return None
+
+
+def tape_age_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
+    """SHORT-entry tape-age quality bar (owner ruling 2026-12-17/18).
+
+    Blocks a SHORT entry whose coin's 24h-low close bar is younger than
+    `min_tape_age_h` hours (tape_age_h < bar). LONG entries pass untouched
+    with zero fetches. Config block `tape_age_gate`:
+      mode "off" (default, inert) / "shadow" (pass + marker) / "live" (block)
+      min_tape_age_h (hours; live default 2.0 on malformed-present).
+    Absent block / mode off = inert. A data gap = no opinion -> pass.
+    Malformed-present threshold in live mode fails CLOSED at 2.0h; in shadow
+    mode it stays INERT (observation posture). Bool threshold refused. Values
+    above the producer's 24h window are malformed too, never a universal bar.
+    """
+    if not isinstance(gate_cfg, dict):
+        logger.warning("[gate][TAPE-AGE] tape_age_gate malformed (%r) — "
+                       "expected an object — INERT" % (gate_cfg,))
+        return {"pass": True}
+    mode = str(gate_cfg.get("mode", "off")).strip().lower()
+    if mode not in ("shadow", "live"):
+        return {"pass": True}
+    if str(ctx.trade_side).lower() != "short":
+        return {"pass": True}
+    raw = gate_cfg.get("min_tape_age_h")
+    min_age: Optional[float] = None
+    if raw is None:
+        logger.warning("[gate][TAPE-AGE] mode %r armed but min_tape_age_h "
+                       "absent — gate INERT" % mode)
+        return {"pass": True}
+    if isinstance(raw, bool):
+        logger.warning("[gate][TAPE-AGE] min_tape_age_h %r is a boolean, not "
+                       "a threshold — refused" % raw)
+        if mode == "live":
+            min_age = TAPE_AGE_MIN_DEFAULT
+            logger.warning("[gate][TAPE-AGE] live mode malformed threshold — "
+                           "fail-closed at default %.1fh" % min_age)
+        else:
+            return {"pass": True}
+    else:
+        min_age = _as_finite_float(raw)
+        if min_age is None:
+            logger.warning("[gate][TAPE-AGE] min_tape_age_h %r not a finite "
+                           "number" % raw)
+            if mode == "live":
+                min_age = TAPE_AGE_MIN_DEFAULT
+                logger.warning("[gate][TAPE-AGE] live mode malformed threshold "
+                               "— fail-closed at default %.1fh" % min_age)
+            else:
+                return {"pass": True}
+        elif min_age <= 0:
+            logger.warning("[gate][TAPE-AGE] min_tape_age_h %r must be > 0 "
+                           "(0 or below would disable the bar)" % raw)
+            if mode == "live":
+                min_age = TAPE_AGE_MIN_DEFAULT
+                logger.warning("[gate][TAPE-AGE] live mode non-positive "
+                               "threshold — fail-closed at default %.1fh" % min_age)
+            else:
+                return {"pass": True}
+        elif min_age > TAPE_AGE_MAX_H:
+            logger.warning("[gate][TAPE-AGE] min_tape_age_h %r exceeds the "
+                           "24h producer window — malformed" % raw)
+            if mode == "live":
+                min_age = TAPE_AGE_MIN_DEFAULT
+                logger.warning("[gate][TAPE-AGE] live mode malformed threshold "
+                               "— fail-closed at default %.1fh" % min_age)
+            else:
+                return {"pass": True}
+    try:
+        if getattr(ctx, "tape_age_h_loaded", False):
+            # The runner already read this decision (including a cached None
+            # data gap); classic must not issue a second store/API read.
+            age = getattr(ctx, "tape_age_h", None)
+        else:
+            age = coin_tape_age_read(ctx.coin)
+    except Exception:
+        # Helper contract is fail-open; wrap at the classic call site too so a
+        # violated helper contract cannot raise into the decision path (nit).
+        age = None
+    if age is None:
+        return {"pass": True}
+    if age >= min_age:
+        return {"pass": True}
+    reason = (f"tape_age: SHORT {ctx.coin} tape_age_h {age:.2f}h < "
+              f"{min_age:.2f}h (fresh 24h low; conf {ctx.confidence:.2f})")
+    if mode == "shadow":
+        return {"pass": True, "reason": reason, "shadow_would_block": True}
+    return {"pass": False, "reason": reason}
+
+
 def overextension_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
     """Signed over-extension WOULD-VETO accrual (board t_f0c07370, 2026-11-20).
 
@@ -4004,6 +4150,16 @@ def _apply_lane_gate_policy(ctx: GateContext, effective_config: Dict[str, Any],
             for gate_name, allowed in lane_pol.items():
                 if allowed is not False:
                     continue  # true/unknown = gate stays on (fail-safe)
+                # Tape-age SHORT quality bar is a global entry filter, not a
+                # lane-scoped gate: generic lane_gate_policy must not release
+                # it (reviewer adversarial probe 2026-12-18; owner ruling
+                # 2026-12-17/18). Policy entry has NO effect; gate stays ON.
+                if gate_name == "tape_age":
+                    logger.warning(
+                        f"[gate][LANE-POLICY] lane={lane} gate=tape_age: "
+                        "global SHORT quality bar is not lane-exemptable — "
+                        "policy entry has NO effect")
+                    continue
                 prior = results.get(gate_name)
                 if prior is None:
                     logger.warning(
@@ -4205,6 +4361,25 @@ def eval_all_gates(
     # their only accrual surface at shadow.
     results["mild_tape_long"] = mild_tape_long_veto_gate(
         ctx, effective_config.get("mild_tape_long_veto_gate") or {})
+    # Tape-age SHORT quality bar (owner ruling 2026-12-17/18, t_d6f67b77):
+    # classic-pipeline twin of the runner-gate check — sidestep-bypass entries
+    # skip the runner gate, so this is their only block surface. SHORT-only;
+    # LONG entries pass untouched. Conditional registration preserves
+    # byte-identity for LONG / absent / mode-off (reviewer finding 2026-12-18):
+    # only SHORT + armed (shadow/live) or malformed-present top-level config
+    # adds the result key. Absent/off/unknown-mode dicts skip the gate entirely
+    # (zero fetches, no key).
+    _taage_cfg = effective_config.get("tape_age_gate")
+    _taage_armed = (
+        isinstance(_taage_cfg, dict)
+        and str(_taage_cfg.get("mode", "off")).strip().lower() in ("shadow", "live")
+    )
+    if str(ctx.trade_side).lower() == "short" and (
+        _taage_armed
+        or (_taage_cfg is not None and _taage_cfg is not False
+            and not isinstance(_taage_cfg, dict))
+    ):
+        results["tape_age"] = tape_age_gate(ctx, _taage_cfg)
     # Signed over-extension WOULD-VETO accrual (t_f0c07370, 2026-11-20): the
     # seat's conviction RISES with extension and the mirror prices the
     # ext>=10% & conf>0.62 cell at -37.03 BN2, while both prompt fixes failed

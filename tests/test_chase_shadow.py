@@ -87,6 +87,15 @@ def test_features_need_30_bars():
     assert coin_features(_coin_bars([100.0] * 29), T0 + 40 * H) is None
 
 
+@pytest.mark.parametrize("bad_close", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_close_is_no_opinion(bad_close):
+    closes = [100.0] * 31
+    closes[-1] = bad_close
+    # A non-finite mark must never leak into low/EMA arithmetic or a finite
+    # tape-age veto; it is a data gap with no opinion.
+    assert coin_features(_coin_bars(closes), T0 + 32 * H) is None
+
+
 def test_confirmed_only_filter():
     # a bar starting after tdec - 1h is still forming -> excluded
     bars = _coin_bars([100.0] * 30 + [50.0])

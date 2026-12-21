@@ -68,6 +68,27 @@ def test_series_window_semantics(store):
     # either end optional
     assert len(store.series("ETH", "5m", t0_ms=T0 + 2 * 86_400_000)) == 288
     assert len(store.series("ETH", "5m", t1_ms=T0 + 86_400_000)) == 288
+    latest = store.series("ETH", "5m", limit=2)
+    assert [x["t"] for x in latest] == [x["t"] for x in all_bars[-2:]]
+    assert store.series("ETH", "5m", limit=0) == []
+
+
+def test_module_series_forwards_latest_n_limit(monkeypatch):
+    """The convenience wrapper must forward the bound, not just the class API."""
+    rows = [{"t": 1}, {"t": 2}, {"t": 3}]
+    seen = {}
+
+    class _Store:
+        def series(self, coin, interval, t0_ms=None, t1_ms=None, limit=None):
+            seen.update(coin=coin, interval=interval, t0_ms=t0_ms,
+                        t1_ms=t1_ms, limit=limit)
+            return rows[-limit:] if limit is not None else rows
+
+    monkeypatch.setattr(cs, "get_store", lambda: _Store())
+    out = cs.series("ETH", "1h", t0_ms=10, t1_ms=20, limit=2)
+    assert seen == {"coin": "ETH", "interval": "1h", "t0_ms": 10,
+                    "t1_ms": 20, "limit": 2}
+    assert out == rows[-2:]
 
 
 def test_multi_coin_interval_isolation(store):

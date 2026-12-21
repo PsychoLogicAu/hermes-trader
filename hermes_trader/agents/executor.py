@@ -48,8 +48,8 @@ from hermes_trader.agents.dsl_exit import (
 )
 from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
-from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float
-from hermes_trader.agents.chase_shadow import log_chase_shadow
+from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float, coin_tape_age_read, TAPE_AGE_MIN_DEFAULT, TAPE_AGE_MAX_H
+from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
     cancel_open_orders_for_coin,
@@ -85,6 +85,15 @@ def _serialized(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         with _exec_lock:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
+def _with_decision_coin_cache(fn):
+    """Scope shared coin features to one maybe_execute admission."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with decision_coin_cache():
             return fn(*args, **kwargs)
     return wrapper
 
@@ -1028,6 +1037,7 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
 
 
 @_serialized
+@_with_decision_coin_cache
 def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Dict[str, Any]:
     """Execute an analysis through risk gates and into the market.
 
@@ -1325,12 +1335,20 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             }
 
     _runner_cfg = config.get("runner_entry_gate") or {}
+    # One tape-age observation per decision, shared by runner and classic.
+    # Keep the handoff on the decision dict so existing two-argument runner
+    # gate mocks/callers remain compatible.
+    _tape_age_cache: Dict[str, Any] = {}
+    analysis["_tape_age_cache"] = _tape_age_cache
     _sidestep_bypasses_runner = (
         bool(analysis.get("sidestep_override"))
         and bool(_runner_cfg.get("bypass_sidestep_overrides", False))
     )
     if not _sidestep_bypasses_runner:
-        runner_block = _runner_entry_block_reason(analysis, config)
+        try:
+            runner_block = _runner_entry_block_reason(analysis, config)
+        finally:
+            analysis.pop("_tape_age_cache", None)
         if runner_block:
             coin = analysis.get("coin") or "unknown"
             side = analysis.get("side", "long") or "long"
@@ -1346,6 +1364,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             _attach_timestral_to_result(result, coin, side)
             _attach_expert_select_to_result(result, coin, side)
             return result
+
+    # Sidestep bypasses the runner; either way the temporary handoff key is
+    # gone before any later early return or ledger snapshot.
+    analysis.pop("_tape_age_cache", None)
 
     # Decision-voice entry trap-veto (clef-gate scope Change 2) — same site
     # and same forensics path as the runner gate; shadow_mode logs the
@@ -2067,6 +2089,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # timesfm_tail_trigger_gate's lane-scoped block (B.49, 2026-10-27).
         entry_class=analysis.get("_entry_class"),
     )
+    ctx.tape_age_h = _tape_age_cache.get("value")
+    ctx.tape_age_h_loaded = bool(_tape_age_cache.get("loaded", False))
 
     # CHASE-SHADOW accrual (t_c95ea397): ONE log-only line per SHORT entry
     # evaluation — the chase-crash discriminator (dd24h <= -8% under the 24h
@@ -2230,6 +2254,24 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             f"{analysis['coin']} {trade_side.upper()} "
             f"(conf {analysis['confidence']:.2f}, composite "
             f"{analysis.get('composite_score', 0):.1f}): {_mtlv.get('reason')} — "
+            f"NOT blocking (shadow mode)")
+
+    # Tape-age SHORT quality bar (owner ruling 2026-12-17/18, t_d6f67b77):
+    # classic-pipeline shadow accrual marker. Sidestep-bypass entries skip the
+    # runner gate, so this is their only shadow surface; runner-gate admits
+    # also log a WOULD SKIP marker above. At mode=live the pipeline blocks and
+    # this never fires (the block_reasons line carries the same reason string).
+    # Format aligned to the classic convention `[gate][SHADOW] <gate> WOULD
+    # HAVE BLOCKED` so generic shadow parsers bucket the gate name correctly
+    # (reviewer finding 2026-12-18; sibling tag-before-SHADOW lines were
+    # already mis-bucketed by the generic parser).
+    _taage = gate_output["results"].get("tape_age") or {}
+    if _taage.get("shadow_would_block"):
+        logger.warning(
+            f"[gate][SHADOW] tape_age WOULD HAVE BLOCKED "
+            f"{analysis['coin']} {trade_side.upper()} "
+            f"(conf {analysis['confidence']:.2f}, composite "
+            f"{analysis.get('composite_score', 0):.1f}): {_taage.get('reason')} — "
             f"NOT blocking (shadow mode)")
 
     # Short-side majors concurrency cap (t_145c382f, CA-18): the correlation
@@ -3637,6 +3679,19 @@ def _tape_history_read():
         return None
 
 
+def _coin_tape_age_read(coin: str) -> Optional[float]:
+    """Module-level indirection for the tape-age SHORT quality bar.
+
+    Calls risk_gates.coin_tape_age_read (zero-weight marketd candles_range +
+    chase_shadow.coin_features) so tests monkeypatch it like the tape reads.
+    None on data gap / thin history / non-finite; never raises into the gate.
+    """
+    try:
+        return coin_tape_age_read(coin)
+    except Exception:
+        return None
+
+
 def _sd_finite(raw: Any) -> Optional[float]:
     """Config/tape scalar -> float, NON-FINITE values rejected as unusable.
 
@@ -4268,6 +4323,106 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
             else:
                 logger.warning(f"[gate][STRENGTH-THROTTLE] SKIP {_sth_detail}")
                 return "runner_gate_blocked (strength short throttle)"
+
+    # Tape-age SHORT quality bar (owner ruling 2026-12-17/18, t_d6f67b77):
+    # the recovery-short class's fresh-24h-low poison. Rule: SHORT entry whose
+    # coin's 24h-low CLOSE bar is younger than min_tape_age_h hours ->
+    # runner_gate_blocked. Evidence (last-week ledger, 137 deduped closes,
+    # FULL_NET -34.96): recovery-short n=92 net -20.31; tape_age_h >= 2 kept
+    # 61 (48/13, WR 78.7%, kept_net +3.32, delta +23.63); full ledger kept 87
+    # (72/15, WR 82.8%, kept_net +10.67, delta +45.63). QUALITY BAR (entry
+    # filter), not a time lock (D.12 precedent); SHORT-only, LONG untouched.
+    # Placement law: MUST precede EVERY early-return admission in this gate
+    # (cohort_admissions, seat-bar ADMIT, sub-floor state-admission clause,
+    # structured_daily_mover bypass) — same as the protective vetoes above.
+    # Absent block / mode off = ZERO fetches, byte-identical. Shadow = admit +
+    # WOULD SKIP marker. Live = block. Data gap / thin history / non-finite =
+    # no opinion (fail-open; a quality bar must not block off a gap).
+    # Malformed-present threshold: live fails CLOSED at the documented default
+    # 2.0h + WARNING; shadow stays INERT + WARNING (observation posture).
+    # Bool threshold refused; values above the 24h producer window are also
+    # malformed (live default 2.0h, shadow inert) rather than a universal veto.
+    # Top-level isinstance(dict) guard BEFORE any .get
+    # (truthy non-dict typo must not raise AttributeError out of the gate).
+    _taage_cfg = config.get("tape_age_gate")
+    _taage_mode = "off"
+    _taage_min_raw = None
+    if _taage_cfg is None or _taage_cfg is False:
+        pass  # absent / explicit False = off, silent (master-off shorthand)
+    elif not isinstance(_taage_cfg, dict):
+        logger.warning("[gate][TAPE-AGE] tape_age_gate malformed (%r) — "
+                       "expected an object — INERT" % (_taage_cfg,))
+    else:
+        _taage_mode = str(_taage_cfg.get("mode", "off")).strip().lower()
+        _taage_min_raw = _taage_cfg.get("min_tape_age_h")
+    if side == "short" and _taage_mode in ("shadow", "live"):
+        _taage_min = None
+        if _taage_min_raw is None:
+            logger.warning("[gate][TAPE-AGE] mode %r armed but min_tape_age_h "
+                           "absent — gate INERT" % _taage_mode)
+        elif isinstance(_taage_min_raw, bool):
+            logger.warning("[gate][TAPE-AGE] min_tape_age_h %r is a boolean, "
+                           "not a threshold — refused" % _taage_min_raw)
+            if _taage_mode == "live":
+                _taage_min = TAPE_AGE_MIN_DEFAULT
+                logger.warning("[gate][TAPE-AGE] live mode malformed threshold "
+                               "— fail-closed at default %.1fh" % _taage_min)
+        else:
+            _taage_min = _sd_finite(_taage_min_raw)
+            if _taage_min is None:
+                logger.warning("[gate][TAPE-AGE] min_tape_age_h %r not a finite "
+                               "number" % _taage_min_raw)
+                if _taage_mode == "live":
+                    _taage_min = TAPE_AGE_MIN_DEFAULT
+                    logger.warning("[gate][TAPE-AGE] live mode malformed "
+                                   "threshold — fail-closed at default %.1fh"
+                                   % _taage_min)
+            elif _taage_min <= 0:
+                logger.warning("[gate][TAPE-AGE] min_tape_age_h %r must be > 0 "
+                               "(0 or below would disable the bar)"
+                               % _taage_min_raw)
+                if _taage_mode == "live":
+                    _taage_min = TAPE_AGE_MIN_DEFAULT
+                    logger.warning("[gate][TAPE-AGE] live mode non-positive "
+                                   "threshold — fail-closed at default %.1fh"
+                                   % _taage_min)
+                else:
+                    # Shadow observation posture: malformed/non-positive
+                    # threshold stays INERT with ZERO fetches (reviewer
+                    # finding 2026-12-18; previously fetched age once).
+                    _taage_min = None
+            elif _taage_min > TAPE_AGE_MAX_H:
+                logger.warning("[gate][TAPE-AGE] min_tape_age_h %r exceeds the "
+                               "24h producer window — malformed"
+                               % _taage_min_raw)
+                if _taage_mode == "live":
+                    _taage_min = TAPE_AGE_MIN_DEFAULT
+                    logger.warning("[gate][TAPE-AGE] live mode malformed "
+                                   "threshold — fail-closed at default %.1fh"
+                                   % _taage_min)
+                else:
+                    _taage_min = None
+        if _taage_min is not None:
+            _taage_age = _coin_tape_age_read(coin)
+            _cache = analysis.get("_tape_age_cache")
+            if isinstance(_cache, dict):
+                # Hand the exact decision result (including None) to the
+                # classic GateContext; this is one read per admission attempt.
+                _cache["loaded"] = True
+                _cache["value"] = _taage_age
+            if _taage_age is None:
+                pass  # data gap -> no opinion (fail-open)
+            elif _taage_age < _taage_min:
+                _taage_detail = (f"{coin} SHORT tape_age_h {_taage_age:.2f}h < "
+                                 f"{_taage_min:.2f}h (fresh 24h low; conf "
+                                 f"{conf:.2f})")
+                if _taage_mode == "shadow":
+                    logger.warning(
+                        f"[gate][TAPE-AGE][SHADOW] WOULD SKIP {_taage_detail} "
+                        "— NOT skipping (shadow mode; kill-switch: mode off)")
+                else:
+                    logger.warning(f"[gate][TAPE-AGE] SKIP {_taage_detail}")
+                    return "runner_gate_blocked (tape-age short gate)"
 
     cohort_tag = str(analysis.get("cohort_tag") or "").strip().lower()
     if cohort_tag:
