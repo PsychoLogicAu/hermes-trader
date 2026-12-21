@@ -233,7 +233,7 @@ Beyond the original 11 gates:
 - **High-confidence trend-chase bypass**: `bypass_late_trend_chase` — allows a late-chase trade if AI confidence ≥ `bypass_late_trend_chase_min_conf` (default 0.80).
 - **Funding-regime overlay**: `market_regime_gate` now enforces symmetric counter-funding discipline:
   - Trading against the crowd requires elevated confidence (`max(counter_regime_min_conf, 0.85)`).
-  - Trading with the crowd faces a "squeeze risk" check (`crowded_with_min_conf`).
+  - Trading with the crowd faces a "squeeze risk" check (`crowded_with_min_conf` on aligned trades; independent `neutral_crowded_with_min_conf` + `neutral_crowded_with_shadow` for neutral SHORT_CROWDED shorts).
 - **Give-back breaker**: `daily_giveback_gate` — once daily PnL peaks ≥ `daily_giveback_min_peak_usd`, halts NEW entries if it retraces > `daily_giveback_halt_pct` from peak (protects green days from round-tripping).
 - **GEX Veto**: For equity perps (HIP-3), a forced-override LONG near a gamma pin wall can be suppressed (`gex_override_caution`) so the override path doesn't force entries into mean-revert chop.
 - **Whale Veto / Boost**: Large whale sell flows veto long forced-entries; large whale buys can boost (lower) the override bar.

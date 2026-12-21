@@ -269,10 +269,14 @@ def cmd_account():
 
 def cmd_config(*args):
     """Show or set config."""
-    from hermes_trader.agents.config_store import read_agent_config, write_agent_config
+    from hermes_trader.agents.config_store import (
+        canonical_config_key, canonicalize_neutral_keys, config_jsonable,
+        is_neutral_config_key, parse_scalar_float, read_agent_config,
+        write_agent_config,
+    )
 
     print_banner()
-    config = read_agent_config()
+    config = canonicalize_neutral_keys(read_agent_config())
 
     if not args:
         print("  Current config:\n")
@@ -291,26 +295,30 @@ def cmd_config(*args):
                 print(f"  Invalid: {arg} (use KEY=VALUE)")
                 continue
             key, val = arg.split("=", 1)
-            key = key.strip()
+            key = canonical_config_key(key.strip())
             val = val.strip()
             old = config.get(key, "✗")
 
-            # Type coercion
+            # Type coercion: neutral keys reject non-ASCII numeric extensions;
+            # unrelated keys retain the historical int/float behavior.
+            neutral_key = is_neutral_config_key(key)
             if val.lower() == "true":
                 val = True
             elif val.lower() == "false":
                 val = False
-            else:
+            elif not neutral_key or val.isascii():
                 try:
                     val = int(val)
                 except ValueError:
                     try:
-                        val = float(val)
+                        val = parse_scalar_float(val) if neutral_key else float(val)
                     except ValueError:
                         pass
 
             config[key] = val
-            print(f"  {key}: {old!r:12} → {val!r}")
+            old_display = config_jsonable({key: old})[key]
+            new_display = config_jsonable({key: val})[key]
+            print(f"  {key}: {old_display!r:12} → {new_display!r}")
 
         write_agent_config(config)
         print("\n  ✓ Config updated.\n")

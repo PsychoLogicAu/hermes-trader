@@ -33,7 +33,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from hermes_trader import session_log
 from hermes_trader.agents import dsl_exit
-from hermes_trader.agents.config_store import read_agent_config
+from hermes_trader.agents.config_store import (
+    canonical_config_key, canonicalize_neutral_keys, config_jsonable,
+    is_neutral_config_key, read_agent_config,
+)
 from hermes_trader.client.hl_client import fetch_account_state, resolve_user_address
 from hermes_trader.positions_snapshot import read_snapshot as read_position_snapshot
 
@@ -1949,7 +1952,7 @@ def register_routes(app: FastAPI) -> None:
     async def dashboard_config() -> JSONResponse:
         """Read-only JSON dump of `.agent-config.json` for the /config page.
         Hot-reloads alongside the trading loop (no caching)."""
-        return JSONResponse(read_agent_config())
+        return JSONResponse(config_jsonable(read_agent_config()))
 
     @app.get("/api/dashboard/summary")
     async def dashboard_summary() -> JSONResponse:
@@ -1986,7 +1989,7 @@ def register_routes(app: FastAPI) -> None:
     @app.get("/api/dashboard/operator/config")
     async def operator_config(request: Request) -> JSONResponse:
         _require_operator(request)
-        return JSONResponse(read_agent_config())
+        return JSONResponse(config_jsonable(read_agent_config()))
 
     @app.get("/api/dashboard/operator/trackers")
     async def operator_trackers(request: Request) -> JSONResponse:
@@ -2191,29 +2194,38 @@ def register_routes(app: FastAPI) -> None:
 
         # ── set <key> <value>: update agent config (type-inferred) ─────
         if verb == "set" and len(parts) >= 3:
-            from hermes_trader.agents.config_store import write_agent_config
-            key = parts[1]
+            from hermes_trader.agents.config_store import (
+                parse_json_float, parse_scalar_float, write_agent_config,
+            )
+            key = canonical_config_key(parts[1])
             raw = " ".join(parts[2:]).strip()
-            # Type coercion: int, float, bool, json, else string.
+            neutral_key = is_neutral_config_key(key)
+            # Type coercion: int, float, bool, json, else string. Neutral keys
+            # reject non-ASCII numeric extensions; unrelated keys retain the
+            # historical Python int/float coercion.
             def _coerce(s: str):
                 if s.lower() in ("true", "false"):
                     return s.lower() == "true"
                 if s.lower() in ("null", "none"):
                     return None
-                try: return int(s)
-                except ValueError: pass
-                try: return float(s)
-                except ValueError: pass
+                if not neutral_key or s.isascii():
+                    try: return int(s)
+                    except ValueError: pass
+                    try:
+                        return parse_scalar_float(s) if neutral_key else float(s)
+                    except ValueError: pass
                 if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
-                    try: return json.loads(s)
+                    try: return json.loads(s, parse_float=parse_json_float)
                     except Exception: pass
                 return s
             new_val = _coerce(raw)
-            cfg = read_agent_config()
+            cfg = canonicalize_neutral_keys(read_agent_config())
             old_val = cfg.get(key, "<unset>")
             cfg[key] = new_val
             write_agent_config(cfg)
-            return JSONResponse({"response": f"config[{key}]: {old_val} → {new_val}  (type={type(new_val).__name__})",
+            old_display = config_jsonable({key: old_val})[key]
+            new_display = config_jsonable({key: new_val})[key]
+            return JSONResponse({"response": f"config[{key}]: {old_display} → {new_display}  (type={type(new_display).__name__})",
                                   "kind": "action"})
 
         # ── kill: pause + close all (panic button) ─────────────────────
@@ -2263,7 +2275,7 @@ def register_routes(app: FastAPI) -> None:
                     "open_positions": positions,
                     "recent_events": [{k: v for k, v in e.items() if k != "ts"} for e in events],
                 }
-                return JSONResponse({"response": json.dumps(snap, indent=2, default=str), "kind": "info"})
+                return JSONResponse({"response": json.dumps(config_jsonable(snap), indent=2, default=str), "kind": "info"})
             except Exception as e:
                 return JSONResponse({"response": f"dump failed: {e}", "kind": "error"})
 
@@ -2280,7 +2292,7 @@ def register_routes(app: FastAPI) -> None:
 
         if verb == "config":
             cfg = read_agent_config()
-            return JSONResponse({"response": json.dumps(cfg, indent=2), "kind": "info"})
+            return JSONResponse({"response": json.dumps(config_jsonable(cfg), indent=2), "kind": "info"})
 
         # ── LLM fallback (Nous Hermes via OpenRouter) ─────────────────────
         try:
