@@ -5123,6 +5123,65 @@ def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
     return False
 
 
+def _settle_preclose_scale_out(coin: str, side: str, exchange_szi: float,
+                               tracker: Any, mid_price: float,
+                               user: str) -> List[Dict[str, Any]]:
+    """Settle an exchange-side partial close before the remainder close.
+
+    The tracker can still carry the pre-TP size when a fast exit closes the
+    remaining position before the next rehydrate. Detect that shrink now and
+    book the banked half before placing the final order: afterwards, the final
+    close is a second same-size fill and attribution becomes ambiguous.
+    """
+    if tracker is None:
+        return []
+    try:
+        from hermes_trader.agents import dsl_exit
+
+        tracker_size = float(getattr(tracker, "size", 0) or 0)
+        exchange_size = float(exchange_szi)
+        # Invalid sizes must never become inf/NaN ledger rows or an unbounded
+        # fill-attribution window. Exchange size may be negative for shorts;
+        # tracker size is a magnitude and must already be positive and finite.
+        if not math.isfinite(tracker_size) or not math.isfinite(exchange_size):
+            return []
+        if tracker_size <= 0:
+            return []
+        old_size = tracker_size
+        new_size = abs(exchange_size)
+        if new_size <= 0 or not new_size < old_size * 0.995:
+            return []
+        size_delta = old_size - new_size
+        if not math.isfinite(size_delta) or size_delta <= 0:
+            return []
+        rec = {
+            "kind": "scale_out",
+            "coin": coin,
+            "side": side,
+            "entry_px": float(getattr(tracker, "entry_px", 0) or 0),
+            "size_delta": size_delta,
+            "old_size": old_size,
+            "new_size": new_size,
+            "leverage": int(getattr(tracker, "leverage", 0) or 1),
+            "entry_time": float(getattr(tracker, "entry_time", 0) or 0),
+        }
+        # Adopt the live size even if settlement is ambiguous or the close is a
+        # no-op; otherwise every retry would try to book the same half again.
+        with dsl_exit._registry_lock:
+            if dsl_exit._active_positions.get(f"{coin}_{side}") is tracker:
+                tracker.size = new_size
+                dsl_exit._save_state()
+        from hermes_trader.stale_close_settle import settle_scale_outs
+        return settle_scale_outs(
+            [rec], resolve_user_address=lambda: user, mids={coin: mid_price}
+        )
+    except Exception as e:
+        logger.warning(
+            f"[executor] pre-close scale-out settlement failed for {coin}_{side}: {e}"
+        )
+        return []
+
+
 @_serialized
 def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
     """Market-close any open perp position for `coin`. Deregisters the DSL tracker on success.
@@ -5194,6 +5253,10 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
     from hermes_trader.agents import dsl_exit
     tracker = dsl_exit._active_positions.get(f"{coin}_{side}")
     leverage = tracker.leverage if tracker else 1
+
+    # A fast exit can close the remainder before the next rehydrate observes
+    # the entry TP half. Settle that half BEFORE the remainder order/fill.
+    _settle_preclose_scale_out(coin, side, szi, tracker, mid_price, user)
 
     # reduce_only: a close must only FLATTEN. Without it, the $10-min size floor in
     # place_hl_order overshoots a sub-$10 position and flips it to the opposite side
