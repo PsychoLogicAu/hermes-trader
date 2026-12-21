@@ -21,6 +21,7 @@ from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[1]
 CONFIG_FILE = _REPO / ".agent-config.json"
+sys.path.insert(0, str(_REPO))
 
 
 PRESETS: dict[str, dict] = {
@@ -171,11 +172,17 @@ LEGACY_RISK_PRESETS = {
 
 
 def _load() -> dict:
-    return json.loads(CONFIG_FILE.read_text())
+    from hermes_trader.agents.config_store import (
+        canonicalize_neutral_keys, parse_json_float,
+    )
+    return canonicalize_neutral_keys(
+        json.loads(CONFIG_FILE.read_text(), parse_float=parse_json_float)
+    )
 
 
 def _save(cfg: dict) -> None:
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+    from hermes_trader.agents.config_store import config_jsonable
+    CONFIG_FILE.write_text(json.dumps(config_jsonable(cfg), indent=2) + "\n")
 
 
 def _strip_doc(p: dict) -> dict:

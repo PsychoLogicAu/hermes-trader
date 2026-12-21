@@ -33,7 +33,10 @@ if os.path.exists(_env_path):
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hermes_trader import __version__
-from hermes_trader.agents.config_store import read_agent_config
+from hermes_trader.agents.config_store import (  # noqa: E402
+    canonicalize_neutral_keys, config_jsonable, parse_json_float,
+    read_agent_config,
+)
 from hermes_trader.agents.perception import scan_once
 from hermes_trader.client.hl_client import fetch_account_state, resolve_user_address
 from hermes_trader.agents.hyperfeed import (
@@ -190,6 +193,8 @@ TOOLS = [
                 "daily_giveback_halt_pct": {"type": "number", "description": "Give-back breaker: halt new entries once the day retraces this fraction from its peak (0=off)."},
                 "daily_giveback_min_peak_usd": {"type": "number", "description": "Arm threshold for the give-back breaker (day must peak >= this first)."},
                 "crowded_with_min_conf": {"type": "number", "description": "Min conf for a with-the-crowd aligned trade (short into SHORT_CROWDED / long into LONG_CROWDED); 0=off."},
+                "neutral_crowded_with_min_conf": {"type": "number", "description": "Independent min conf for a trend-neutral short into SHORT_CROWDED; absent=inert, 0=off."},
+                "neutral_crowded_with_shadow": {"type": "boolean", "description": "Shadow posture for neutral_crowded_with_min_conf (default true = log WOULD-BLOCK only; false = actually block)."},
                 # ── Signal / regime gates ────────────────────────────────
                 "min_ai_confidence": {"type": "number"},
                 "counter_regime_min_conf": {"type": "number", "description": "Confidence bar for a trade AGAINST the regime."},
@@ -929,7 +934,8 @@ def handle_state(params: Dict[str, Any]) -> str:
 def handle_config(params: Dict[str, Any]) -> str:
     from hermes_trader.agents.config_store import read_agent_config, write_agent_config
 
-    config = read_agent_config()
+    config = canonicalize_neutral_keys(read_agent_config())
+    params = canonicalize_neutral_keys(params)
 
     # Snake_case scalar/bool/list keys that map 1:1 to .agent-config.json. Writing
     # snake_case (not the old camelCase) keeps a single canonical key per setting —
@@ -941,7 +947,8 @@ def handle_config(params: Dict[str, Any]) -> str:
         "min_available_margin_pct", "daily_kill_pct_of_equity", "daily_kill_cap_usd",
         "daily_kill_flatten_mult",
         "daily_giveback_halt_pct", "daily_giveback_min_peak_usd",
-        "crowded_with_min_conf", "min_ai_confidence",
+        "crowded_with_min_conf", "neutral_crowded_with_min_conf",
+        "neutral_crowded_with_shadow", "min_ai_confidence",
         "counter_regime_min_conf", "aligned_min_conf", "block_counter_trend_bypass",
         "trend_surface_enabled", "whale_scan_bypass", "whale_force_execute",
         "composite_force_execute", "breakout_force_execute",
@@ -973,7 +980,7 @@ def handle_config(params: Dict[str, Any]) -> str:
     if any(k in params for k in _setting_keys):
         write_agent_config(config)
 
-    return json.dumps(config)
+    return json.dumps(config_jsonable(config))
 
 
 def handle_research(params: Dict[str, Any]) -> str:
@@ -1196,7 +1203,7 @@ def run() -> None:
             if not line:
                 break
             
-            msg = json.loads(line)
+            msg = json.loads(line, parse_float=parse_json_float)
             method = msg.get("method")
             msg_id = msg.get("id")
             params = msg.get("params")

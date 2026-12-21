@@ -44,7 +44,10 @@ from hermes_trader.metrics import render_metrics                      # noqa: E4
 
 from hermes_trader import __version__, dashboard, session_log         # noqa: E402
 from hermes_trader.dashboard import _require_operator                 # noqa: E402
-from hermes_trader.agents.config_store import read_agent_config, write_agent_config  # noqa: E402
+from hermes_trader.agents.config_store import (  # noqa: E402
+    canonicalize_neutral_keys, config_jsonable, read_agent_config,
+    write_agent_config,
+)
 from hermes_trader.agents.executor import maybe_execute               # noqa: E402
 from hermes_trader.agents.memory import memory                        # noqa: E402
 from hermes_trader.agents.perception import scan_once                 # noqa: E402
@@ -173,7 +176,7 @@ async def get_agent_state():
     state["equity"] = live_equity if live_equity > 0 else state.get("equity", 0)
     state["liveEquity"] = live_equity
     state["config"] = config
-    return JSONResponse(content=state)
+    return JSONResponse(content=config_jsonable(state))
 
 
 @app.post("/api/agent/scan", dependencies=[Depends(_require_operator)])
@@ -326,21 +329,25 @@ async def agent_stop():
 @app.get("/api/agent/config", dependencies=[Depends(_require_operator)])
 async def get_config():
     """GET /api/agent/config — read the agent config."""
-    return JSONResponse(content=read_agent_config())
+    return JSONResponse(content=config_jsonable(read_agent_config()))
 
 
 @app.post("/api/agent/config", dependencies=[Depends(_require_operator)])
 async def update_config(request: Request):
     """POST /api/agent/config — merge new values into the agent config."""
-    existing = read_agent_config()
+    existing = canonicalize_neutral_keys(read_agent_config())
     try:
-        body = await request.json()
+        import json
+        from hermes_trader.agents.config_store import parse_json_float
+        body = canonicalize_neutral_keys(
+            json.loads(await request.body(), parse_float=parse_json_float)
+        )
     except Exception:
         raise HTTPException(400, "invalid JSON")
 
     merged = {**existing, **body}
     write_agent_config(merged)
-    return JSONResponse(content={"ok": True, "config": merged})
+    return JSONResponse(content=config_jsonable({"ok": True, "config": merged}))
 
 
 # ── HL endpoints ──────────────────────────────────────────────────────────────
