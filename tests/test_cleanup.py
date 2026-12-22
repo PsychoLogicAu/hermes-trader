@@ -1287,21 +1287,19 @@ def test_fetch_account_state_aggregates_hip3_dexes(monkeypatch):
     monkeypatch.setattr("hermes_trader.client.universe.list_hip3_dexes", lambda: ["xyz", "vntl"])
 
     state = hl_client.fetch_account_state("0xUSER", include_hip3=True)
-    # Unified-account equity (59ea41d): portfolio = spot cash + perp uPnL +
-    # separately-deposited perp margin. Fixture: spot USDC 10, no uPnL, main
-    # margin backing (1000 - 0) exceeds spot hold (0) so the whole 1000 counts
-    # as deposited -> main equity 1010. (The pre-unified expectation of 1000
-    # double-counted the reserved margin on a real unified account.)
+    # Manual/standard fallback fixture (no unified/portfolio spot marker):
+    # portfolio = spot cash + perp uPnL + separately-deposited perp margin.
+    # Spot USDC 10, no uPnL, and main margin backing (1000 - 0) exceeds spot
+    # hold (0), so the whole 1000 counts as deposited -> main equity 1010.
     assert state["equity"] == 1010.0 + 250.0 + 50.0
     # main_equity = the MAIN-dex funding equity only (spot 10 + uPnL 0 +
     # deposited margin 1000), EXCLUDING the HIP-3 dex values — the field the
-    # executor sizes main trades against (unified-margin fix 2026-10-15).
+    # executor sizes main trades against.
     assert state["main_equity"] == 1010.0
     # Aggregated notional = main 500 + xyz 300 + vntl 0 = 800
     assert state["total_ntl"] == 800.0
-    # `available` = main free initial margin (unified equity 1010 - margin
-    # used 100 = 910); stays main-only so executor sizing doesn't bleed in
-    # cross-dex idle USDC
+    # `available` = main free initial margin (1010 - margin used 100 = 910);
+    # stays main-only so executor sizing doesn't bleed in cross-dex idle USDC.
     assert state["available"] == 910.0
     # Per-dex breakdown exposed for the dashboard
     assert state["dex_equity"] == {"": 1000.0, "xyz": 250.0, "vntl": 50.0}
