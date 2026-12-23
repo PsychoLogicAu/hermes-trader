@@ -122,6 +122,77 @@ def _assert_no_shadow_markers(value):
             _assert_no_shadow_markers(child)
 
 
+def _real_executor_for_shadow(monkeypatch):
+    """Patch the executor's I/O surface for an integrated telemetry probe."""
+    from test_cleanup import _analysis, _exec_baseline
+    from hermes_trader.agents import hyperfeed, market_regime
+
+    ex, _captured, config = _exec_baseline(monkeypatch)
+    config["counter_regime_min_conf"] = 0.85
+    config["counter_regime_shadow_admission"] = {
+        "enabled": True, "conf_0_5": True, "neutral_low_conf": True,
+        "conf_bar": 0.50, "neutral_low_conf_max": 0.50,
+    }
+    monkeypatch.setattr(ex, "_get_market_volume_24h", lambda coin: 5e7)
+    for key in ("timesfm_signal", "tirex_signal", "timestral_signal",
+                "chronos3_signal", "fav_tail_shadow"):
+        config[key] = dict(config.get(key) or {})
+        config[key]["enabled"] = False
+    monkeypatch.setattr(ex, "get_chronos_signal_sync", lambda *args: None)
+    monkeypatch.setattr(ex, "get_chronos3_signal_sync", lambda *args: None)
+    monkeypatch.setattr(ex, "log_chase_shadow", lambda *args: None)
+    monkeypatch.setattr(ex, "fetch_hl_candles", lambda *args, **kwargs: [])
+    monkeypatch.setattr(ex, "_late_chase_volume_accrual", lambda *args: None)
+    monkeypatch.setattr(
+        "hermes_trader.agents.shadow_signals.enforce_signals",
+        lambda *args: None)
+    monkeypatch.setattr(
+        "hermes_trader.client.hl_client.fetch_hl_candles",
+        lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        "hermes_trader.client.hl_client.fetch_confirmed_series",
+        lambda *args, **kwargs: [])
+    monkeypatch.setattr(market_regime, "detect_regime", lambda coin: "up")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "NEUTRAL", "regimes_by_class": {}})
+
+    writes = []
+
+    def forbidden(name):
+        def fail(*args, **kwargs):
+            writes.append(name)
+            raise AssertionError("forbidden write: " + name)
+        return fail
+
+    for name in ("place_hl_order", "place_hl_trigger_order", "set_leverage",
+                 "record_open", "record_close", "register_position",
+                 "deregister_position", "close_position_market"):
+        monkeypatch.setattr(ex, name, forbidden(name))
+
+    gate_outputs = []
+    original_eval = ex.eval_all_gates
+
+    def capture_eval(*args, **kwargs):
+        output = original_eval(*args, **kwargs)
+        gate_outputs.append(output)
+        return output
+
+    monkeypatch.setattr(ex, "eval_all_gates", capture_eval)
+    return ex, _analysis, config, writes, gate_outputs
+
+
+def _run_real_shadow(ex, analysis_factory, confidence, raw_score):
+    analysis = analysis_factory(
+        id="real-shadow-" + repr(raw_score), coin="DOGE", verdict="SHORT",
+        side="short", confidence=confidence, composite_score=raw_score,
+        created_at=123456)
+    analysis.pop("ts", None)
+    return ex.maybe_execute(analysis)
+
+
 def test_absent_shadow_block_is_byte_inert():
     results = _results()
     before = copy.deepcopy(results)
@@ -245,6 +316,29 @@ def test_malformed_shadow_shapes_are_inert(shadow_cfg):
               "counter_regime_shadow_admission": shadow_cfg}
     assert risk_gates.counter_regime_shadow_admission(
         _ctx(), config, results) == []
+
+
+@pytest.mark.parametrize("shadow_cfg", [
+    {"enabled": True, "conf_0_5": True, "neutral_low_conf": True,
+     "conf_bar": "bad"},
+    {"enabled": True, "conf_0_5": True, "neutral_low_conf": True,
+     "conf_bar": True},
+    {"enabled": True, "conf_0_5": True, "neutral_low_conf": True,
+     "neutral_low_conf_max": float("nan")},
+    {"enabled": True, "conf_0_5": 1, "neutral_low_conf": True},
+    {"enabled": True, "conf_0_5": True, "neutral_low_conf": "yes"},
+])
+def test_malformed_nested_config_cannot_emit_sibling_or_cleanup(shadow_cfg):
+    results = _results()
+    results["market_regime"]["shadow_would_admit"] = [_marker()]
+    before = copy.deepcopy(results)
+    config = {"counter_regime_min_conf": 0.85,
+              "counter_regime_shadow_admission": shadow_cfg}
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(confidence=0.40), config, results) == []
+    risk_gates._attach_counter_regime_shadow_admission(
+        _ctx(confidence=0.40), config, results)
+    assert results == before
 
 
 def test_missing_metadata_is_inert():
@@ -963,6 +1057,72 @@ def test_eval_removes_marker_when_lane_policy_releases_market(monkeypatch):
     _assert_no_shadow_markers(output)
 
 
+def test_eval_removes_preexisting_nested_marker_on_lane_release(monkeypatch):
+    config = _eval_config()
+    config["lane_gate_policy"] = {
+        "mechanical/aligned_short_live": {"market_regime": False},
+    }
+    market = copy.deepcopy(_results()["market_regime"])
+    market["shadow_would_admit"] = [_marker()]
+    monkeypatch.setattr(
+        risk_gates, "market_regime_gate",
+        lambda *args, **kwargs: copy.deepcopy(market))
+    ctx = _ctx(confidence=0.60)
+    ctx.cohort_tag = "aligned_short_live"
+    ctx.primary_model = "mechanical"
+    output = risk_gates.eval_all_gates(ctx, config)
+    assert output["results"]["market_regime"]["pass"] is True
+    assert output["results"]["market_regime"]["via"] == "lane_gate_policy"
+    _assert_no_shadow_markers(output)
+
+
+def test_marker_attachment_is_not_visible_inside_lane_policy(monkeypatch):
+    config = _eval_config()
+    config["lane_gate_policy"] = {
+        "mechanical/aligned_short_live": {"market_regime": False},
+    }
+    monkeypatch.setattr(
+        risk_gates, "market_regime_gate",
+        lambda *args, **kwargs: copy.deepcopy(_results()["market_regime"]))
+    original_policy = risk_gates._apply_lane_gate_policy
+
+    def observe_policy(ctx, effective_config, results):
+        # This observes the ordering itself, rather than relying on final
+        # cleanup to erase an incorrectly early-attached marker.
+        _assert_no_shadow_markers(results)
+        return original_policy(ctx, effective_config, results)
+
+    monkeypatch.setattr(
+        risk_gates, "_apply_lane_gate_policy", observe_policy)
+    ctx = _ctx(confidence=0.60)
+    ctx.cohort_tag = "aligned_short_live"
+    ctx.primary_model = "mechanical"
+    output = risk_gates.eval_all_gates(ctx, config)
+    assert output["results"]["market_regime"]["pass"] is True
+    _assert_no_shadow_markers(output)
+
+
+@pytest.mark.parametrize("config", [
+    {},
+    {"counter_regime_shadow_admission": {"enabled": False}},
+    {"counter_regime_shadow_admission": {
+        "enabled": True, "conf_bar": "bad", "conf_0_5": True,
+        "neutral_low_conf": True}},
+])
+def test_inactive_or_malformed_config_preserves_nested_marker(config):
+    results = _results()
+    market = results["market_regime"]
+    market.update({
+        "pass": True, "via": "lane_gate_policy",
+        "shadow_would_admit": [_marker()],
+        "prior": {"shadow_would_admit": [_marker()]},
+    })
+    before = copy.deepcopy(results)
+    risk_gates._attach_counter_regime_shadow_admission(
+        _ctx(confidence=0.60), config, results)
+    assert results == before
+
+
 def test_executor_applies_seat_overlay_before_recomputing_markers(
         monkeypatch, caplog):
     raw_config = _config()
@@ -985,3 +1145,54 @@ def test_executor_applies_seat_overlay_before_recomputing_markers(
     assert len(lines) == 1
     assert "conf=0.7500" in lines[0]
     assert "candidate_op=>= candidate_bar=0.7000" in lines[0]
+
+
+def test_real_maybe_execute_rejects_malformed_raw_composite(monkeypatch, caplog):
+    ex, analysis_factory, _config, writes, gate_outputs = (
+        _real_executor_for_shadow(monkeypatch))
+    with caplog.at_level(logging.WARNING, logger=ex.__name__):
+        # A valid control must still accrue through the integrated path.
+        result = _run_real_shadow(ex, analysis_factory, 0.60, 10)
+        assert result["executed"] is False
+        assert writes == []
+        assert len([
+            record for record in caplog.records if TAG in record.getMessage()
+        ]) == 1
+        assert sum(
+            len(output.get("results", {}).get("market_regime", {}).get(
+                "shadow_would_admit", []))
+            for output in gate_outputs) == 1
+
+        for raw_score in (True, None, [], {}, " 10 ", "１０", "1e-999",
+                          float("nan")):
+            caplog.clear()
+            writes.clear()
+            gate_outputs.clear()
+            result = _run_real_shadow(ex, analysis_factory, 0.60, raw_score)
+            assert result["executed"] is False
+            assert result.get("blocked_by")
+            assert any("counter-regime" in reason
+                       for reason in result["blocked_by"])
+            assert writes == []
+            assert not [
+                record for record in caplog.records if TAG in record.getMessage()
+            ]
+            _assert_no_shadow_markers(gate_outputs)
+
+
+def test_real_maybe_execute_malformed_nested_config_is_inert(
+        monkeypatch, caplog):
+    ex, analysis_factory, config, writes, gate_outputs = (
+        _real_executor_for_shadow(monkeypatch))
+    config["counter_regime_shadow_admission"]["conf_bar"] = "bad"
+    with caplog.at_level(logging.WARNING, logger=ex.__name__):
+        result = _run_real_shadow(ex, analysis_factory, 0.40, 10)
+    assert result["executed"] is False
+    assert result.get("blocked_by")
+    assert any("counter-regime" in reason
+               for reason in result["blocked_by"])
+    assert writes == []
+    assert not [
+        record for record in caplog.records if TAG in record.getMessage()
+    ]
+    _assert_no_shadow_markers(gate_outputs)

@@ -2325,6 +2325,47 @@ def _counter_regime_shadow_bar(raw: Any) -> Any:
     return value
 
 
+def _counter_regime_shadow_config_valid(config: Any) -> bool:
+    """Validate the complete nested shadow block before any cleanup/emission.
+
+    A malformed sibling bar or lane flag must invalidate the whole probe, not
+    merely disable one lane while another lane emits a rescue row.  Missing
+    keys retain their documented defaults; explicitly supplied values must be
+    strict JSON booleans or valid bars.
+    """
+    if not isinstance(config, dict):
+        return False
+    shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+    if not isinstance(shadow_cfg, dict):
+        return False
+    for key in ("enabled", "conf_0_5", "neutral_low_conf"):
+        if key in shadow_cfg and not isinstance(shadow_cfg[key], bool):
+            return False
+    for key in ("conf_bar", "neutral_low_conf_max"):
+        if (key in shadow_cfg
+                and _counter_regime_shadow_bar(shadow_cfg[key]) is _BAD_CFG):
+            return False
+    return True
+
+
+def _counter_regime_shadow_strip_markers(value: Any, seen=None) -> None:
+    """Remove stale telemetry markers recursively from a released result."""
+    if seen is None:
+        seen = set()
+    if isinstance(value, (dict, list)):
+        identity = id(value)
+        if identity in seen:
+            return
+        seen.add(identity)
+    if isinstance(value, dict):
+        value.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
+        for child in list(value.values()):
+            _counter_regime_shadow_strip_markers(child, seen)
+    elif isinstance(value, list):
+        for child in value:
+            _counter_regime_shadow_strip_markers(child, seen)
+
+
 def _counter_regime_shadow_float(raw: Any) -> Optional[float]:
     """Strict finite JSON number for counter-regime telemetry.
 
@@ -2388,13 +2429,13 @@ def counter_regime_shadow_admission(
     """
     try:
         if (not isinstance(config, dict)
+                or not _counter_regime_shadow_config_valid(config)
                 or not _counter_regime_shadow_complete_result_map(gate_results)):
             return []
         shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
         if not isinstance(shadow_cfg, dict):
             return []
-        if _counter_regime_shadow_bool(
-                shadow_cfg.get("enabled", False)) is not True:
+        if shadow_cfg.get("enabled", False) is not True:
             return []
         if getattr(ctx, "trade_side", "") != "short":
             return []
@@ -2555,17 +2596,25 @@ def _attach_counter_regime_shadow_admission(
 ) -> None:
     """Attach markers without touching any live pass/block field."""
     try:
-        shadow_cfg = (config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
-                      if isinstance(config, dict) else None)
-        active = (isinstance(shadow_cfg, dict)
-                  and _counter_regime_shadow_bool(
-                      shadow_cfg.get("enabled", False)) is True)
+        # Validate the entire nested block before touching even a stale
+        # marker.  Absent, disabled, and malformed config must remain
+        # byte-inert, including pre-marked and prior-annotated results.
+        if (not isinstance(config, dict)
+                or not _counter_regime_shadow_config_valid(config)):
+            return
+        shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+        if not isinstance(shadow_cfg, dict):
+            return
+        active = shadow_cfg.get("enabled", False) is True
         market = results.get("market_regime")
         if active and isinstance(market, dict):
-            # Only an explicitly enabled knob may clean up a previous
-            # attachment.  Absent, disabled, and malformed config must remain
-            # byte-inert, including when a caller supplied a stale marker.
-            market.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
+            if market.get("via") == "lane_gate_policy":
+                # Lane release carries a prior snapshot.  Remove stale markers
+                # from both the released result and that snapshot; otherwise a
+                # pre-existing nested marker can survive a released pass.
+                _counter_regime_shadow_strip_markers(market)
+            else:
+                market.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
         markers = counter_regime_shadow_admission(ctx, config, results)
         if markers and isinstance(market, dict):
             market[_COUNTER_REGIME_SHADOW_MARKER_KEY] = markers
