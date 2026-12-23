@@ -609,34 +609,33 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
         p for p in raw_positions
         if float(p.get("position", {}).get("szi", "0")) != 0
     ]
-    # In a unified account the perp margin is USDC reserved ("hold") out of the
-    # spot balance — the same dollars, not extra. We need both the reserved
-    # amount and the perp unrealized PnL to value the portfolio without
-    # double-counting the margin that's already sitting in spot_usdc.
     spot_held = sum(float(b.get("hold", "0") or 0) for b in spot_balances)
     perp_uPnL = sum(
         float(p.get("position", {}).get("unrealizedPnl", "0") or 0)
         for p in raw_positions
     )
 
-    # Portfolio value = spot cash + perp unrealized PnL + (any perp margin from
-    # a SEPARATE deposit, i.e. non-unified accounts). Adding perp_equity
-    # (accountValue = margin + uPnL) on top of spot_usdc would count the held
-    # margin twice in unified mode, inflating equity by the open-book margin
-    # size. `perp_equity - perp_uPnL` is the margin backing; subtract the
-    # spot-reserved portion to keep only separately-deposited margin.
-    perp_deposited_cash = max(0.0, perp_equity - perp_uPnL - spot_held)
-    equity = spot_usdc + perp_uPnL + perp_deposited_cash
-    # MAIN-DEX FUNDING EQUITY (unified-margin fix, 2026-10-15): in a unified
-    # account the main clearinghouse's accountValue counts ONLY the margin
-    # committed to open positions (~$6.68 for a $33/5x short), not the shared
-    # spot pool that actually funds new entries. Sizing against that raw value
-    # collapsed every new entry to sub-floor notional ($0.29 vs a $10.56 HL
-    # minimum) while ANY position was open — the bot could hold one main-dex
-    # position and nothing else. The true main-dex funding equity is the
-    # aggregate BEFORE HIP-3 dex values are added (those are separate
-    # clearinghouses): spot cash + perp uPnL + separately-deposited perp margin.
-    main_equity = spot_usdc + perp_uPnL + perp_deposited_cash
+    # Unified and portfolio-margin responses carry
+    # `tokenToAvailableAfterMaintenance` and expose all spot/perp balances and
+    # holds in spotClearinghouseState. Hyperliquid explicitly says the
+    # individual perp-dex states are not meaningful in those modes: the spot
+    # total is the trading account balance across spot and perps. Adding perp
+    # uPnL, accountValue, or a deposited-cash estimate on top of it therefore
+    # double-counts the perp component and makes equity move with dex-local
+    # accounting rather than the account balance.
+    spot_backed = "tokenToAvailableAfterMaintenance" in spot
+    if spot_backed:
+        equity = spot_usdc
+    else:
+        # Manual/standard mode has separate spot and perp balances. Keep the
+        # legacy separate-balance calculation for responses without the
+        # unified/portfolio spot marker.
+        perp_deposited_cash = max(0.0, perp_equity - perp_uPnL - spot_held)
+        equity = spot_usdc + perp_uPnL + perp_deposited_cash
+
+    # Main-dex funding equity is the aggregate BEFORE HIP-3 dex values are
+    # added (those are separate clearinghouses).
+    main_equity = equity
     # Free initial margin = what HL's UI shows as "Available to Trade" and
     # what HL checks before accepting new orders. `withdrawable` is a
     # different (much tighter) number — the spot-bridgeable amount — and
