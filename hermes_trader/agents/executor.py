@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_trader.agents.config_store import (
+    apply_seat_gate_bars,
     effective_conf_floor,
     read_agent_config,
     read_model_profile_for_model,
@@ -52,6 +53,7 @@ from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_a
 from hermes_trader.agents.risk_gates import (
     _BAD_CFG, _COUNTER_REGIME_SHADOW_FUNDINGS, _COUNTER_REGIME_SHADOW_REGIMES,
     _counter_regime_shadow_bar, _counter_regime_shadow_complete_result_map,
+    counter_regime_shadow_admission,
 )
 from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
@@ -110,7 +112,9 @@ def _shadow_log_text(value: Any, default: str) -> str:
 
 def _log_counter_regime_shadow_admissions(
         analysis: Dict[str, Any], trade_side: str,
-        gate_output: Dict[str, Any]) -> None:
+        gate_output: Dict[str, Any],
+        config: Optional[Dict[str, Any]] = None,
+        primary_model: str = "") -> None:
     """Emit gate-computed rescue markers without changing the verdict.
 
     The marker key is attached by eval_all_gates only after the full gate
@@ -120,6 +124,8 @@ def _log_counter_regime_shadow_admissions(
     """
     try:
         if not isinstance(analysis, dict) or not isinstance(gate_output, dict):
+            return
+        if not isinstance(config, dict):
             return
         if gate_output.get("blocked") is not True:
             return
@@ -145,6 +151,11 @@ def _log_counter_regime_shadow_admissions(
         if market.get("via") not in ("blocked", "blocked_bypass"):
             return
         if market.get("counter_trend") is not True:
+            return
+        # eval_all_gates builds this list from the sole failing result.  A
+        # missing or contradictory list cannot support other_gates=pass.
+        if gate_output.get("block_reasons") != [
+                market.get("reason", "market_regime")]:
             return
         if any(key not in market for key in (
                 "regime", "funding", "against_funding", "counter_trend")):
@@ -192,11 +203,12 @@ def _log_counter_regime_shadow_admissions(
         _coin = _shadow_log_text(analysis.get("coin"), "unknown")
         _analysis_id = _shadow_log_text(analysis.get("id"), "na")
         _side = _shadow_log_text(trade_side, "unknown").upper()
-        # research.py supplies created_at (milliseconds); ts remains a
-        # compatibility fallback for older analysis fixtures.  Never invent
-        # a decision timestamp from emission time: that corrupts replay order.
-        _raw_ts: Any = analysis.get("created_at")
-        if _raw_ts is None:
+        # research.py supplies created_at (milliseconds); ts is used only
+        # when created_at is ABSENT.  A present null/malformed value is inert,
+        # never a reason to invent or fall through to another replay key.
+        if "created_at" in analysis:
+            _raw_ts: Any = analysis["created_at"]
+        else:
             _raw_ts = analysis.get("ts")
         try:
             if isinstance(_raw_ts, bool) or not isinstance(_raw_ts, int):
@@ -209,30 +221,51 @@ def _log_counter_regime_shadow_admissions(
         except (TypeError, ValueError, OverflowError):
             return
 
+        if not markers:
+            return
+        # Recompute the expected markers from the same effective config and
+        # semantic producer used by eval_all_gates.  The context is reconstructed
+        # from the analysis with the executor's own flag derivation; no fetch or
+        # decision write occurs here.
+        effective_config = apply_seat_gate_bars(config, str(primary_model or ""))
+        try:
+            composite_score = float(analysis.get("composite_score", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            return
+        shadow_ctx = GateContext(
+            confidence=_analysis_conf, current_positions=[],
+            trade_notional_usd=0.0, daily_pnl=0.0,
+            market_volume_24h_usd=0.0, coin=_coin, trade_side=side,
+            has_binary_news_risk=False, equity=0.0, total_open_notional=0.0,
+            composite_score=composite_score,
+            momentum_burst_fired=bool(
+                analysis.get("momentum_burst_fired", False)),
+            slow_burn_fired=bool(analysis.get("slow_burn_fired", False)),
+            whale_signal_fired=(bool(analysis.get("whale_signal"))
+                                and bool(config.get("whale_regime_bypass", False))),
+        )
+        expected_markers = counter_regime_shadow_admission(
+            shadow_ctx, effective_config, results)
+        expected_by_lane = {m["lane"]: m for m in expected_markers}
+        if not expected_by_lane:
+            return
+        seen_lanes = set()
+
         for _marker in markers:
             if not isinstance(_marker, dict):
                 continue
             try:
                 _lane = _marker.get("lane")
-                if _lane not in ("conf_0_5", "neutral_lowconf"):
+                expected = expected_by_lane.get(_lane)
+                if expected is None or _lane in seen_lanes:
                     continue
-                _op = _marker.get("candidate_op", ">=")
-                if _op not in (">=", "<"):
+                # The operator is explicit marker data, never a default.
+                _op = _marker.get("candidate_op")
+                if _op != expected["candidate_op"]:
                     continue
-                if ((_lane == "conf_0_5" and _op != ">=")
-                        or (_lane == "neutral_lowconf" and _op != "<")):
-                    continue
-                if _marker.get("trade_side") != side:
-                    continue
-                _regime = _marker.get("regime")
-                _funding = _marker.get("funding")
-                if (not isinstance(_regime, str)
-                        or _regime not in _COUNTER_REGIME_SHADOW_REGIMES):
-                    continue
-                if (not isinstance(_funding, str)
-                        or _funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
-                    continue
-                if _regime != regime or _funding != funding:
+                if (_marker.get("trade_side") != side
+                        or _marker.get("regime") != regime
+                        or _marker.get("funding") != funding):
                     continue
                 _conf = _counter_regime_shadow_bar(_marker.get("confidence"))
                 _actual = _counter_regime_shadow_bar(_marker.get("actual_bar"))
@@ -240,20 +273,27 @@ def _log_counter_regime_shadow_admissions(
                     _marker.get("candidate_bar"))
                 if any(v is _BAD_CFG for v in (_conf, _actual, _candidate)):
                     continue
-                if _conf != _analysis_conf or not _conf < _actual:
+                # Compare against the config-derived producer values, not
+                # merely against internally plausible marker numbers.
+                if (_conf != expected["confidence"]
+                        or _actual != expected["actual_bar"]
+                        or _candidate != expected["candidate_bar"]):
+                    continue
+                if not _conf < _actual:
                     continue
                 if _lane == "neutral_lowconf":
-                    if _funding != "NEUTRAL" or not _conf < _candidate:
+                    if funding != "NEUTRAL" or not _conf < _candidate:
                         continue
                 elif _conf < _candidate:
                     continue
+                seen_lanes.add(_lane)
                 logger.warning(
                     f"[gate][COUNTER-REGIME-SHADOW][SHADOW] WOULD ADMIT "
                     f"{_coin} {_side} lane={_lane} "
                     f"analysis_id={_analysis_id} ts={_ts} "
                     f"conf={_conf:.4f} actual_bar={_actual:.4f} "
                     f"candidate_op={_op} candidate_bar={_candidate:.4f} "
-                    f"regime={_regime} funding={_funding} "
+                    f"regime={regime} funding={funding} "
                     f"other_gates=pass — NOT admitting (shadow-only)")
             except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
                 # One malformed marker must not suppress a valid sibling lane.
@@ -2683,7 +2723,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # Counter-regime rescue accrual: the marker was computed after every gate
     # and the lane policy, so other_gates=pass is true by construction.  This
     # logging helper is read-only and cannot turn the live block into an admit.
-    _log_counter_regime_shadow_admissions(analysis, trade_side, gate_output)
+    _log_counter_regime_shadow_admissions(
+        analysis, trade_side, gate_output, config,
+        str(getattr(ctx, "primary_model", "") or ""))
 
     if gate_output["blocked"]:
         # ── Capital-rotation (Phase-1 lever) — SHADOW by default ─────────────

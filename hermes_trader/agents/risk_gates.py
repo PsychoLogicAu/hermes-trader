@@ -2405,8 +2405,32 @@ def counter_regime_shadow_admission(
                       or (funding == "LONG_CROWDED" and side == "long"))
         expected_against = ((funding == "SHORT_CROWDED" and side == "long")
                             or (funding == "LONG_CROWDED" and side == "short"))
+        against_funding = market["against_funding"]
         if (aligned or with_crowd
-                or market["against_funding"] is not expected_against):
+                or against_funding is not expected_against):
+            return []
+        expected_counter_trend = not aligned
+        if market["counter_trend"] is not expected_counter_trend:
+            return []
+        # These branches return a pass in market_regime_gate before the
+        # counter-trend block.  A synthetic blocked result for them is not a
+        # rescue candidate.
+        if ((aligned and not against_funding)
+                or (regime == "neutral" and not against_funding)):
+            return []
+
+        # Re-derive every escape which could have made the real gate pass.
+        # This is deliberately a pure predicate over ctx/config/metadata: the
+        # telemetry path must not fetch a second regime/funding snapshot.
+        try:
+            block_bypass = bool(
+                _cfg(config, "block_counter_trend_bypass", False))
+            no_composite_escape = bool(
+                _cfg(config, "counter_regime_no_composite_escape", False))
+        except Exception:
+            return []
+        expected_via = "blocked_bypass" if block_bypass else "blocked"
+        if market.get("via") != expected_via:
             return []
 
         conf = _counter_regime_shadow_bar(getattr(ctx, "confidence", None))
@@ -2416,12 +2440,26 @@ def counter_regime_shadow_admission(
             _cfg(config, "counter_regime_min_conf", 0.7))
         if actual_base is _BAD_CFG:
             return []
-        against_funding = market["against_funding"]
         actual_bar = (max(actual_base, 0.85) if against_funding
                       else actual_base)
         # The live refusal must have been the confidence bar, not an
         # inconsistent/synthetic result that already cleared that bar.
         if conf >= actual_bar:
+            return []
+
+        composite = _shadow_finite_float(
+            getattr(ctx, "composite_score", None))
+        if composite is None:
+            return []
+        effective_min_score = 60.0 if against_funding else 50.0
+        trend_counter = expected_counter_trend and regime in ("up", "down")
+        hard_bar = no_composite_escape and trend_counter
+        if not hard_bar and composite >= effective_min_score:
+            return []
+        if ((getattr(ctx, "momentum_burst_fired", False)
+             or getattr(ctx, "slow_burn_fired", False)
+             or getattr(ctx, "whale_signal_fired", False))
+                and not block_bypass):
             return []
 
         markers: List[Dict[str, Any]] = []
@@ -2474,8 +2512,12 @@ def _attach_counter_regime_shadow_admission(
 ) -> None:
     """Attach markers without touching any live pass/block field."""
     try:
-        markers = counter_regime_shadow_admission(ctx, config, results)
         market = results.get("market_regime")
+        if isinstance(market, dict):
+            # A previous attachment must not survive a lane release or any
+            # later evaluation which makes the market result ineligible.
+            market.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
+        markers = counter_regime_shadow_admission(ctx, config, results)
         if markers and isinstance(market, dict):
             market[_COUNTER_REGIME_SHADOW_MARKER_KEY] = markers
     except Exception:
