@@ -2247,6 +2247,33 @@ _COUNTER_REGIME_SHADOW_REGIMES = frozenset(("up", "down", "neutral"))
 _COUNTER_REGIME_SHADOW_FUNDINGS = frozenset(
     ("NEUTRAL", "SHORT_CROWDED", "LONG_CROWDED", "UNKNOWN"))
 
+# eval_all_gates registers this complete set on every normal return.  tape_age
+# is the one conditional result (SHORT + armed/malformed-present config).
+# Keeping the shape here lets both the producer and executor reject a partial
+# map instead of mistaking two passing entries for the whole stack.
+_COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS = frozenset((
+    "confidence", "max_concurrent", "notional_cap", "daily_loss",
+    "daily_giveback", "liquidity", "short_liquidity", "coin_filter",
+    "no_pyramid", "cooldown", "correlation", "equity_risk",
+    "market_regime", "news", "chronos_mismatch", "chronos_tail_trigger",
+    "chronos3_tail_trigger", "chronos3_mismatch", "tail_spread_cmp",
+    "band_counter_breach", "breakout_direction", "crowded_mover",
+    "mild_tape_long", "overextension", "duelist_veto", "abstention_veto",
+    "forecast_agreement_veto", "timesfm_mismatch", "timesfm_tail_trigger",
+    "tirex_tail_trigger", "timestral_tail_trigger", "quiet_tape",
+))
+_COUNTER_REGIME_SHADOW_OPTIONAL_RESULT_KEYS = frozenset(("tape_age",))
+
+
+def _counter_regime_shadow_complete_result_map(results: Any) -> bool:
+    """Whether *results* is the complete dispatcher shape, fail-closed."""
+    if not isinstance(results, dict):
+        return False
+    keys = set(results)
+    required = _COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS
+    allowed = required | _COUNTER_REGIME_SHADOW_OPTIONAL_RESULT_KEYS
+    return required <= keys and keys <= allowed
+
 
 def _counter_regime_shadow_bool(raw: Any) -> Any:
     """Accept JSON booleans only; malformed values stay inert."""
@@ -2264,7 +2291,9 @@ def _counter_regime_shadow_bar(raw: Any) -> Any:
     if isinstance(raw, str):
         if not raw.isascii():
             return _BAD_CFG
-        lexeme = raw.strip()
+        # JSON numbers are exact lexemes: whitespace is not stripped here.
+        # Accepting " 0.5 " would make a malformed marker look valid.
+        lexeme = raw
         if not is_json_number_lexeme(lexeme):
             return _BAD_CFG
         try:
@@ -2320,7 +2349,8 @@ def counter_regime_shadow_admission(
     mixing other seats' counter-regime cohorts.
     """
     try:
-        if not isinstance(config, dict) or not isinstance(gate_results, dict):
+        if (not isinstance(config, dict)
+                or not _counter_regime_shadow_complete_result_map(gate_results)):
             return []
         shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
         if not isinstance(shadow_cfg, dict):
@@ -2379,8 +2409,8 @@ def counter_regime_shadow_admission(
                 or market["against_funding"] is not expected_against):
             return []
 
-        conf = _num(getattr(ctx, "confidence", None), _BAD_CFG, minimum=0.0)
-        if conf is _BAD_CFG or conf > 1.0:
+        conf = _counter_regime_shadow_bar(getattr(ctx, "confidence", None))
+        if conf is _BAD_CFG:
             return []
         actual_base = _counter_regime_shadow_bar(
             _cfg(config, "counter_regime_min_conf", 0.7))

@@ -8,6 +8,7 @@ import copy
 import inspect
 import json
 import logging
+from typing import Any, Dict
 
 import pytest
 
@@ -26,16 +27,32 @@ def _ctx(confidence=0.60, trade_side="short"):
         total_open_notional=0.0, composite_score=10.0)
 
 
+_FULL_GATE_KEYS = (
+    "confidence", "max_concurrent", "notional_cap", "daily_loss",
+    "daily_giveback", "liquidity", "short_liquidity", "coin_filter",
+    "no_pyramid", "cooldown", "correlation", "equity_risk",
+    "market_regime", "news", "chronos_mismatch", "chronos_tail_trigger",
+    "chronos3_tail_trigger", "chronos3_mismatch", "tail_spread_cmp",
+    "band_counter_breach", "breakout_direction", "crowded_mover",
+    "mild_tape_long", "overextension", "duelist_veto", "abstention_veto",
+    "forecast_agreement_veto", "timesfm_mismatch", "timesfm_tail_trigger",
+    "tirex_tail_trigger", "timestral_tail_trigger", "quiet_tape",
+)
+
+
 def _results(funding="NEUTRAL", via="blocked", counter_trend=True,
-             against_funding=False, regime="up"):
-    return {
-        "market_regime": {
-            "pass": False, "via": via, "regime": regime, "funding": funding,
-            "against_funding": against_funding,
-            "counter_trend": counter_trend, "reason": "counter-regime block",
-        },
-        "news": {"pass": True},
+             against_funding=False, regime="up") -> Dict[str, Any]:
+    results: Dict[str, Any] = {key: {"pass": True} for key in _FULL_GATE_KEYS}
+    # tape_age is conditional in the real dispatcher; include it here so the
+    # fixture exercises the complete-plus-optional shape.
+    results["tape_age"] = {"pass": True}
+    results["market_regime"] = {
+        "pass": False, "via": via, "regime": regime, "funding": funding,
+        "against_funding": against_funding,
+        "counter_trend": counter_trend, "reason": "counter-regime block",
     }
+    results["news"] = {"pass": True}
+    return results
 
 
 def _config(**overrides):
@@ -239,10 +256,11 @@ def test_eval_all_gates_attaches_marker_after_full_stack(monkeypatch):
 def test_executor_logs_each_marker_without_mutating_gate_output(caplog):
     output = _gate_output([
         _marker("conf_0_5"),
-        _marker("neutral_lowconf", confidence=0.40, op="<"),
+        _marker("neutral_lowconf", confidence=0.60, candidate=0.70, op="<"),
     ])
     before = copy.deepcopy(output)
-    analysis = {"coin": "DOGE", "id": "a1", "ts": 123456}
+    analysis = {"coin": "DOGE", "id": "a1", "ts": 123456,
+                "confidence": 0.60}
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
             analysis, "short", output)
@@ -264,7 +282,8 @@ def test_executor_skips_a_malformed_marker_and_keeps_valid_sibling(caplog):
     ])
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "a2", "ts": 123457}, "short", output)
+            {"coin": "DOGE", "id": "a2", "ts": 123457,
+             "confidence": 0.40}, "short", output)
     lines = [r.getMessage() for r in caplog.records if TAG in r.getMessage()]
     assert len(lines) == 1
     assert "lane=neutral_lowconf" in lines[0]
@@ -345,13 +364,15 @@ def test_executor_rejects_unsafe_marker_metadata(caplog, field, value):
     output = _gate_output([marker])
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "a3", "ts": 123458}, "short", output)
+            {"coin": "DOGE", "id": "a3", "ts": 123458,
+             "confidence": 0.60}, "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
 
 def test_executor_sanitizes_free_form_log_fields(caplog):
     output = _gate_output([_marker()])
-    analysis = {"coin": "DOGE\nFORGED", "id": "a\r\nb", "created_at": 123459}
+    analysis = {"coin": "DOGE\nFORGED", "id": "a\r\nb", "created_at": 123459,
+                "confidence": 0.60}
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(analysis, "short", output)
     lines = [r.getMessage() for r in caplog.records if TAG in r.getMessage()]
@@ -370,7 +391,8 @@ def test_executor_uses_live_created_at_without_wall_clock_fallback(
     monkeypatch.setattr(executor.time, "time", fail_wall_clock)
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "live", "created_at": 123456},
+            {"coin": "DOGE", "id": "live", "created_at": 123456,
+             "confidence": 0.60},
             "short", output)
     lines = [r.getMessage() for r in caplog.records if TAG in r.getMessage()]
     assert len(lines) == 1
@@ -381,7 +403,8 @@ def test_executor_skips_missing_decision_timestamp(caplog):
     output = _gate_output([_marker()])
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "no-ts"}, "short", output)
+            {"coin": "DOGE", "id": "no-ts", "confidence": 0.60},
+            "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
 
@@ -392,7 +415,8 @@ def test_executor_skips_malformed_decision_timestamp(caplog, timestamp):
     output = _gate_output([_marker()])
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "bad-ts", "created_at": timestamp},
+            {"coin": "DOGE", "id": "bad-ts", "created_at": timestamp,
+             "confidence": 0.60},
             "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
@@ -487,7 +511,8 @@ def test_real_with_crowd_producer_never_accrues(monkeypatch, caplog):
     assert "shadow_would_admit" not in output["results"]["market_regime"]
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "with-crowd", "created_at": 123456},
+            {"coin": "DOGE", "id": "with-crowd", "created_at": 123456,
+             "confidence": 0.60},
             "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
@@ -497,6 +522,26 @@ def test_missing_sibling_pass_is_inert():
     results["news"] = {"reason": "malformed sibling missing pass"}
     assert risk_gates.counter_regime_shadow_admission(
         _ctx(), _config(), results) == []
+
+
+@pytest.mark.parametrize("sibling", [
+    {"pass": 1}, {"pass": "false"}, {"pass": None},
+    {"pass": []}, {"pass": {}},
+])
+def test_eval_and_producer_reject_non_boolean_siblings(monkeypatch, sibling):
+    results = _results()
+    results["news"] = sibling
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+    monkeypatch.setattr(
+        risk_gates, "market_regime_gate",
+        lambda *args, **kwargs: copy.deepcopy(_results()["market_regime"]))
+    monkeypatch.setattr(
+        risk_gates, "news_blackout_gate",
+        lambda *args, **kwargs: copy.deepcopy(sibling))
+    output = risk_gates.eval_all_gates(_ctx(confidence=0.60), _eval_config())
+    assert "shadow_would_admit" not in output["results"]["market_regime"]
 
 
 def test_eval_and_executor_reject_missing_sibling_pass(monkeypatch, caplog):
@@ -511,7 +556,8 @@ def test_eval_and_executor_reject_missing_sibling_pass(monkeypatch, caplog):
     assert "shadow_would_admit" not in output["results"]["market_regime"]
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "missing-sibling", "created_at": 123456},
+            {"coin": "DOGE", "id": "missing-sibling", "created_at": 123456,
+             "confidence": 0.60},
             "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
@@ -524,7 +570,8 @@ def test_executor_rejects_co_blocking_or_malformed_sibling(caplog, sibling):
     output = _gate_output([_marker()], {"news": sibling})
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "bad-sibling", "created_at": 123456},
+            {"coin": "DOGE", "id": "bad-sibling", "created_at": 123456,
+             "confidence": 0.60},
             "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
@@ -535,7 +582,8 @@ def test_executor_rejects_partial_gate_results(caplog):
     output = {"blocked": True, "results": {"market_regime": market}}
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
-            {"coin": "DOGE", "id": "partial", "created_at": 123456},
+            {"coin": "DOGE", "id": "partial", "created_at": 123456,
+             "confidence": 0.60},
             "short", output)
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
@@ -555,7 +603,8 @@ def test_underflow_and_unicode_bars_are_inert_at_real_eval(monkeypatch, caplog):
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
             executor._log_counter_regime_shadow_admissions(
-                {"coin": "DOGE", "id": "bad-bar", "created_at": 123456},
+                {"coin": "DOGE", "id": "bad-bar", "created_at": 123456,
+                 "confidence": 0.60},
                 "short", output)
         assert not [r for r in caplog.records if TAG in r.getMessage()]
 
@@ -567,3 +616,164 @@ def test_ascii_string_bar_remains_valid(monkeypatch):
     markers = output["results"]["market_regime"]["shadow_would_admit"]
     assert len(markers) == 1
     assert markers[0]["candidate_bar"] == 0.50
+
+
+def test_producer_rejects_incomplete_gate_map():
+    results = _results()
+    del results["quiet_tape"]
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+
+def test_optional_tape_age_key_is_not_required():
+    results = _results()
+    del results["tape_age"]
+    markers = risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results)
+    assert [m["lane"] for m in markers] == ["conf_0_5"]
+
+
+def test_producer_rejects_ascii_whitespace_bar():
+    config = _config()
+    config["counter_regime_shadow_admission"].update({
+        "neutral_low_conf": False, "conf_bar": " 0.5 ",
+    })
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), config, _results()) == []
+
+
+@pytest.mark.parametrize("confidence", [
+    " 0.60 ", "\t0.60\n", "０.６", "1e-999", True, None,
+])
+def test_producer_rejects_malformed_confidence(confidence):
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(confidence=confidence), _config(), _results()) == []
+
+
+def test_executor_rejects_two_entry_partial_gate_results(caplog):
+    full = _results()
+    partial = {key: copy.deepcopy(full[key])
+               for key in ("market_regime", "news")}
+    partial["market_regime"]["shadow_would_admit"] = [_marker()]
+    output = {"blocked": True, "block_reasons": ["counter-regime block"],
+              "results": partial}
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "partial-two", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("market_changes,marker_changes", [
+    ({"via": "crowded_squeeze"}, {}),
+    ({"counter_trend": False}, {}),
+    ({"regime": "down"}, {}),
+    ({"funding": "SHORT_CROWDED"}, {}),
+    ({"funding": "LONG_CROWDED", "against_funding": False},
+     {"funding": "LONG_CROWDED"}),
+    ({}, {"regime": "down"}),
+    ({}, {"funding": "SHORT_CROWDED"}),
+])
+def test_executor_rejects_inconsistent_market_or_marker(
+        caplog, market_changes, marker_changes):
+    marker = _marker()
+    marker.update(marker_changes)
+    output = _gate_output([marker])
+    output["results"]["market_regime"].update(market_changes)
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "inconsistent", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_executor_rejects_marker_confidence_mismatch(caplog):
+    output = _gate_output([_marker(confidence=0.99)])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "conf-mismatch", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("candidate_bar", "０.５"),
+    ("candidate_bar", "1e-999"),
+    ("candidate_bar", " 0.5 "),
+    ("actual_bar", "\t0.85\n"),
+    ("confidence", "０.６"),
+    ("confidence", True),
+])
+def test_executor_rejects_malformed_marker_numbers(caplog, field, value):
+    marker = _marker()
+    marker[field] = value
+    output = _gate_output([marker])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "bad-number", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("confidence", [
+    None, True, "0.60", "０.６", "1e-999",
+])
+def test_executor_requires_valid_analysis_confidence(caplog, confidence):
+    output = _gate_output([_marker()])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "bad-analysis-conf", "created_at": 123456,
+             "confidence": confidence}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("sibling", [
+    {"pass": 1}, {"pass": "false"}, {"pass": None},
+    {"pass": []}, {"pass": {}},
+])
+def test_executor_rejects_non_boolean_siblings(caplog, sibling):
+    output = _gate_output([_marker()], {"news": sibling})
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "bad-sibling-type", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("analysis", [
+    {"created_at": True, "ts": 123456},
+    {"created_at": False, "ts": 123456},
+    {"created_at": "bad", "ts": 123456},
+])
+def test_executor_timestamp_does_not_coerce_or_fall_through(caplog, analysis):
+    output = _gate_output([_marker()])
+    analysis.update({"coin": "DOGE", "id": "bad-ts-precedence",
+                     "confidence": 0.60})
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            analysis, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_executor_accepts_exact_ascii_string_bar(caplog):
+    output = _gate_output([_marker(candidate="0.50")])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "ascii-bar", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    lines = [r for r in caplog.records if TAG in r.getMessage()]
+    assert len(lines) == 1
+    assert "candidate_bar=0.5000" in lines[0].getMessage()
+
+
+def test_eval_marker_not_attached_when_late_gate_co_blocks(monkeypatch):
+    config = _eval_config()
+    monkeypatch.setattr(
+        risk_gates, "market_regime_gate",
+        lambda *args, **kwargs: copy.deepcopy(_results()["market_regime"]))
+    monkeypatch.setattr(
+        risk_gates, "chronos_mismatch_gate",
+        lambda *args, **kwargs: {"pass": False, "reason": "late co-block"})
+    output = risk_gates.eval_all_gates(_ctx(confidence=0.60), config)
+    assert output["results"]["chronos_mismatch"]["pass"] is False
+    assert "shadow_would_admit" not in output["results"]["market_regime"]

@@ -50,7 +50,8 @@ from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
 from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float, coin_tape_age_read, TAPE_AGE_MIN_DEFAULT, TAPE_AGE_MAX_H
 from hermes_trader.agents.risk_gates import (
-    _COUNTER_REGIME_SHADOW_FUNDINGS, _COUNTER_REGIME_SHADOW_REGIMES,
+    _BAD_CFG, _COUNTER_REGIME_SHADOW_FUNDINGS, _COUNTER_REGIME_SHADOW_REGIMES,
+    _counter_regime_shadow_bar, _counter_regime_shadow_complete_result_map,
 )
 from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
@@ -123,7 +124,8 @@ def _log_counter_regime_shadow_admissions(
         if gate_output.get("blocked") is not True:
             return
         results = gate_output.get("results")
-        if not isinstance(results, dict) or len(results) < 2:
+        if (not isinstance(results, dict)
+                or not _counter_regime_shadow_complete_result_map(results)):
             return
         # Do not claim other_gates=pass from a partial or inconsistent map.
         # Every producer result must carry a real boolean pass value, and
@@ -140,8 +142,51 @@ def _log_counter_regime_shadow_admissions(
         market = results.get("market_regime")
         if not isinstance(market, dict) or market.get("pass") is not False:
             return
+        if market.get("via") not in ("blocked", "blocked_bypass"):
+            return
+        if market.get("counter_trend") is not True:
+            return
+        if any(key not in market for key in (
+                "regime", "funding", "against_funding", "counter_trend")):
+            return
+        against_funding = market.get("against_funding")
+        if not isinstance(against_funding, bool):
+            return
+        regime = market.get("regime")
+        funding = market.get("funding")
+        if (not isinstance(regime, str)
+                or regime not in _COUNTER_REGIME_SHADOW_REGIMES):
+            return
+        if (not isinstance(funding, str)
+                or funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
+            return
+        if not isinstance(trade_side, str) or trade_side.lower() != "short":
+            return
+        side = "short"
+        # Re-derive the direction predicates at the consumer too.  A marker
+        # that disagrees with the market result is not trustworthy telemetry.
+        aligned = ((regime == "up" and side == "long")
+                   or (regime == "down" and side == "short"))
+        with_crowd = ((funding == "SHORT_CROWDED" and side == "short")
+                      or (funding == "LONG_CROWDED" and side == "long"))
+        expected_against = ((funding == "SHORT_CROWDED" and side == "long")
+                            or (funding == "LONG_CROWDED" and side == "short"))
+        if (aligned or with_crowd
+                or against_funding is not expected_against):
+            return
         markers = market.get("shadow_would_admit")
-        if not isinstance(markers, list) or str(trade_side).lower() != "short":
+        if not isinstance(markers, list):
+            return
+
+        # research.py normalizes confidence to a float.  Do not accept a
+        # string/bool/Unicode/underflow analysis value as a substitute for the
+        # marker's confidence: malformed context must stay inert.
+        _analysis_raw_conf = analysis.get("confidence")
+        if (isinstance(_analysis_raw_conf, bool)
+                or not isinstance(_analysis_raw_conf, (int, float))):
+            return
+        _analysis_conf = _counter_regime_shadow_bar(_analysis_raw_conf)
+        if _analysis_conf is _BAD_CFG:
             return
 
         _coin = _shadow_log_text(analysis.get("coin"), "unknown")
@@ -174,10 +219,10 @@ def _log_counter_regime_shadow_admissions(
                 _op = _marker.get("candidate_op", ">=")
                 if _op not in (">=", "<"):
                     continue
-                if ((_lane == "conf_0_5" and _op != ">=") or
-                        (_lane == "neutral_lowconf" and _op != "<")):
+                if ((_lane == "conf_0_5" and _op != ">=")
+                        or (_lane == "neutral_lowconf" and _op != "<")):
                     continue
-                if _marker.get("trade_side") != "short":
+                if _marker.get("trade_side") != side:
                     continue
                 _regime = _marker.get("regime")
                 _funding = _marker.get("funding")
@@ -187,13 +232,20 @@ def _log_counter_regime_shadow_admissions(
                 if (not isinstance(_funding, str)
                         or _funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
                     continue
-                _conf = _shadow_finite_float(_marker.get("confidence"))
-                _actual = _shadow_finite_float(_marker.get("actual_bar"))
-                _candidate = _shadow_finite_float(_marker.get("candidate_bar"))
-                if _conf is None or _actual is None or _candidate is None:
+                if _regime != regime or _funding != funding:
                     continue
-                if not all(0.0 <= v <= 1.0
-                           for v in (_conf, _actual, _candidate)):
+                _conf = _counter_regime_shadow_bar(_marker.get("confidence"))
+                _actual = _counter_regime_shadow_bar(_marker.get("actual_bar"))
+                _candidate = _counter_regime_shadow_bar(
+                    _marker.get("candidate_bar"))
+                if any(v is _BAD_CFG for v in (_conf, _actual, _candidate)):
+                    continue
+                if _conf != _analysis_conf or not _conf < _actual:
+                    continue
+                if _lane == "neutral_lowconf":
+                    if _funding != "NEUTRAL" or not _conf < _candidate:
+                        continue
+                elif _conf < _candidate:
                     continue
                 logger.warning(
                     f"[gate][COUNTER-REGIME-SHADOW][SHADOW] WOULD ADMIT "
