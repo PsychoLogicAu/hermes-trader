@@ -17,6 +17,7 @@ from hermes_trader.agents.config_store import (
     canonical_config_key,
     canonicalize_neutral_keys,
     effective_conf_floor,
+    is_json_number_lexeme,
     is_neutral_config_key,
     read_model_profile_for_model,
 )
@@ -174,6 +175,10 @@ class GateContext:
         # unread context and fetched again.
         tape_age_h: Optional[float] = None,
         tape_age_h_loaded: bool = False,
+        # Telemetry-only raw-input validity.  maybe_execute still uses its
+        # legacy float coercion for the live gate, but malformed raw composite
+        # values must not acquire rescue markers after that coercion.
+        counter_regime_shadow_composite_valid: bool = True,
     ):
         self.confidence = confidence
         self.current_positions = current_positions
@@ -295,6 +300,8 @@ class GateContext:
         self.clause_tag: Optional[str] = None
         self.tape_age_h = tape_age_h
         self.tape_age_h_loaded = tape_age_h_loaded
+        self.counter_regime_shadow_composite_valid = (
+            counter_regime_shadow_composite_valid)
 
 
 def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any],
@@ -2238,6 +2245,381 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
         f"regime {regime} funding {funding_regime} bar {effective_min_conf:.2f} "
         f"composite_escape {'OFF' if hard_bar else 'ON'}")
     return result
+
+
+_COUNTER_REGIME_SHADOW_CONFIG_KEY = "counter_regime_shadow_admission"
+_COUNTER_REGIME_SHADOW_MARKER_KEY = "shadow_would_admit"
+_COUNTER_REGIME_SHADOW_REGIMES = frozenset(("up", "down", "neutral"))
+_COUNTER_REGIME_SHADOW_FUNDINGS = frozenset(
+    ("NEUTRAL", "SHORT_CROWDED", "LONG_CROWDED", "UNKNOWN"))
+
+# eval_all_gates registers this complete set on every normal return.  tape_age
+# is the one conditional result (SHORT + armed/malformed-present config).
+# Keeping the shape here lets both the producer and executor reject a partial
+# map instead of mistaking two passing entries for the whole stack.
+_COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS = frozenset((
+    "confidence", "max_concurrent", "notional_cap", "daily_loss",
+    "daily_giveback", "liquidity", "short_liquidity", "coin_filter",
+    "no_pyramid", "cooldown", "correlation", "equity_risk",
+    "market_regime", "news", "chronos_mismatch", "chronos_tail_trigger",
+    "chronos3_tail_trigger", "chronos3_mismatch", "tail_spread_cmp",
+    "band_counter_breach", "breakout_direction", "crowded_mover",
+    "mild_tape_long", "overextension", "duelist_veto", "abstention_veto",
+    "forecast_agreement_veto", "timesfm_mismatch", "timesfm_tail_trigger",
+    "tirex_tail_trigger", "timestral_tail_trigger", "quiet_tape",
+))
+_COUNTER_REGIME_SHADOW_OPTIONAL_RESULT_KEYS = frozenset(("tape_age",))
+
+
+def _counter_regime_shadow_complete_result_map(results: Any) -> bool:
+    """Whether *results* is the complete dispatcher shape, fail-closed."""
+    if not isinstance(results, dict):
+        return False
+    keys = set(results)
+    required = _COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS
+    allowed = required | _COUNTER_REGIME_SHADOW_OPTIONAL_RESULT_KEYS
+    return required <= keys and keys <= allowed
+
+
+def _counter_regime_shadow_bool(raw: Any) -> Any:
+    """Accept JSON booleans only; malformed values stay inert."""
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    return _BAD_CFG
+
+
+def _counter_regime_shadow_bar(raw: Any) -> Any:
+    """Parse a bar without losing a nonzero value to float underflow."""
+    if isinstance(raw, JsonUnderflowFloat):
+        return _BAD_CFG
+    if isinstance(raw, str):
+        if not raw.isascii():
+            return _BAD_CFG
+        # JSON numbers are exact lexemes: whitespace is not stripped here.
+        # Accepting " 0.5 " would make a malformed marker look valid.
+        lexeme = raw
+        if not is_json_number_lexeme(lexeme):
+            return _BAD_CFG
+        try:
+            decimal_value = Decimal(lexeme)
+        except (InvalidOperation, ValueError, OverflowError):
+            return _BAD_CFG
+        if (not decimal_value.is_finite() or decimal_value < 0
+                or decimal_value > 1):
+            return _BAD_CFG
+        value = float(decimal_value)
+        if not math.isfinite(value):
+            return _BAD_CFG
+        # A nonzero JSON lexeme that underflows to 0.0 is malformed, not an
+        # explicit zero bar; otherwise a zero-confidence rescue becomes false.
+        if value == 0.0 and decimal_value != 0:
+            return _BAD_CFG
+        return value
+    if not isinstance(raw, (int, float)):
+        return _BAD_CFG
+    value = _num(raw, _BAD_CFG, minimum=0.0)
+    if value is _BAD_CFG or value > 1.0:
+        return _BAD_CFG
+    return value
+
+
+def _counter_regime_shadow_config_valid(config: Any) -> bool:
+    """Validate the complete nested shadow block before any cleanup/emission.
+
+    A malformed sibling bar or lane flag must invalidate the whole probe, not
+    merely disable one lane while another lane emits a rescue row.  Missing
+    keys retain their documented defaults; explicitly supplied values must be
+    strict JSON booleans or valid bars.
+    """
+    if not isinstance(config, dict):
+        return False
+    shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+    if not isinstance(shadow_cfg, dict):
+        return False
+    for key in ("enabled", "conf_0_5", "neutral_low_conf"):
+        if key in shadow_cfg and not isinstance(shadow_cfg[key], bool):
+            return False
+    for key in ("conf_bar", "neutral_low_conf_max"):
+        if (key in shadow_cfg
+                and _counter_regime_shadow_bar(shadow_cfg[key]) is _BAD_CFG):
+            return False
+    return True
+
+
+def _counter_regime_shadow_strip_markers(value: Any, seen=None) -> None:
+    """Remove stale telemetry markers recursively from a released result."""
+    if seen is None:
+        seen = set()
+    if isinstance(value, (dict, list)):
+        identity = id(value)
+        if identity in seen:
+            return
+        seen.add(identity)
+    if isinstance(value, dict):
+        value.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
+        for child in list(value.values()):
+            _counter_regime_shadow_strip_markers(child, seen)
+    elif isinstance(value, list):
+        for child in value:
+            _counter_regime_shadow_strip_markers(child, seen)
+
+
+def _counter_regime_shadow_float(raw: Any) -> Optional[float]:
+    """Strict finite JSON number for counter-regime telemetry.
+
+    Unlike the legacy live-gate float coercion, this accepts only real numbers
+    or exact ASCII JSON number lexemes.  Booleans, containers, null, Unicode,
+    whitespace-padded strings, non-finite values, and nonzero underflow are
+    all inert.  The same parser is used by producer and consumer.
+    """
+    if raw is None or isinstance(raw, (bool, JsonUnderflowFloat)):
+        return None
+    if isinstance(raw, str):
+        if not raw.isascii() or not is_json_number_lexeme(raw):
+            return None
+        try:
+            decimal_value = Decimal(raw)
+            value = float(decimal_value)
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+        if not decimal_value.is_finite() or not math.isfinite(value):
+            return None
+        if value == 0.0 and decimal_value != 0:
+            return None
+        return value
+    if not isinstance(raw, (int, float)):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def counter_regime_shadow_admission(
+    ctx: GateContext,
+    config: Optional[Dict[str, Any]],
+    gate_results: Dict[str, GateResult],
+) -> List[Dict[str, Any]]:
+    """Return rescue-only markers for the measured counter-regime SHORT cells.
+
+    The live market_regime result is never changed.  A marker is emitted only
+    when market_regime is the sole failing gate, the trade is a SHORT on the
+    actual counter-trend refusal path, and the candidate confidence predicate
+    would clear a block that the live bar actually fired on.  Aligned and
+    with-crowd refusals, LONGS, co-blocked decisions, missing metadata, and
+    malformed knob shapes are inert.
+
+    The two default lanes are deliberately disjoint at 0.50:
+      * conf_0_5: candidate conf >= conf_bar (default 0.50), preserving the
+        funding overlay's max(bar, 0.85) floor when against_funding is true.
+      * neutral_lowconf: funding == NEUTRAL and conf < neutral_low_conf_max
+        (default 0.50), matching the measured low-confidence neutral cell.
+
+    This is a read-only probe over the already-computed GateResult metadata;
+    it performs no regime/funding fetch and is safe to call after every gate
+    has run.  The caller wraps it in a fail-open boundary as eval_all_gates has
+    no per-gate exception boundary.
+
+    The block is read after the seat gate_bars overlay.  Putting it in the
+    answering seat's profile therefore scopes accrual to that seat instead of
+    mixing other seats' counter-regime cohorts.
+    """
+    try:
+        if (not isinstance(config, dict)
+                or not _counter_regime_shadow_config_valid(config)
+                or not _counter_regime_shadow_complete_result_map(gate_results)):
+            return []
+        shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+        if not isinstance(shadow_cfg, dict):
+            return []
+        if shadow_cfg.get("enabled", False) is not True:
+            return []
+        if getattr(ctx, "trade_side", "") != "short":
+            return []
+
+        # GateResult pass is a real boolean in the producer.  Do not let
+        # None/0/empty containers masquerade as a sole blocker, and do not
+        # ignore a malformed sibling result.
+        for value in gate_results.values():
+            if (not isinstance(value, dict) or "pass" not in value
+                    or not isinstance(value["pass"], bool)):
+                return []
+        failed = [
+            key for key, value in gate_results.items()
+            if value["pass"] is False
+        ]
+        if len(failed) != 1 or failed[0] != "market_regime":
+            return []
+        market = gate_results.get("market_regime")
+        if not isinstance(market, dict) or market.get("pass") is not False:
+            return []
+        if market.get("via") not in ("blocked", "blocked_bypass"):
+            return []
+        if market.get("counter_trend") is not True:
+            return []
+        if any(key not in market for key in (
+                "regime", "funding", "against_funding", "counter_trend")):
+            return []
+        if not isinstance(market.get("against_funding"), bool):
+            return []
+        regime = market.get("regime")
+        funding = market.get("funding")
+        if (not isinstance(regime, str)
+                or regime not in _COUNTER_REGIME_SHADOW_REGIMES):
+            return []
+        if (not isinstance(funding, str)
+                or funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
+            return []
+        reason = market.get("reason")
+        if not isinstance(reason, str) or not reason:
+            return []
+
+        # Re-derive the producer's direction predicates instead of trusting
+        # inconsistent metadata.  In particular, a SHORT into SHORT_CROWDED is
+        # with-crowd (squeeze-prone), not a counter-regime rescue candidate.
+        side = ctx.trade_side
+        aligned = ((regime == "up" and side == "long")
+                   or (regime == "down" and side == "short"))
+        with_crowd = ((funding == "SHORT_CROWDED" and side == "short")
+                      or (funding == "LONG_CROWDED" and side == "long"))
+        expected_against = ((funding == "SHORT_CROWDED" and side == "long")
+                            or (funding == "LONG_CROWDED" and side == "short"))
+        against_funding = market["against_funding"]
+        if (aligned or with_crowd
+                or against_funding is not expected_against):
+            return []
+        expected_counter_trend = not aligned
+        if market["counter_trend"] is not expected_counter_trend:
+            return []
+        # These branches return a pass in market_regime_gate before the
+        # counter-trend block.  A synthetic blocked result for them is not a
+        # rescue candidate.
+        if ((aligned and not against_funding)
+                or (regime == "neutral" and not against_funding)):
+            return []
+
+        # Re-derive every escape which could have made the real gate pass.
+        # This is deliberately a pure predicate over ctx/config/metadata: the
+        # telemetry path must not fetch a second regime/funding snapshot.
+        try:
+            block_bypass = bool(
+                _cfg(config, "block_counter_trend_bypass", False))
+            no_composite_escape = bool(
+                _cfg(config, "counter_regime_no_composite_escape", False))
+        except Exception:
+            return []
+        expected_via = "blocked_bypass" if block_bypass else "blocked"
+        if market.get("via") != expected_via:
+            return []
+
+        conf = _counter_regime_shadow_bar(getattr(ctx, "confidence", None))
+        if conf is _BAD_CFG:
+            return []
+        actual_base = _counter_regime_shadow_bar(
+            _cfg(config, "counter_regime_min_conf", 0.7))
+        if actual_base is _BAD_CFG:
+            return []
+        actual_bar = (max(actual_base, 0.85) if against_funding
+                      else actual_base)
+        # The live refusal must have been the confidence bar, not an
+        # inconsistent/synthetic result that already cleared that bar.
+        if conf >= actual_bar:
+            return []
+
+        if getattr(ctx, "counter_regime_shadow_composite_valid", True) is not True:
+            return []
+        composite = _counter_regime_shadow_float(
+            getattr(ctx, "composite_score", None))
+        if composite is None:
+            return []
+        effective_min_score = 60.0 if against_funding else 50.0
+        trend_counter = expected_counter_trend and regime in ("up", "down")
+        hard_bar = no_composite_escape and trend_counter
+        if not hard_bar and composite >= effective_min_score:
+            return []
+        if ((getattr(ctx, "momentum_burst_fired", False)
+             or getattr(ctx, "slow_burn_fired", False)
+             or getattr(ctx, "whale_signal_fired", False))
+                and not block_bypass):
+            return []
+
+        markers: List[Dict[str, Any]] = []
+        if _counter_regime_shadow_bool(
+                shadow_cfg.get("conf_0_5", False)) is True:
+            candidate_base = _counter_regime_shadow_bar(
+                shadow_cfg.get("conf_bar", 0.5))
+            if candidate_base is not _BAD_CFG:
+                candidate_bar = (max(candidate_base, 0.85)
+                                 if against_funding else candidate_base)
+                if conf >= candidate_bar:
+                    markers.append({
+                        "lane": "conf_0_5",
+                        "candidate_op": ">=",
+                        "confidence": conf,
+                        "actual_bar": actual_bar,
+                        "candidate_bar": candidate_bar,
+                        "regime": regime,
+                        "funding": funding,
+                        "trade_side": "short",
+                    })
+
+        if _counter_regime_shadow_bool(
+                shadow_cfg.get("neutral_low_conf", False)) is True:
+            neutral_max = _counter_regime_shadow_bar(
+                shadow_cfg.get("neutral_low_conf_max", 0.5))
+            if (neutral_max is not _BAD_CFG and funding == "NEUTRAL"
+                    and conf < neutral_max):
+                markers.append({
+                    "lane": "neutral_lowconf",
+                    "candidate_op": "<",
+                    "confidence": conf,
+                    "actual_bar": actual_bar,
+                    "candidate_bar": neutral_max,
+                    "regime": regime,
+                    "funding": funding,
+                    "trade_side": "short",
+                })
+        return markers
+    except Exception:
+        # Accrual is fail-open: a malformed decision must never escape into
+        # eval_all_gates and suppress the live block/attribution path.
+        return []
+
+
+def _attach_counter_regime_shadow_admission(
+    ctx: GateContext,
+    config: Optional[Dict[str, Any]],
+    results: Dict[str, GateResult],
+) -> None:
+    """Attach markers without touching any live pass/block field."""
+    try:
+        # Validate the entire nested block before touching even a stale
+        # marker.  Absent, disabled, and malformed config must remain
+        # byte-inert, including pre-marked and prior-annotated results.
+        if (not isinstance(config, dict)
+                or not _counter_regime_shadow_config_valid(config)):
+            return
+        shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+        if not isinstance(shadow_cfg, dict):
+            return
+        active = shadow_cfg.get("enabled", False) is True
+        market = results.get("market_regime")
+        if active and isinstance(market, dict):
+            if market.get("via") == "lane_gate_policy":
+                # Lane release carries a prior snapshot.  Remove stale markers
+                # from both the released result and that snapshot; otherwise a
+                # pre-existing nested marker can survive a released pass.
+                _counter_regime_shadow_strip_markers(market)
+            else:
+                market.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
+        markers = counter_regime_shadow_admission(ctx, config, results)
+        if markers and isinstance(market, dict):
+            market[_COUNTER_REGIME_SHADOW_MARKER_KEY] = markers
+    except Exception:
+        pass
 
 
 def news_blackout_gate(ctx: GateContext) -> GateResult:
@@ -4476,6 +4858,12 @@ def eval_all_gates(
     # mechanical lane cohorts. Must run AFTER every gate is evaluated and
     # BEFORE the blocked/block_reasons aggregation below.
     results = _apply_lane_gate_policy(ctx, effective_config, results)
+
+    # Log-only rescue probes run AFTER the complete gate stack and lane policy:
+    # a marker is valid only when market_regime is the sole remaining blocker.
+    # The helper is fail-open and only adds telemetry; it never changes pass,
+    # blocked, block_reasons, or the live counter-regime floor.
+    _attach_counter_regime_shadow_admission(ctx, effective_config, results)
 
     block_reasons = []
     blocked = False
