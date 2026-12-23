@@ -175,6 +175,10 @@ class GateContext:
         # unread context and fetched again.
         tape_age_h: Optional[float] = None,
         tape_age_h_loaded: bool = False,
+        # Telemetry-only raw-input validity.  maybe_execute still uses its
+        # legacy float coercion for the live gate, but malformed raw composite
+        # values must not acquire rescue markers after that coercion.
+        counter_regime_shadow_composite_valid: bool = True,
     ):
         self.confidence = confidence
         self.current_positions = current_positions
@@ -296,6 +300,8 @@ class GateContext:
         self.clause_tag: Optional[str] = None
         self.tape_age_h = tape_age_h
         self.tape_age_h_loaded = tape_age_h_loaded
+        self.counter_regime_shadow_composite_valid = (
+            counter_regime_shadow_composite_valid)
 
 
 def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any],
@@ -2319,6 +2325,38 @@ def _counter_regime_shadow_bar(raw: Any) -> Any:
     return value
 
 
+def _counter_regime_shadow_float(raw: Any) -> Optional[float]:
+    """Strict finite JSON number for counter-regime telemetry.
+
+    Unlike the legacy live-gate float coercion, this accepts only real numbers
+    or exact ASCII JSON number lexemes.  Booleans, containers, null, Unicode,
+    whitespace-padded strings, non-finite values, and nonzero underflow are
+    all inert.  The same parser is used by producer and consumer.
+    """
+    if raw is None or isinstance(raw, (bool, JsonUnderflowFloat)):
+        return None
+    if isinstance(raw, str):
+        if not raw.isascii() or not is_json_number_lexeme(raw):
+            return None
+        try:
+            decimal_value = Decimal(raw)
+            value = float(decimal_value)
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+        if not decimal_value.is_finite() or not math.isfinite(value):
+            return None
+        if value == 0.0 and decimal_value != 0:
+            return None
+        return value
+    if not isinstance(raw, (int, float)):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
 def counter_regime_shadow_admission(
     ctx: GateContext,
     config: Optional[Dict[str, Any]],
@@ -2394,6 +2432,9 @@ def counter_regime_shadow_admission(
         if (not isinstance(funding, str)
                 or funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
             return []
+        reason = market.get("reason")
+        if not isinstance(reason, str) or not reason:
+            return []
 
         # Re-derive the producer's direction predicates instead of trusting
         # inconsistent metadata.  In particular, a SHORT into SHORT_CROWDED is
@@ -2447,7 +2488,9 @@ def counter_regime_shadow_admission(
         if conf >= actual_bar:
             return []
 
-        composite = _shadow_finite_float(
+        if getattr(ctx, "counter_regime_shadow_composite_valid", True) is not True:
+            return []
+        composite = _counter_regime_shadow_float(
             getattr(ctx, "composite_score", None))
         if composite is None:
             return []
@@ -2512,10 +2555,16 @@ def _attach_counter_regime_shadow_admission(
 ) -> None:
     """Attach markers without touching any live pass/block field."""
     try:
+        shadow_cfg = (config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+                      if isinstance(config, dict) else None)
+        active = (isinstance(shadow_cfg, dict)
+                  and _counter_regime_shadow_bool(
+                      shadow_cfg.get("enabled", False)) is True)
         market = results.get("market_regime")
-        if isinstance(market, dict):
-            # A previous attachment must not survive a lane release or any
-            # later evaluation which makes the market result ineligible.
+        if active and isinstance(market, dict):
+            # Only an explicitly enabled knob may clean up a previous
+            # attachment.  Absent, disabled, and malformed config must remain
+            # byte-inert, including when a caller supplied a stale marker.
             market.pop(_COUNTER_REGIME_SHADOW_MARKER_KEY, None)
         markers = counter_regime_shadow_admission(ctx, config, results)
         if markers and isinstance(market, dict):

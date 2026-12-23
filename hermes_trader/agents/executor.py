@@ -53,7 +53,7 @@ from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_a
 from hermes_trader.agents.risk_gates import (
     _BAD_CFG, _COUNTER_REGIME_SHADOW_FUNDINGS, _COUNTER_REGIME_SHADOW_REGIMES,
     _counter_regime_shadow_bar, _counter_regime_shadow_complete_result_map,
-    counter_regime_shadow_admission,
+    _counter_regime_shadow_float, counter_regime_shadow_admission,
 )
 from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
@@ -153,9 +153,11 @@ def _log_counter_regime_shadow_admissions(
         if market.get("counter_trend") is not True:
             return
         # eval_all_gates builds this list from the sole failing result.  A
-        # missing or contradictory list cannot support other_gates=pass.
-        if gate_output.get("block_reasons") != [
-                market.get("reason", "market_regime")]:
+        # missing, malformed, or contradictory list cannot support other_gates=pass.
+        reason = market.get("reason")
+        if not isinstance(reason, str) or not reason:
+            return
+        if gate_output.get("block_reasons") != [reason]:
             return
         if any(key not in market for key in (
                 "regime", "funding", "against_funding", "counter_trend")):
@@ -171,7 +173,9 @@ def _log_counter_regime_shadow_admissions(
         if (not isinstance(funding, str)
                 or funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
             return
-        if not isinstance(trade_side, str) or trade_side.lower() != "short":
+        # Match the producer's exact side contract; do not normalize a forged
+        # uppercase value into a valid rescue row.
+        if trade_side != "short":
             return
         side = "short"
         # Re-derive the direction predicates at the consumer too.  A marker
@@ -228,9 +232,9 @@ def _log_counter_regime_shadow_admissions(
         # from the analysis with the executor's own flag derivation; no fetch or
         # decision write occurs here.
         effective_config = apply_seat_gate_bars(config, str(primary_model or ""))
-        try:
-            composite_score = float(analysis.get("composite_score", 0) or 0)
-        except (TypeError, ValueError, OverflowError):
+        composite_score = _counter_regime_shadow_float(
+            analysis.get("composite_score", 0))
+        if composite_score is None:
             return
         shadow_ctx = GateContext(
             confidence=_analysis_conf, current_positions=[],
@@ -2241,6 +2245,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         equity=agg_equity,
         total_open_notional=total_open_notional,
         composite_score=float(analysis.get("composite_score", 0) or 0),
+        # Keep the live gate's legacy coercion unchanged, but suppress telemetry
+        # when the raw analysis value was not a strict finite JSON number.
+        counter_regime_shadow_composite_valid=(
+            _counter_regime_shadow_float(
+                analysis.get("composite_score", 0)) is not None),
         momentum_burst_fired=bool(analysis.get("momentum_burst_fired", False)),
         # Fresh-impulse twins for the tail gates' impulse-class escape denial
         # (_tail_composite_escape_allowed). Same analysis flags the trade-

@@ -111,11 +111,36 @@ def _log(analysis, side, output, config=None):
         analysis, side, output, _config() if config is None else config)
 
 
+def _assert_no_shadow_markers(value):
+    """Reject telemetry markers anywhere in a complete gate result."""
+    if isinstance(value, dict):
+        assert "shadow_would_admit" not in value
+        for child in value.values():
+            _assert_no_shadow_markers(child)
+    elif isinstance(value, list):
+        for child in value:
+            _assert_no_shadow_markers(child)
+
+
 def test_absent_shadow_block_is_byte_inert():
     results = _results()
     before = copy.deepcopy(results)
     assert risk_gates.counter_regime_shadow_admission(_ctx(), {}, results) == []
     risk_gates._attach_counter_regime_shadow_admission(_ctx(), {}, results)
+    assert results == before
+
+
+@pytest.mark.parametrize("config", [
+    {},
+    {"counter_regime_shadow_admission": {"enabled": False}},
+    {"counter_regime_shadow_admission": True},
+    {"counter_regime_shadow_admission": {"enabled": "yes"}},
+])
+def test_attach_off_state_preserves_preexisting_marker(config):
+    results = _results()
+    results["market_regime"]["shadow_would_admit"] = [_marker()]
+    before = copy.deepcopy(results)
+    risk_gates._attach_counter_regime_shadow_admission(_ctx(), config, results)
     assert results == before
 
 
@@ -806,6 +831,44 @@ def test_executor_requires_exact_sole_block_attribution(caplog, block_reasons):
     assert not [r for r in caplog.records if TAG in r.getMessage()]
 
 
+@pytest.mark.parametrize("composite", [
+    True, None, [], {}, " 10 ", "１０", "1e-999", "bad",
+    float("nan"), float("inf"),
+])
+def test_executor_rejects_malformed_composite_score(caplog, composite):
+    output = _gate_output([_marker()])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        _log(
+            {"coin": "DOGE", "id": "bad-composite", "created_at": 123456,
+             "confidence": 0.60, "composite_score": composite},
+            "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("reason,block_reasons", [
+    (None, [None]),
+    (["forged"], [["forged"]]),
+])
+def test_executor_rejects_malformed_market_reason(caplog, reason, block_reasons):
+    output = _gate_output([_marker()])
+    output["results"]["market_regime"]["reason"] = reason
+    output["block_reasons"] = block_reasons
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        _log(
+            {"coin": "DOGE", "id": "bad-reason", "created_at": 123456,
+             "confidence": 0.60}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_executor_requires_exact_lowercase_short_side(caplog):
+    output = _gate_output([_marker()])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        _log(
+            {"coin": "DOGE", "id": "uppercase-side", "created_at": 123456,
+             "confidence": 0.60}, "SHORT", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
 @pytest.mark.parametrize("marker_changes", [
     {"actual_bar": 0.61},
     {"candidate_bar": 0.40},
@@ -847,6 +910,17 @@ def test_producer_rejects_synthetic_escape_results(ctx_changes, config_overrides
         ctx, config, _results()) == []
 
 
+@pytest.mark.parametrize("composite", [
+    True, None, [], {}, " 10 ", "１０", "1e-999", "bad",
+    float("nan"), float("inf"),
+])
+def test_producer_rejects_malformed_composite_score(composite):
+    ctx = _ctx()
+    ctx.composite_score = composite
+    assert risk_gates.counter_regime_shadow_admission(
+        ctx, _config(), _results()) == []
+
+
 def test_producer_requires_via_to_match_bypass_setting():
     config = _config()
     assert risk_gates.counter_regime_shadow_admission(
@@ -886,7 +960,7 @@ def test_eval_removes_marker_when_lane_policy_releases_market(monkeypatch):
     market = output["results"]["market_regime"]
     assert market["pass"] is True
     assert market["via"] == "lane_gate_policy"
-    assert "shadow_would_admit" not in market
+    _assert_no_shadow_markers(output)
 
 
 def test_executor_applies_seat_overlay_before_recomputing_markers(
