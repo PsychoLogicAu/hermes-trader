@@ -49,6 +49,9 @@ from hermes_trader.agents.dsl_exit import (
 from hermes_trader.agents.memory import memory
 from hermes_trader.ledger import record_open, record_close
 from hermes_trader.agents.risk_gates import GateContext, eval_all_gates, state_admission, inject_state_quality, lane_mode, tape_state_arms, tape_state_stamp, clause_slot_budget_check, _shadow_finite_float, coin_tape_age_read, TAPE_AGE_MIN_DEFAULT, TAPE_AGE_MAX_H
+from hermes_trader.agents.risk_gates import (
+    _COUNTER_REGIME_SHADOW_FUNDINGS, _COUNTER_REGIME_SHADOW_REGIMES,
+)
 from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
@@ -98,10 +101,16 @@ def _with_decision_coin_cache(fn):
     return wrapper
 
 
+def _shadow_log_text(value: Any, default: str) -> str:
+    """Keep free-form fields on one physical log line."""
+    text = str(default if value is None else value)
+    return text.replace("\r", " ").replace("\n", " ").strip() or default
+
+
 def _log_counter_regime_shadow_admissions(
         analysis: Dict[str, Any], trade_side: str,
         gate_output: Dict[str, Any]) -> None:
-    """Emit the gate-computed rescue markers without changing the verdict.
+    """Emit gate-computed rescue markers without changing the verdict.
 
     The marker key is attached by eval_all_gates only after the full gate
     stack has run.  Keep the accrual line self-contained for offline replay:
@@ -109,13 +118,53 @@ def _log_counter_regime_shadow_admissions(
     bars, regime/funding, and the explicit shadow-only qualifier.
     """
     try:
-        if not gate_output.get("blocked"):
+        if not isinstance(analysis, dict) or not isinstance(gate_output, dict):
             return
-        _market = (gate_output.get("results") or {}).get("market_regime") or {}
-        _markers = _market.get("shadow_would_admit") or []
-        if not isinstance(_markers, list):
+        if gate_output.get("blocked") is not True:
             return
-        for _marker in _markers:
+        results = gate_output.get("results")
+        if not isinstance(results, dict) or len(results) < 2:
+            return
+        # Do not claim other_gates=pass from a partial or inconsistent map.
+        # Every producer result must carry a real boolean pass value, and
+        # market_regime must be the only blocking result.
+        for value in results.values():
+            if (not isinstance(value, dict) or "pass" not in value
+                    or not isinstance(value["pass"], bool)):
+                return
+        failed = [
+            key for key, value in results.items() if value["pass"] is False
+        ]
+        if failed != ["market_regime"]:
+            return
+        market = results.get("market_regime")
+        if not isinstance(market, dict) or market.get("pass") is not False:
+            return
+        markers = market.get("shadow_would_admit")
+        if not isinstance(markers, list) or str(trade_side).lower() != "short":
+            return
+
+        _coin = _shadow_log_text(analysis.get("coin"), "unknown")
+        _analysis_id = _shadow_log_text(analysis.get("id"), "na")
+        _side = _shadow_log_text(trade_side, "unknown").upper()
+        # research.py supplies created_at (milliseconds); ts remains a
+        # compatibility fallback for older analysis fixtures.  Never invent
+        # a decision timestamp from emission time: that corrupts replay order.
+        _raw_ts: Any = analysis.get("created_at")
+        if _raw_ts is None:
+            _raw_ts = analysis.get("ts")
+        try:
+            if isinstance(_raw_ts, bool) or not isinstance(_raw_ts, int):
+                return
+            # research.py emits integer milliseconds.  Reject numeric strings,
+            # fractions, negative values, and nonsensical huge replay keys.
+            if not 0 <= _raw_ts <= 10**13:
+                return
+            _ts = _raw_ts
+        except (TypeError, ValueError, OverflowError):
+            return
+
+        for _marker in markers:
             if not isinstance(_marker, dict):
                 continue
             try:
@@ -125,31 +174,36 @@ def _log_counter_regime_shadow_admissions(
                 _op = _marker.get("candidate_op", ">=")
                 if _op not in (">=", "<"):
                     continue
-                _conf = float(_marker["confidence"])
-                _actual = float(_marker["actual_bar"])
-                _candidate = float(_marker["candidate_bar"])
-                if not all(math.isfinite(v)
+                if ((_lane == "conf_0_5" and _op != ">=") or
+                        (_lane == "neutral_lowconf" and _op != "<")):
+                    continue
+                if _marker.get("trade_side") != "short":
+                    continue
+                _regime = _marker.get("regime")
+                _funding = _marker.get("funding")
+                if (not isinstance(_regime, str)
+                        or _regime not in _COUNTER_REGIME_SHADOW_REGIMES):
+                    continue
+                if (not isinstance(_funding, str)
+                        or _funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
+                    continue
+                _conf = _shadow_finite_float(_marker.get("confidence"))
+                _actual = _shadow_finite_float(_marker.get("actual_bar"))
+                _candidate = _shadow_finite_float(_marker.get("candidate_bar"))
+                if _conf is None or _actual is None or _candidate is None:
+                    continue
+                if not all(0.0 <= v <= 1.0
                            for v in (_conf, _actual, _candidate)):
                     continue
-                _coin = analysis.get("coin", "unknown")
-                _analysis_id = analysis.get("id", "na")
-                _ts: Any = analysis.get("ts")
-                try:
-                    _ts = int(_ts)
-                except (TypeError, ValueError, OverflowError):
-                    # Keep the accrual joinable even for legacy analysis rows
-                    # that predate a decision timestamp.
-                    _ts = int(time.time() * 1000)
                 logger.warning(
                     f"[gate][COUNTER-REGIME-SHADOW][SHADOW] WOULD ADMIT "
-                    f"{_coin} {str(trade_side).upper()} lane={_lane} "
+                    f"{_coin} {_side} lane={_lane} "
                     f"analysis_id={_analysis_id} ts={_ts} "
                     f"conf={_conf:.4f} actual_bar={_actual:.4f} "
                     f"candidate_op={_op} candidate_bar={_candidate:.4f} "
-                    f"regime={_marker.get('regime', '?')} "
-                    f"funding={_marker.get('funding', '?')} "
+                    f"regime={_regime} funding={_funding} "
                     f"other_gates=pass — NOT admitting (shadow-only)")
-            except (KeyError, TypeError, ValueError, OverflowError):
+            except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
                 # One malformed marker must not suppress a valid sibling lane.
                 continue
     except Exception as _e:

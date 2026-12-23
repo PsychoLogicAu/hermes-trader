@@ -6,6 +6,7 @@ cells, malformed-knob inertness, and the read-only executor log path.
 """
 import copy
 import inspect
+import json
 import logging
 
 import pytest
@@ -52,12 +53,38 @@ def _config(**overrides):
     return config
 
 
+def _eval_blocked_market(monkeypatch, config, confidence=0.60):
+    """Drive the real dispatcher with a producer-shaped sole blocker."""
+    monkeypatch.setattr(
+        risk_gates, "market_regime_gate",
+        lambda *args, **kwargs: copy.deepcopy(_results()["market_regime"]))
+    return risk_gates.eval_all_gates(_ctx(confidence=confidence), config)
+
+
+def _eval_config():
+    return _config(
+        min_ai_confidence=0.0, max_concurrent=5,
+        max_trade_notional_usd=300, min_market_volume_usd=5e6,
+        max_total_notional_pct=1.0, cooldown_min=0)
+
+
 def _marker(lane="conf_0_5", confidence=0.60, actual=0.85, candidate=0.50,
             op=">="):
     return {
         "lane": lane, "candidate_op": op, "confidence": confidence,
         "actual_bar": actual, "candidate_bar": candidate,
         "regime": "up", "funding": "NEUTRAL", "trade_side": "short",
+    }
+
+
+def _gate_output(markers, extra_results=None):
+    """Build the full gate-result shape consumed by the executor."""
+    results = _results()
+    results["market_regime"]["shadow_would_admit"] = markers
+    results.update(extra_results or {})
+    return {
+        "blocked": True, "block_reasons": ["counter-regime block"],
+        "results": results,
     }
 
 
@@ -210,16 +237,10 @@ def test_eval_all_gates_attaches_marker_after_full_stack(monkeypatch):
 
 
 def test_executor_logs_each_marker_without_mutating_gate_output(caplog):
-    output = {
-        "blocked": True,
-        "results": {"market_regime": {
-            "pass": False,
-            "shadow_would_admit": [
-                _marker("conf_0_5"),
-                _marker("neutral_lowconf", confidence=0.40, op="<"),
-            ],
-        }},
-    }
+    output = _gate_output([
+        _marker("conf_0_5"),
+        _marker("neutral_lowconf", confidence=0.40, op="<"),
+    ])
     before = copy.deepcopy(output)
     analysis = {"coin": "DOGE", "id": "a1", "ts": 123456}
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
@@ -237,10 +258,10 @@ def test_executor_logs_each_marker_without_mutating_gate_output(caplog):
 
 
 def test_executor_skips_a_malformed_marker_and_keeps_valid_sibling(caplog):
-    output = {"blocked": True, "results": {"market_regime": {"shadow_would_admit": [
+    output = _gate_output([
         {"lane": "conf_0_5", "confidence": "bad"},
         _marker("neutral_lowconf", confidence=0.40, op="<"),
-    ]}}}
+    ])
     with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
         executor._log_counter_regime_shadow_admissions(
             {"coin": "DOGE", "id": "a2", "ts": 123457}, "short", output)
@@ -251,3 +272,298 @@ def test_executor_skips_a_malformed_marker_and_keeps_valid_sibling(caplog):
 
 def test_executor_has_one_accrual_emission_site():
     assert inspect.getsource(executor).count(TAG) == 1
+
+
+@pytest.mark.parametrize("enabled", [
+    False, "maybe", float("nan"), float("inf"), 10**1000, 2,
+    1, 1.0, "1", "true",
+])
+def test_eval_master_switch_disabled_or_malformed_is_inert(monkeypatch, enabled):
+    config = _eval_config()
+    config["counter_regime_shadow_admission"].update({
+        "enabled": enabled, "conf_0_5": True, "neutral_low_conf": True,
+    })
+    output = _eval_blocked_market(monkeypatch, config)
+    assert "shadow_would_admit" not in output["results"]["market_regime"]
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("conf_0_5", float("nan")),
+    ("conf_0_5", float("inf")),
+    ("conf_0_5", 1),
+    ("conf_0_5", "true"),
+    ("neutral_low_conf", float("nan")),
+    ("neutral_low_conf", 10**1000),
+    ("neutral_low_conf", 1.0),
+    ("neutral_low_conf", "1"),
+])
+def test_eval_malformed_lane_flag_is_inert(monkeypatch, flag, value):
+    config = _eval_config()
+    shadow = config["counter_regime_shadow_admission"]
+    shadow.update({"enabled": True, "conf_0_5": False, "neutral_low_conf": False})
+    shadow[flag] = value
+    confidence = 0.60 if flag == "conf_0_5" else 0.40
+    output = _eval_blocked_market(monkeypatch, config, confidence=confidence)
+    assert "shadow_would_admit" not in output["results"]["market_regime"]
+
+
+@pytest.mark.parametrize("pass_value", [None, 0, [], {}])
+def test_non_boolean_market_pass_is_inert(pass_value):
+    results = _results()
+    results["market_regime"]["pass"] = pass_value
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+
+def test_non_dict_sibling_gate_result_is_inert():
+    results = _results()
+    results["broken"] = "not-a-gate-result"
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("regime", "up\nFORGED"),
+    ("regime", "sideways"),
+    ("funding", "NEUTRAL\nFORGED"),
+    ("funding", "CROWDED"),
+])
+def test_unknown_or_unsafe_metadata_is_inert(field, value):
+    results = _results()
+    results["market_regime"][field] = value
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("regime", "up\nFORGED"),
+    ("funding", "NEUTRAL\nFORGED"),
+])
+def test_executor_rejects_unsafe_marker_metadata(caplog, field, value):
+    marker = _marker()
+    marker[field] = value
+    output = _gate_output([marker])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "a3", "ts": 123458}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_executor_sanitizes_free_form_log_fields(caplog):
+    output = _gate_output([_marker()])
+    analysis = {"coin": "DOGE\nFORGED", "id": "a\r\nb", "created_at": 123459}
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(analysis, "short", output)
+    lines = [r.getMessage() for r in caplog.records if TAG in r.getMessage()]
+    assert len(lines) == 1
+    assert "\n" not in lines[0] and "\r" not in lines[0]
+    assert "DOGE FORGED" in lines[0]
+
+
+def test_executor_uses_live_created_at_without_wall_clock_fallback(
+        caplog, monkeypatch):
+    output = _gate_output([_marker()])
+
+    def fail_wall_clock():
+        raise AssertionError("shadow accrual used wall-clock time")
+
+    monkeypatch.setattr(executor.time, "time", fail_wall_clock)
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "live", "created_at": 123456},
+            "short", output)
+    lines = [r.getMessage() for r in caplog.records if TAG in r.getMessage()]
+    assert len(lines) == 1
+    assert "analysis_id=live ts=123456" in lines[0]
+
+
+def test_executor_skips_missing_decision_timestamp(caplog):
+    output = _gate_output([_marker()])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "no-ts"}, "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("timestamp", [
+    "123456", 123456.9, -1, 10**100,
+])
+def test_executor_skips_malformed_decision_timestamp(caplog, timestamp):
+    output = _gate_output([_marker()])
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "bad-ts", "created_at": timestamp},
+            "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_maybe_execute_emits_one_accrual_without_order_or_ledger_writes(
+        monkeypatch, caplog):
+    from test_cleanup import _analysis, _exec_baseline
+
+    ex, _captured, cfg = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "_get_market_volume_24h", lambda coin: 5e7)
+    for key in ("timesfm_signal", "tirex_signal", "timestral_signal",
+                "chronos3_signal", "fav_tail_shadow"):
+        cfg[key] = dict(cfg.get(key) or {})
+        cfg[key]["enabled"] = False
+    monkeypatch.setattr(ex, "get_chronos_signal_sync", lambda *args: None)
+    monkeypatch.setattr(ex, "get_chronos3_signal_sync", lambda *args: None)
+    monkeypatch.setattr(ex, "log_chase_shadow", lambda *args: None)
+    monkeypatch.setattr(ex, "fetch_hl_candles", lambda *args, **kwargs: [])
+    monkeypatch.setattr(ex, "_late_chase_volume_accrual", lambda *args: None)
+    monkeypatch.setattr(
+        "hermes_trader.agents.shadow_signals.enforce_signals", lambda *args: None)
+    monkeypatch.setattr(
+        "hermes_trader.client.hl_client.fetch_hl_candles",
+        lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        "hermes_trader.client.hl_client.fetch_confirmed_series",
+        lambda *args, **kwargs: [])
+
+    calls = []
+
+    def forbidden(name):
+        def call(*args, **kwargs):
+            calls.append(name)
+            raise AssertionError("shadow telemetry attempted " + name)
+        return call
+
+    for name in ("place_hl_order", "place_hl_trigger_order", "set_leverage",
+                 "record_open", "record_close", "register_position",
+                 "deregister_position", "close_position_market"):
+        monkeypatch.setattr(ex, name, forbidden(name))
+
+    marker = _marker()
+
+    def blocked_gates(ctx, config, last_trade_time=None):
+        return _gate_output([marker])
+
+    monkeypatch.setattr(ex, "eval_all_gates", blocked_gates)
+    analysis = _analysis(
+        id="real-consumer", coin="DOGE", verdict="SHORT", side="short",
+        confidence=0.60, created_at=123456)
+    analysis.pop("ts", None)
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        result = ex.maybe_execute(analysis)
+
+    assert result["executed"] is False
+    assert result.get("blocked_by") == ["counter-regime block"]
+    assert calls == []
+    lines = [r.getMessage() for r in caplog.records if TAG in r.getMessage()]
+    assert len(lines) == 1
+    assert "analysis_id=real-consumer ts=123456" in lines[0]
+
+
+@pytest.mark.parametrize("regime,funding,against", [
+    ("down", "NEUTRAL", False),
+    ("up", "SHORT_CROWDED", False),
+    ("neutral", "SHORT_CROWDED", False),
+    ("up", "LONG_CROWDED", False),
+])
+def test_aligned_with_crowd_and_inconsistent_funding_are_inert(
+        regime, funding, against):
+    results = _results(regime=regime, funding=funding, against_funding=against)
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+
+def test_real_with_crowd_producer_never_accrues(monkeypatch, caplog):
+    from hermes_trader.agents import hyperfeed, market_regime
+
+    monkeypatch.setattr(market_regime, "detect_regime", lambda coin: "up")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime", lambda: {
+            "regime": "NEUTRAL", "regimes_by_class": {"crypto": "SHORT_CROWDED"},
+        })
+    config = _eval_config()
+    config["counter_regime_shadow_admission"].update({
+        "enabled": True, "conf_0_5": True, "neutral_low_conf": False,
+    })
+    output = risk_gates.eval_all_gates(_ctx(confidence=0.60), config)
+    assert output["results"]["market_regime"]["pass"] is False
+    assert "shadow_would_admit" not in output["results"]["market_regime"]
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "with-crowd", "created_at": 123456},
+            "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_missing_sibling_pass_is_inert():
+    results = _results()
+    results["news"] = {"reason": "malformed sibling missing pass"}
+    assert risk_gates.counter_regime_shadow_admission(
+        _ctx(), _config(), results) == []
+
+
+def test_eval_and_executor_reject_missing_sibling_pass(monkeypatch, caplog):
+    config = _eval_config()
+    monkeypatch.setattr(
+        risk_gates, "market_regime_gate",
+        lambda *args, **kwargs: copy.deepcopy(_results()["market_regime"]))
+    monkeypatch.setattr(
+        risk_gates, "news_blackout_gate",
+        lambda *args, **kwargs: {"reason": "malformed sibling missing pass"})
+    output = risk_gates.eval_all_gates(_ctx(confidence=0.60), config)
+    assert "shadow_would_admit" not in output["results"]["market_regime"]
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "missing-sibling", "created_at": 123456},
+            "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+@pytest.mark.parametrize("sibling", [
+    {"pass": False, "reason": "co-block"},
+    {"reason": "malformed missing pass"},
+])
+def test_executor_rejects_co_blocking_or_malformed_sibling(caplog, sibling):
+    output = _gate_output([_marker()], {"news": sibling})
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "bad-sibling", "created_at": 123456},
+            "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_executor_rejects_partial_gate_results(caplog):
+    market = copy.deepcopy(_results()["market_regime"])
+    market["shadow_would_admit"] = [_marker()]
+    output = {"blocked": True, "results": {"market_regime": market}}
+    with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+        executor._log_counter_regime_shadow_admissions(
+            {"coin": "DOGE", "id": "partial", "created_at": 123456},
+            "short", output)
+    assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_underflow_and_unicode_bars_are_inert_at_real_eval(monkeypatch, caplog):
+    from hermes_trader.agents.config_store import parse_json_float
+
+    underflow = json.loads('{"bar": 1e-999}', parse_float=parse_json_float)["bar"]
+    config = _eval_config()
+    config["counter_regime_shadow_admission"]["neutral_low_conf"] = False
+    for bad_bar, confidence in [
+            (underflow, 0.0), ("1e-999", 0.0),
+            ("０.５", 0.60), ("\u00a00.5\u00a0", 0.60)]:
+        config["counter_regime_shadow_admission"]["conf_bar"] = bad_bar
+        output = _eval_blocked_market(monkeypatch, config, confidence=confidence)
+        assert "shadow_would_admit" not in output["results"]["market_regime"]
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="hermes_trader.agents.executor"):
+            executor._log_counter_regime_shadow_admissions(
+                {"coin": "DOGE", "id": "bad-bar", "created_at": 123456},
+                "short", output)
+        assert not [r for r in caplog.records if TAG in r.getMessage()]
+
+
+def test_ascii_string_bar_remains_valid(monkeypatch):
+    config = _eval_config()
+    config["counter_regime_shadow_admission"]["conf_bar"] = "0.50"
+    output = _eval_blocked_market(monkeypatch, config, confidence=0.60)
+    markers = output["results"]["market_regime"]["shadow_would_admit"]
+    assert len(markers) == 1
+    assert markers[0]["candidate_bar"] == 0.50

@@ -17,6 +17,7 @@ from hermes_trader.agents.config_store import (
     canonical_config_key,
     canonicalize_neutral_keys,
     effective_conf_floor,
+    is_json_number_lexeme,
     is_neutral_config_key,
     read_model_profile_for_model,
 )
@@ -2242,6 +2243,51 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
 
 _COUNTER_REGIME_SHADOW_CONFIG_KEY = "counter_regime_shadow_admission"
 _COUNTER_REGIME_SHADOW_MARKER_KEY = "shadow_would_admit"
+_COUNTER_REGIME_SHADOW_REGIMES = frozenset(("up", "down", "neutral"))
+_COUNTER_REGIME_SHADOW_FUNDINGS = frozenset(
+    ("NEUTRAL", "SHORT_CROWDED", "LONG_CROWDED", "UNKNOWN"))
+
+
+def _counter_regime_shadow_bool(raw: Any) -> Any:
+    """Accept JSON booleans only; malformed values stay inert."""
+    if raw is None:
+        return False
+    if isinstance(raw, bool):
+        return raw
+    return _BAD_CFG
+
+
+def _counter_regime_shadow_bar(raw: Any) -> Any:
+    """Parse a bar without losing a nonzero value to float underflow."""
+    if isinstance(raw, JsonUnderflowFloat):
+        return _BAD_CFG
+    if isinstance(raw, str):
+        if not raw.isascii():
+            return _BAD_CFG
+        lexeme = raw.strip()
+        if not is_json_number_lexeme(lexeme):
+            return _BAD_CFG
+        try:
+            decimal_value = Decimal(lexeme)
+        except (InvalidOperation, ValueError, OverflowError):
+            return _BAD_CFG
+        if (not decimal_value.is_finite() or decimal_value < 0
+                or decimal_value > 1):
+            return _BAD_CFG
+        value = float(decimal_value)
+        if not math.isfinite(value):
+            return _BAD_CFG
+        # A nonzero JSON lexeme that underflows to 0.0 is malformed, not an
+        # explicit zero bar; otherwise a zero-confidence rescue becomes false.
+        if value == 0.0 and decimal_value != 0:
+            return _BAD_CFG
+        return value
+    if not isinstance(raw, (int, float)):
+        return _BAD_CFG
+    value = _num(raw, _BAD_CFG, minimum=0.0)
+    if value is _BAD_CFG or value > 1.0:
+        return _BAD_CFG
+    return value
 
 
 def counter_regime_shadow_admission(
@@ -2279,19 +2325,27 @@ def counter_regime_shadow_admission(
         shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
         if not isinstance(shadow_cfg, dict):
             return []
-        if _as_bool(shadow_cfg.get("enabled", False), False) is not True:
+        if _counter_regime_shadow_bool(
+                shadow_cfg.get("enabled", False)) is not True:
             return []
         if getattr(ctx, "trade_side", "") != "short":
             return []
 
+        # GateResult pass is a real boolean in the producer.  Do not let
+        # None/0/empty containers masquerade as a sole blocker, and do not
+        # ignore a malformed sibling result.
+        for value in gate_results.values():
+            if (not isinstance(value, dict) or "pass" not in value
+                    or not isinstance(value["pass"], bool)):
+                return []
         failed = [
             key for key, value in gate_results.items()
-            if isinstance(value, dict) and not value.get("pass", True)
+            if value["pass"] is False
         ]
         if len(failed) != 1 or failed[0] != "market_regime":
             return []
         market = gate_results.get("market_regime")
-        if not isinstance(market, dict) or market.get("pass", True):
+        if not isinstance(market, dict) or market.get("pass") is not False:
             return []
         if market.get("via") not in ("blocked", "blocked_bypass"):
             return []
@@ -2304,15 +2358,32 @@ def counter_regime_shadow_admission(
             return []
         regime = market.get("regime")
         funding = market.get("funding")
-        if not isinstance(regime, str) or not isinstance(funding, str):
+        if (not isinstance(regime, str)
+                or regime not in _COUNTER_REGIME_SHADOW_REGIMES):
+            return []
+        if (not isinstance(funding, str)
+                or funding not in _COUNTER_REGIME_SHADOW_FUNDINGS):
+            return []
+
+        # Re-derive the producer's direction predicates instead of trusting
+        # inconsistent metadata.  In particular, a SHORT into SHORT_CROWDED is
+        # with-crowd (squeeze-prone), not a counter-regime rescue candidate.
+        side = ctx.trade_side
+        aligned = ((regime == "up" and side == "long")
+                   or (regime == "down" and side == "short"))
+        with_crowd = ((funding == "SHORT_CROWDED" and side == "short")
+                      or (funding == "LONG_CROWDED" and side == "long"))
+        expected_against = ((funding == "SHORT_CROWDED" and side == "long")
+                            or (funding == "LONG_CROWDED" and side == "short"))
+        if (aligned or with_crowd
+                or market["against_funding"] is not expected_against):
             return []
 
         conf = _num(getattr(ctx, "confidence", None), _BAD_CFG, minimum=0.0)
         if conf is _BAD_CFG or conf > 1.0:
             return []
-        actual_base = _num(
-            _cfg(config, "counter_regime_min_conf", 0.7),
-            _BAD_CFG, minimum=0.0)
+        actual_base = _counter_regime_shadow_bar(
+            _cfg(config, "counter_regime_min_conf", 0.7))
         if actual_base is _BAD_CFG:
             return []
         against_funding = market["against_funding"]
@@ -2324,9 +2395,10 @@ def counter_regime_shadow_admission(
             return []
 
         markers: List[Dict[str, Any]] = []
-        if _as_bool(shadow_cfg.get("conf_0_5", False), False) is True:
-            candidate_base = _num(
-                shadow_cfg.get("conf_bar", 0.5), _BAD_CFG, minimum=0.0)
+        if _counter_regime_shadow_bool(
+                shadow_cfg.get("conf_0_5", False)) is True:
+            candidate_base = _counter_regime_shadow_bar(
+                shadow_cfg.get("conf_bar", 0.5))
             if candidate_base is not _BAD_CFG:
                 candidate_bar = (max(candidate_base, 0.85)
                                  if against_funding else candidate_base)
@@ -2342,11 +2414,10 @@ def counter_regime_shadow_admission(
                         "trade_side": "short",
                     })
 
-        if _as_bool(
-                shadow_cfg.get("neutral_low_conf", False), False) is True:
-            neutral_max = _num(
-                shadow_cfg.get("neutral_low_conf_max", 0.5),
-                _BAD_CFG, minimum=0.0)
+        if _counter_regime_shadow_bool(
+                shadow_cfg.get("neutral_low_conf", False)) is True:
+            neutral_max = _counter_regime_shadow_bar(
+                shadow_cfg.get("neutral_low_conf_max", 0.5))
             if (neutral_max is not _BAD_CFG and funding == "NEUTRAL"
                     and conf < neutral_max):
                 markers.append({
