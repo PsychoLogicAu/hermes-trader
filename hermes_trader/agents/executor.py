@@ -97,6 +97,65 @@ def _with_decision_coin_cache(fn):
             return fn(*args, **kwargs)
     return wrapper
 
+
+def _log_counter_regime_shadow_admissions(
+        analysis: Dict[str, Any], trade_side: str,
+        gate_output: Dict[str, Any]) -> None:
+    """Emit the gate-computed rescue markers without changing the verdict.
+
+    The marker key is attached by eval_all_gates only after the full gate
+    stack has run.  Keep the accrual line self-contained for offline replay:
+    coin/side, analysis id and decision ts, raw confidence, actual and candidate
+    bars, regime/funding, and the explicit shadow-only qualifier.
+    """
+    try:
+        if not gate_output.get("blocked"):
+            return
+        _market = (gate_output.get("results") or {}).get("market_regime") or {}
+        _markers = _market.get("shadow_would_admit") or []
+        if not isinstance(_markers, list):
+            return
+        for _marker in _markers:
+            if not isinstance(_marker, dict):
+                continue
+            try:
+                _lane = _marker.get("lane")
+                if _lane not in ("conf_0_5", "neutral_lowconf"):
+                    continue
+                _op = _marker.get("candidate_op", ">=")
+                if _op not in (">=", "<"):
+                    continue
+                _conf = float(_marker["confidence"])
+                _actual = float(_marker["actual_bar"])
+                _candidate = float(_marker["candidate_bar"])
+                if not all(math.isfinite(v)
+                           for v in (_conf, _actual, _candidate)):
+                    continue
+                _coin = analysis.get("coin", "unknown")
+                _analysis_id = analysis.get("id", "na")
+                _ts: Any = analysis.get("ts")
+                try:
+                    _ts = int(_ts)
+                except (TypeError, ValueError, OverflowError):
+                    # Keep the accrual joinable even for legacy analysis rows
+                    # that predate a decision timestamp.
+                    _ts = int(time.time() * 1000)
+                logger.warning(
+                    f"[gate][COUNTER-REGIME-SHADOW][SHADOW] WOULD ADMIT "
+                    f"{_coin} {str(trade_side).upper()} lane={_lane} "
+                    f"analysis_id={_analysis_id} ts={_ts} "
+                    f"conf={_conf:.4f} actual_bar={_actual:.4f} "
+                    f"candidate_op={_op} candidate_bar={_candidate:.4f} "
+                    f"regime={_marker.get('regime', '?')} "
+                    f"funding={_marker.get('funding', '?')} "
+                    f"other_gates=pass — NOT admitting (shadow-only)")
+            except (KeyError, TypeError, ValueError, OverflowError):
+                # One malformed marker must not suppress a valid sibling lane.
+                continue
+    except Exception as _e:
+        logger.debug(f"[executor] counter-regime shadow accrual failed: {_e}")
+
+
 # Backup server-side stop multiplier. RETUNED 2026-06-02 (microscope audit): was
 # 3.5 -> ~5.5% spot on median names, far too wide to catch anything. The data showed
 # 54% of max_loss exits GAP PAST the 1.2% DSL cap (median realized -1.56%, worst -3.6%)
@@ -2514,6 +2573,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                         f"(accrual-only, size NOT changed)")
     except Exception as _fts_e:  # accrual must never break the execution path
         logger.debug(f"[executor] fav_tail shadow accrual failed: {_fts_e}")
+
+    # Counter-regime rescue accrual: the marker was computed after every gate
+    # and the lane policy, so other_gates=pass is true by construction.  This
+    # logging helper is read-only and cannot turn the live block into an admit.
+    _log_counter_regime_shadow_admissions(analysis, trade_side, gate_output)
 
     if gate_output["blocked"]:
         # ── Capital-rotation (Phase-1 lever) — SHADOW by default ─────────────

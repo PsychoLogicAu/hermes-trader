@@ -2240,6 +2240,147 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
     return result
 
 
+_COUNTER_REGIME_SHADOW_CONFIG_KEY = "counter_regime_shadow_admission"
+_COUNTER_REGIME_SHADOW_MARKER_KEY = "shadow_would_admit"
+
+
+def counter_regime_shadow_admission(
+    ctx: GateContext,
+    config: Optional[Dict[str, Any]],
+    gate_results: Dict[str, GateResult],
+) -> List[Dict[str, Any]]:
+    """Return rescue-only markers for the measured counter-regime SHORT cells.
+
+    The live market_regime result is never changed.  A marker is emitted only
+    when market_regime is the sole failing gate, the trade is a SHORT on the
+    actual counter-trend refusal path, and the candidate confidence predicate
+    would clear a block that the live bar actually fired on.  Aligned and
+    with-crowd refusals, LONGS, co-blocked decisions, missing metadata, and
+    malformed knob shapes are inert.
+
+    The two default lanes are deliberately disjoint at 0.50:
+      * conf_0_5: candidate conf >= conf_bar (default 0.50), preserving the
+        funding overlay's max(bar, 0.85) floor when against_funding is true.
+      * neutral_lowconf: funding == NEUTRAL and conf < neutral_low_conf_max
+        (default 0.50), matching the measured low-confidence neutral cell.
+
+    This is a read-only probe over the already-computed GateResult metadata;
+    it performs no regime/funding fetch and is safe to call after every gate
+    has run.  The caller wraps it in a fail-open boundary as eval_all_gates has
+    no per-gate exception boundary.
+
+    The block is read after the seat gate_bars overlay.  Putting it in the
+    answering seat's profile therefore scopes accrual to that seat instead of
+    mixing other seats' counter-regime cohorts.
+    """
+    try:
+        if not isinstance(config, dict) or not isinstance(gate_results, dict):
+            return []
+        shadow_cfg = config.get(_COUNTER_REGIME_SHADOW_CONFIG_KEY)
+        if not isinstance(shadow_cfg, dict):
+            return []
+        if _as_bool(shadow_cfg.get("enabled", False), False) is not True:
+            return []
+        if getattr(ctx, "trade_side", "") != "short":
+            return []
+
+        failed = [
+            key for key, value in gate_results.items()
+            if isinstance(value, dict) and not value.get("pass", True)
+        ]
+        if len(failed) != 1 or failed[0] != "market_regime":
+            return []
+        market = gate_results.get("market_regime")
+        if not isinstance(market, dict) or market.get("pass", True):
+            return []
+        if market.get("via") not in ("blocked", "blocked_bypass"):
+            return []
+        if market.get("counter_trend") is not True:
+            return []
+        if any(key not in market for key in (
+                "regime", "funding", "against_funding", "counter_trend")):
+            return []
+        if not isinstance(market.get("against_funding"), bool):
+            return []
+        regime = market.get("regime")
+        funding = market.get("funding")
+        if not isinstance(regime, str) or not isinstance(funding, str):
+            return []
+
+        conf = _num(getattr(ctx, "confidence", None), _BAD_CFG, minimum=0.0)
+        if conf is _BAD_CFG or conf > 1.0:
+            return []
+        actual_base = _num(
+            _cfg(config, "counter_regime_min_conf", 0.7),
+            _BAD_CFG, minimum=0.0)
+        if actual_base is _BAD_CFG:
+            return []
+        against_funding = market["against_funding"]
+        actual_bar = (max(actual_base, 0.85) if against_funding
+                      else actual_base)
+        # The live refusal must have been the confidence bar, not an
+        # inconsistent/synthetic result that already cleared that bar.
+        if conf >= actual_bar:
+            return []
+
+        markers: List[Dict[str, Any]] = []
+        if _as_bool(shadow_cfg.get("conf_0_5", False), False) is True:
+            candidate_base = _num(
+                shadow_cfg.get("conf_bar", 0.5), _BAD_CFG, minimum=0.0)
+            if candidate_base is not _BAD_CFG:
+                candidate_bar = (max(candidate_base, 0.85)
+                                 if against_funding else candidate_base)
+                if conf >= candidate_bar:
+                    markers.append({
+                        "lane": "conf_0_5",
+                        "candidate_op": ">=",
+                        "confidence": conf,
+                        "actual_bar": actual_bar,
+                        "candidate_bar": candidate_bar,
+                        "regime": regime,
+                        "funding": funding,
+                        "trade_side": "short",
+                    })
+
+        if _as_bool(
+                shadow_cfg.get("neutral_low_conf", False), False) is True:
+            neutral_max = _num(
+                shadow_cfg.get("neutral_low_conf_max", 0.5),
+                _BAD_CFG, minimum=0.0)
+            if (neutral_max is not _BAD_CFG and funding == "NEUTRAL"
+                    and conf < neutral_max):
+                markers.append({
+                    "lane": "neutral_lowconf",
+                    "candidate_op": "<",
+                    "confidence": conf,
+                    "actual_bar": actual_bar,
+                    "candidate_bar": neutral_max,
+                    "regime": regime,
+                    "funding": funding,
+                    "trade_side": "short",
+                })
+        return markers
+    except Exception:
+        # Accrual is fail-open: a malformed decision must never escape into
+        # eval_all_gates and suppress the live block/attribution path.
+        return []
+
+
+def _attach_counter_regime_shadow_admission(
+    ctx: GateContext,
+    config: Optional[Dict[str, Any]],
+    results: Dict[str, GateResult],
+) -> None:
+    """Attach markers without touching any live pass/block field."""
+    try:
+        markers = counter_regime_shadow_admission(ctx, config, results)
+        market = results.get("market_regime")
+        if markers and isinstance(market, dict):
+            market[_COUNTER_REGIME_SHADOW_MARKER_KEY] = markers
+    except Exception:
+        pass
+
+
 def news_blackout_gate(ctx: GateContext) -> GateResult:
     if not ctx.has_binary_news_risk:
         return {"pass": True}
@@ -4476,6 +4617,12 @@ def eval_all_gates(
     # mechanical lane cohorts. Must run AFTER every gate is evaluated and
     # BEFORE the blocked/block_reasons aggregation below.
     results = _apply_lane_gate_policy(ctx, effective_config, results)
+
+    # Log-only rescue probes run AFTER the complete gate stack and lane policy:
+    # a marker is valid only when market_regime is the sole remaining blocker.
+    # The helper is fail-open and only adds telemetry; it never changes pass,
+    # blocked, block_reasons, or the live counter-regime floor.
+    _attach_counter_regime_shadow_admission(ctx, effective_config, results)
 
     block_reasons = []
     blocked = False
