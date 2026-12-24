@@ -19,14 +19,20 @@ marketd-config.json
 logs/
 
 # Build / runtime junk
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-.pytest_cache/
-.ruff_cache/
-.venv/
-.venv-*/
+# NB: dockerignore '*' does NOT cross '/', so every pattern here is recursive
+# ('**/...'): the CA-01 probe found 155 nested __pycache__/*.pyc files under
+# hermes_trader/ and scripts/ in the image with the root-only forms, plus
+# nested *.pyo / *.egg-info / .pytest_cache / .venv paths (review deleg_7b772f90).
+# scripts/preflight_secrets.py and k8s/secret.example.yaml are TRACKED and
+# runtime-required — intentionally NOT excluded.
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.egg-info/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.venv/
+**/.venv-*/
 hf-cache/
 
 # Host-only work areas (trader-logs is bind-mounted at runtime; scratch/ is
