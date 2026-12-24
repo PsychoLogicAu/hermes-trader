@@ -121,3 +121,143 @@ def test_policy_from_config_threads_min_positions(monkeypatch):
     monkeypatch.setattr(cs, "read_agent_config",
                         lambda: {"dsl_exit": {"stale_flat_min_positions": 0}})
     assert dx._policy_from_config().stale_flat_min_positions == 0
+
+
+def test_entry_path_threads_min_positions(monkeypatch):
+    """maybe_execute must pass stale_flat_min_positions from the dsl_exit config
+    block into the ExitPolicy it registers — the entry path used to drop the key
+    and silently register the dataclass default 3 even when the config pinned a
+    different value. Drives the real call site (register_position recorder)."""
+    from test_cleanup import _analysis, _exec_baseline
+
+    base_dsl = {
+        "max_loss_pct": 2.0, "max_loss_roe_pct": 30.0,
+        "protect_pct": 0.5, "retrace_threshold": 0.3,
+        "hard_timeout_minutes": 180.0,
+    }
+
+    def _run(dsl_extra):
+        dsl = dict(base_dsl)
+        dsl.update(dsl_extra)
+        ex, _, _ = _exec_baseline(monkeypatch, {"dsl_exit": dsl})
+        seen = {}
+
+        def _rec(*a, **k):
+            seen.update(k)
+
+        monkeypatch.setattr(ex, "register_position", _rec)
+        r = ex.maybe_execute(_analysis())
+        assert r["executed"] is True, r
+        assert seen.get("policy") is not None, "register_position not called"
+        return seen["policy"]
+
+    assert _run({"stale_flat_min_positions": 7}).stale_flat_min_positions == 7
+    assert _run({}).stale_flat_min_positions == 3
+    assert _run({"stale_flat_min_positions": 0}).stale_flat_min_positions == 0
+    # Malformed / non-finite values fail open to the default instead of raising
+    # after the order has been placed (canonical _policy_from_config fallback).
+    for bad in ("banana", float("nan"), float("inf")):
+        assert _run({"stale_flat_min_positions": bad}).stale_flat_min_positions == 3
+
+
+def _exit_policy_offenders(source: str, path: str) -> list:
+    """AST scan for ExitPolicy(...) constructions that do not name all 19
+    fields. Live tracker-policy constructions must use keywords for every
+    field; bare no-arg ExitPolicy() defaults are fine; positional args or **
+    expansion are flagged because they cannot be verified statically. Direct
+    import aliases (`from ... import ExitPolicy as EP`) are resolved so an
+    alias cannot evade the scan. The one intended partial construction — the
+    effective_max_loss_from_config liquidation-clamp maths helper — must use
+    exactly its six intended kwargs. Dynamic construction (getattr/importlib)
+    is outside static reach; the maybe_execute wiring test covers the real
+    entry path."""
+    import ast
+    from dataclasses import fields
+
+    all_fields = {f.name for f in fields(ExitPolicy)}
+    helper_fields = {
+        "max_loss_pct", "max_loss_roe_pct", "atr_stop_enabled", "atr_stop_mult",
+        "atr_stop_floor_pct", "atr_stop_ceiling_pct",
+    }
+    tree = ast.parse(source)
+    constructor_names = {"ExitPolicy"}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom):
+            for a in n.names:
+                if a.name == "ExitPolicy":
+                    constructor_names.add(a.asname or a.name)
+    parents = {c: n for n in ast.walk(tree) for c in ast.iter_child_nodes(n)}
+    offenders = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_ctor = (
+            (isinstance(func, ast.Name) and func.id in constructor_names)
+            or (isinstance(func, ast.Attribute) and func.attr == "ExitPolicy")
+        )
+        if not is_ctor:
+            continue
+        if not node.args and not node.keywords:
+            continue  # bare ExitPolicy() -> dataclass defaults
+        kws = {k.arg for k in node.keywords if k.arg}
+        has_star = any(k.arg is None for k in node.keywords)
+        parent, enclosing = parents.get(node), None
+        while parent is not None:
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                enclosing = parent.name
+                break
+            parent = parents.get(parent)
+        if not node.args and not has_star and kws == all_fields:
+            continue
+        if (enclosing == "effective_max_loss_from_config"
+                and not node.args and not has_star and kws == helper_fields):
+            continue
+        offenders.append(
+            f"{path}:{node.lineno} ({enclosing}) missing={sorted(all_fields - kws)}"
+            + (" POSITIONAL/**" if node.args or has_star else ""))
+    return offenders
+
+
+def test_tracker_policy_constructions_name_every_field():
+    """Live tracker-policy constructions in hermes_trader/ must name all 19
+    ExitPolicy fields. Offline backtest/replay scripts under scripts/
+    (band_snapback_backtest.py, phase3_replay.py) build their own partial
+    policies and are intentionally out of scope: adding the missing fields
+    would change backtest exit semantics (e.g. deep_release), a separate
+    decision."""
+    import pathlib
+
+    root = pathlib.Path(dx.__file__).resolve().parent.parent  # hermes_trader/
+    offenders = []
+    for path in sorted(root.rglob("*.py")):
+        offenders.extend(_exit_policy_offenders(path.read_text(), str(path)))
+    assert not offenders, "\n".join(offenders)
+
+
+def test_exit_policy_pin_catches_aliased_positional_and_star_constructions():
+    """Regression pins for the scan itself: an import alias, positional args,
+    or ** expansion must not evade it; a full 19-kwarg aliased call and a bare
+    default construction must pass."""
+    from dataclasses import fields
+
+    all_fields = {f.name for f in fields(ExitPolicy)}
+    partial = ", ".join(f"{n}=1" for n in sorted(all_fields - {"stale_flat_min_positions"}))
+    full = ", ".join(f"{n}=1" for n in sorted(all_fields))
+    imp = "from hermes_trader.agents.dsl_exit import ExitPolicy as EP\n"
+    lit = _exit_policy_offenders(
+        "from hermes_trader.agents.dsl_exit import ExitPolicy\n"
+        f"p = ExitPolicy({partial})\n", "<synthetic>")
+    assert lit and "stale_flat_min_positions" in lit[0]
+    aliased = _exit_policy_offenders(imp + f"p = EP({partial})\n", "<synthetic>")
+    assert aliased and "stale_flat_min_positions" in aliased[0]
+    assert _exit_policy_offenders(imp + f"p = EP({full})\n", "<synthetic>") == []
+    assert _exit_policy_offenders(
+        "from hermes_trader.agents.dsl_exit import ExitPolicy\np = ExitPolicy(1, 2)\n",
+        "<synthetic>")
+    assert _exit_policy_offenders(
+        "from hermes_trader.agents.dsl_exit import ExitPolicy\np = ExitPolicy(**cfg)\n",
+        "<synthetic>")
+    assert _exit_policy_offenders(
+        "from hermes_trader.agents.dsl_exit import ExitPolicy\np = ExitPolicy()\n",
+        "<synthetic>") == []

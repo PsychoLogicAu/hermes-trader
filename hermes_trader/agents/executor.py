@@ -2921,6 +2921,12 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _noise_cfg = dsl_config.get("noise_band", {}) or {}
     logger.info(f"[executor] exit policy = {_ex_label} (regime={_regime}) "
                 f"protect={_ex_protect} retrace={_ex_retrace}")
+    try:
+        _stale_min_pos = int(dsl_config.get("stale_flat_min_positions", 3) or 0)
+    except (TypeError, ValueError, OverflowError):
+        # Fail open to the dataclass default (matches _policy_from_config's
+        # malformed-config fallback); must never raise after the order is placed.
+        _stale_min_pos = ExitPolicy.stale_flat_min_positions
     policy = ExitPolicy(
         max_loss_pct=dsl_config.get("max_loss_pct", 2.5),
         max_loss_roe_pct=dsl_config.get("max_loss_roe_pct", 50.0),
@@ -2934,6 +2940,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         atr_stop_floor_pct=float(_atr_cfg.get("floor_pct", 1.0)),
         atr_stop_ceiling_pct=float(_atr_cfg.get("ceiling_pct", 4.0)),
         stale_flat_timeout_minutes=float(dsl_config.get("stale_flat_timeout_minutes", 0.0) or 0.0),
+        stale_flat_min_positions=_stale_min_pos,
         stale_flat_deep_release=dict(dsl_config.get("stale_flat_deep_release", {}) or {}),
         consecutive_breaches_required=int(dsl_config.get("consecutive_breaches_required", 1) or 1),
         noise_band_enabled=bool(_noise_cfg.get("enabled", False)),
