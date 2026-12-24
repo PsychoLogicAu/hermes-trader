@@ -492,8 +492,13 @@ class DSLTracker:
         # The maths moved into dsl_spot_cap()/effective_max_loss_spot_pct() because
         # the executor now rests the ONLY exchange-side stop at this same level
         # (board t_fd8e13ed) — loop-side and exchange-side stop must be one number.
-        spot_cap, _ = dsl_spot_cap(pol, self.entry_atr_pct)
-        effective_max_loss = min(spot_cap, pol.max_loss_roe_pct / lev)
+        spot_cap, _ = dsl_spot_cap(pol, self.entry_atr_pct)  # label for reason strings
+        # Single source of truth (independent review deleg_7b772f90): the
+        # loop-side stop is the SAME helper the executor's backup SL and
+        # pre-sizing use. The old local min(spot_cap, pol.max_loss_roe_pct / lev)
+        # duplicate let a numeric-string ROE cap size/place successfully while
+        # THIS line raised TypeError (str / int).
+        effective_max_loss = effective_max_loss_spot_pct(pol, lev, self.entry_atr_pct)
         # Reason string surfaces both inputs so it's obvious post-hoc
         # which cap was binding for a given exit.
 
