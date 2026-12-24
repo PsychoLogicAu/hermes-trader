@@ -216,24 +216,98 @@ def effective_max_loss_spot_pct(pol: ExitPolicy, leverage: int,
     return float(min(cap, float(pol.max_loss_roe_pct) / lev))
 
 
+class DslConfigError(ValueError):
+    """The dsl_exit config block is malformed. Callers must REFUSE the entry
+    (or fall back to a logged default) — never coerce with bool()/float()
+    truthiness, which turns a hand-written "false" into ENABLED.
+    (Independent review deleg_7b772f90: string 'false' sized $176.67 at a 3%
+    ATR stop where boolean false sized $1060 at the configured 0.5% cap.)"""
+
+
+def _dsl_finite_float(value: Any, key: str):
+    """Absent/None -> None (the caller applies the ExitPolicy default). A real
+    number or numeric string -> float. Anything else (bool, NaN/inf,
+    non-numeric string) -> DslConfigError."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise DslConfigError(f"{key} must be a number, got boolean {value!r}")
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        raise DslConfigError(f"{key} must be a number, got {value!r}")
+    if not math.isfinite(out):
+        raise DslConfigError(f"{key} must be finite, got {value!r}")
+    return out
+
+
+def normalize_dsl_config(dsl_cfg: Dict[str, Any] | None) -> Dict[str, Any]:
+    """Validate and normalize the `.agent-config.json` dsl_exit block ONCE, for
+    every reader (executor entry gate, pre-sizing, _policy_from_config).
+
+    Returns the same key names with numeric values coerced to finite floats and
+    atr_stop.enabled a REAL bool. Absent or null keys fall back to the
+    ExitPolicy class defaults. Raises DslConfigError on anything malformed —
+    in particular atr_stop.enabled must be a JSON boolean: bool("false") is
+    True, so a hand-written string must never silently flip the ATR-scaled
+    stop. Numeric strings ARE accepted and coerced, because every reader then
+    sees the same float (the loop must never receive a str ROE cap).
+
+    The executor calls this before ANY order is placed and refuses the entry on
+    DslConfigError, so a bad hand edit can never open an unprotected position.
+    """
+    if dsl_cfg is None:
+        dsl_cfg = {}
+    if not isinstance(dsl_cfg, dict):
+        raise DslConfigError(
+            f"dsl_exit must be a mapping, got {type(dsl_cfg).__name__} {dsl_cfg!r}")
+    out: Dict[str, Any] = {}
+    for key, default in (("max_loss_pct", ExitPolicy.max_loss_pct),
+                         ("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct)):
+        value = _dsl_finite_float(dsl_cfg.get(key), f"dsl_exit.{key}")
+        out[key] = default if value is None else value
+    atr_raw = dsl_cfg.get("atr_stop")
+    if atr_raw is None:
+        atr_raw = {}
+    if not isinstance(atr_raw, dict):
+        raise DslConfigError(
+            f"dsl_exit.atr_stop must be a mapping, got {type(atr_raw).__name__}")
+    enabled = atr_raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise DslConfigError(
+            f"dsl_exit.atr_stop.enabled must be a boolean (true/false), "
+            f"got {enabled!r}")
+    atr: Dict[str, Any] = {"enabled": enabled}
+    for key, default in (("atr_mult", ExitPolicy.atr_stop_mult),
+                         ("floor_pct", ExitPolicy.atr_stop_floor_pct),
+                         ("ceiling_pct", ExitPolicy.atr_stop_ceiling_pct)):
+        value = _dsl_finite_float(atr_raw.get(key), f"dsl_exit.atr_stop.{key}")
+        atr[key] = default if value is None else value
+    out["atr_stop"] = atr
+    return out
+
+
 def effective_max_loss_from_config(dsl_cfg: Dict[str, Any] | None, leverage: int,
                                    entry_atr_pct: float = 0.0) -> float:
     """Same maths read straight from the `.agent-config.json` dsl_exit block, with
     the ExitPolicy class defaults for absent keys.
 
     For call sites that run BEFORE an ExitPolicy object exists — the pre-sizing
-    liquidation-reachability clamp (executor). Key names mirror `_policy_from_config`
-    (the atr_stop sub-block uses `enabled`/`atr_mult`/`floor_pct`/`ceiling_pct`).
-    """
-    atr_cfg = (dsl_cfg or {}).get("atr_stop", {}) or {}
+    liquidation-reachability clamp and the primary-stop equal-risk sizing
+    (executor). Key names mirror `_policy_from_config` (the atr_stop sub-block
+    uses `enabled`/`atr_mult`/`floor_pct`/`ceiling_pct`). Both go through
+    normalize_dsl_config, so a malformed block raises DslConfigError here
+    instead of bool()/float() truthiness or a bare TypeError."""
+    norm = normalize_dsl_config(dsl_cfg)
+    atr = norm["atr_stop"]
     return effective_max_loss_spot_pct(
         ExitPolicy(
-            max_loss_pct=float((dsl_cfg or {}).get("max_loss_pct", ExitPolicy.max_loss_pct)),
-            max_loss_roe_pct=float((dsl_cfg or {}).get("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct)),
-            atr_stop_enabled=bool(atr_cfg.get("enabled", False)),
-            atr_stop_mult=float(atr_cfg.get("atr_mult", ExitPolicy.atr_stop_mult)),
-            atr_stop_floor_pct=float(atr_cfg.get("floor_pct", ExitPolicy.atr_stop_floor_pct)),
-            atr_stop_ceiling_pct=float(atr_cfg.get("ceiling_pct", ExitPolicy.atr_stop_ceiling_pct)),
+            max_loss_pct=norm["max_loss_pct"],
+            max_loss_roe_pct=norm["max_loss_roe_pct"],
+            atr_stop_enabled=atr["enabled"],
+            atr_stop_mult=atr["atr_mult"],
+            atr_stop_floor_pct=atr["floor_pct"],
+            atr_stop_ceiling_pct=atr["ceiling_pct"],
         ),
         leverage, entry_atr_pct)
 
@@ -418,8 +492,13 @@ class DSLTracker:
         # The maths moved into dsl_spot_cap()/effective_max_loss_spot_pct() because
         # the executor now rests the ONLY exchange-side stop at this same level
         # (board t_fd8e13ed) — loop-side and exchange-side stop must be one number.
-        spot_cap, _ = dsl_spot_cap(pol, self.entry_atr_pct)
-        effective_max_loss = min(spot_cap, pol.max_loss_roe_pct / lev)
+        spot_cap, _ = dsl_spot_cap(pol, self.entry_atr_pct)  # label for reason strings
+        # Single source of truth (independent review deleg_7b772f90): the
+        # loop-side stop is the SAME helper the executor's backup SL and
+        # pre-sizing use. The old local min(spot_cap, pol.max_loss_roe_pct / lev)
+        # duplicate let a numeric-string ROE cap size/place successfully while
+        # THIS line raised TypeError (str / int).
+        effective_max_loss = effective_max_loss_spot_pct(pol, lev, self.entry_atr_pct)
         # Reason string surfaces both inputs so it's obvious post-hoc
         # which cap was binding for a given exit.
 
@@ -896,23 +975,31 @@ def _policy_from_config() -> ExitPolicy:
     config can't be read."""
     try:
         from hermes_trader.agents.config_store import read_agent_config
-        dsl = read_agent_config().get("dsl_exit", {}) or {}
+        dsl = read_agent_config().get("dsl_exit", {})
+        # Normalize FIRST (before any .get on dsl): numeric strings become
+        # floats so the tracker loop never sees a str ROE cap, and
+        # atr_stop.enabled must be a real bool. A malformed block raises
+        # DslConfigError -> the logged default below; the executor refuses new
+        # entries on the same error, so this fallback only covers synthesized
+        # trackers for positions that are already open.
+        norm = normalize_dsl_config(dsl)
+        if not isinstance(dsl, dict):
+            dsl = {}
         tiers_raw = dsl.get("phase2_tiers")
         tiers = [RetraceTier(**t) for t in tiers_raw] if tiers_raw else None
-        atr_cfg = dsl.get("atr_stop", {}) or {}
         noise_cfg = dsl.get("noise_band", {}) or {}
         return ExitPolicy(
-            max_loss_pct=dsl.get("max_loss_pct", ExitPolicy.max_loss_pct),
-            max_loss_roe_pct=dsl.get("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct),
+            max_loss_pct=norm["max_loss_pct"],
+            max_loss_roe_pct=norm["max_loss_roe_pct"],
             protect_pct=dsl.get("protect_pct", ExitPolicy.protect_pct),
             retrace_threshold=dsl.get("retrace_threshold", ExitPolicy.retrace_threshold),
             hard_timeout_minutes=dsl.get("hard_timeout_minutes", ExitPolicy.hard_timeout_minutes),
             breakeven_trigger_pct=dsl.get("breakeven_trigger_pct", ExitPolicy.breakeven_trigger_pct),
             breakeven_lock_pct=dsl.get("breakeven_lock_pct", ExitPolicy.breakeven_lock_pct),
-            atr_stop_enabled=bool(atr_cfg.get("enabled", False)),
-            atr_stop_mult=float(atr_cfg.get("atr_mult", ExitPolicy.atr_stop_mult)),
-            atr_stop_floor_pct=float(atr_cfg.get("floor_pct", ExitPolicy.atr_stop_floor_pct)),
-            atr_stop_ceiling_pct=float(atr_cfg.get("ceiling_pct", ExitPolicy.atr_stop_ceiling_pct)),
+            atr_stop_enabled=norm["atr_stop"]["enabled"],
+            atr_stop_mult=norm["atr_stop"]["atr_mult"],
+            atr_stop_floor_pct=norm["atr_stop"]["floor_pct"],
+            atr_stop_ceiling_pct=norm["atr_stop"]["ceiling_pct"],
             stale_flat_timeout_minutes=float(dsl.get("stale_flat_timeout_minutes", 0.0) or 0.0),
             stale_flat_min_positions=int(dsl.get("stale_flat_min_positions", 3) or 0),
             stale_flat_deep_release=dict(dsl.get("stale_flat_deep_release", {}) or {}),
@@ -922,6 +1009,10 @@ def _policy_from_config() -> ExitPolicy:
             floor_exit_grace_sec=float(dsl.get("floor_exit_grace_sec", 0.0) or 0.0),
             phase2_tiers=tiers if tiers else ExitPolicy().phase2_tiers,
         )
+    except DslConfigError as e:
+        logger.warning(f"[dsl] invalid dsl_exit config ({e}) — using class-default "
+                       f"ExitPolicy; the executor refuses new entries on this config")
+        return ExitPolicy()
     except Exception:
         return ExitPolicy()
 

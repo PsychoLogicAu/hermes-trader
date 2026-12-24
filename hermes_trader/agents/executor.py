@@ -38,6 +38,7 @@ from hermes_trader.agents.chronos3_signal import (
     _cfg_int,
 )
 from hermes_trader.agents.dsl_exit import (
+    DslConfigError,
     ExitPolicy,
     RetraceTier,
     active_position_coins,
@@ -45,6 +46,7 @@ from hermes_trader.agents.dsl_exit import (
     deregister_position,
     effective_max_loss_from_config,
     effective_max_loss_spot_pct,
+    normalize_dsl_config,
     register_position,
 )
 from hermes_trader.agents.memory import memory
@@ -1266,6 +1268,23 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         }
     shadow_mode = mode == "SHADOW"
 
+    # Fail closed on a malformed dsl_exit block BEFORE any order can be placed
+    # (independent review deleg_7b772f90): bool("false")-style truthiness used to
+    # turn a hand edit into a wider ATR stop, and a non-dict dsl_exit used to
+    # open the order and then crash in select_exit_params before the backup SL
+    # or the DSL tracker was registered.
+    try:
+        normalize_dsl_config(config.get("dsl_exit"))
+    except DslConfigError as _dsl_cfg_e:
+        logger.warning(
+            f"[executor] {analysis.get('coin')}: refusing entry — invalid "
+            f"dsl_exit config: {_dsl_cfg_e}")
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"],
+            "reason": f"dsl_config_invalid ({analysis.get('coin')}: {_dsl_cfg_e})",
+        }
+
     # AI active rejection: a VETO verdict is produced ONLY by the systemone
     # decision seat (decision_voice.py: verdict_from_answers none+trap
     # synthesis, and the seat trap-veto downgrade of its own LONG/SHORT).
@@ -1932,10 +1951,33 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _sizing_basis = str(_atr_sizing.get("sizing_basis", "atr_stop") or "atr_stop").lower()
         if _sizing_basis in ("primary_stop", "dsl_stop"):
             _dsl = config.get("dsl_exit", {}) or {}
-            _max_loss = float(_dsl.get("max_loss_pct", 2.0) or 2.0)
-            _max_roe = float(_dsl.get("max_loss_roe_pct", 40.0) or 40.0)
+            # Entry validation above already passed, so this cannot raise.
+            _norm_dsl = normalize_dsl_config(_dsl)
+            if _norm_dsl["max_loss_pct"] == 0.0:
+                # An explicit 0 cap means "no loss allowed": fail closed even
+                # with atr_stop on, otherwise the ATR stop silently supersedes
+                # the zero and the entry executes at the ATR stop instead.
+                return {
+                    "executed": False, "mode": mode, "analysis_id": analysis["id"],
+                    "reason": f"primary_stop_sizing_zero ({coin}: max_loss_pct is 0)",
+                }
             _lev = max(1, leverage)
-            _stop_frac = min(_max_loss, _max_roe / _lev) / 100.0
+            # CA-33 (t_143922d4): sizing used to re-derive the stop with its OWN
+            # defaults (2.0 / 40.0) and ignored dsl_exit.atr_stop, so the funded
+            # risk could disagree with the stop that actually rests. ATR is
+            # guaranteed > 0 at this site (the no_atr_no_stop refusal above) and
+            # mid_price > 0, so the ATR-scaled stop is computable HERE. Use the
+            # SAME helper that feeds the DSL loop and the backup placement — one
+            # formula, one set of ExitPolicy defaults. Consequence to pin:
+            # max_loss_pct: 0 now fails closed through the _stop_frac <= 0 guard
+            # instead of silently becoming 2.0 via the old `or 2.0` fallback.
+            _entry_atr_pct = (atr / mid_price * 100.0) if mid_price > 0 else 0.0
+            _stop_frac = (effective_max_loss_from_config(_norm_dsl, _lev, _entry_atr_pct)
+                          or 0.0) / 100.0
+            # The log-only B shadow below keeps its own max_loss_pct, but its ROE
+            # cap reads the same normalized value (ExitPolicy default when the
+            # key is absent/null) instead of a second literal + `or` fallback.
+            _max_roe = _norm_dsl["max_loss_roe_pct"]
             if size_equity <= 0 or _risk_pct <= 0 or _stop_frac <= 0:
                 return {
                     "executed": False, "mode": mode, "analysis_id": analysis["id"],
@@ -2902,7 +2944,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
 
     # Register the position with the DSL tracker; it re-evaluates the exit
     # floor on every scan tick (loss protection -> profit locking).
-    dsl_config = config.get("dsl_exit", {})
+    # None/absent -> {} (the entry gate above refuses every other non-dict, so
+    # select_exit_params always gets a mapping — no post-order AttributeError).
+    dsl_config = config.get("dsl_exit", {}) or {}
     # Regime-aware exits: scalp (base) in chop/down to bank fast; trend-ride params
     # when regime=='up' to ride rippers. detect_regime is cached (TTL) and already
     # computed by the market_regime gate in this same execute flow — no extra fetch.

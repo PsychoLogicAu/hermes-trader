@@ -514,3 +514,18 @@ def test_call_site_snapshot_matches_the_rested_trigger(monkeypatch):
         assert snap["sl_basis"] == res["sl_basis"], (basis, snap, res)
         assert abs(snap["sl_stop_pct"] - res["sl_stop_pct"]) < 1e-9, (basis, snap)
         assert abs(snap["sl_stop_pct"] - want_pct) < 1e-9, (basis, snap["sl_stop_pct"])
+
+
+def test_tracker_uses_shared_helper_for_string_roe_cap():
+    """Review deleg_7b772f90 (I1): DSLTracker.check used to compute
+    min(spot_cap, pol.max_loss_roe_pct / lev) locally, so a numeric-string ROE
+    cap raised TypeError (str / int) even though sizing and the backup
+    placement — which coerce with float() — succeeded. The tracker now calls
+    effective_max_loss_spot_pct: one formula, one coercion, one level."""
+    pol = _policy(max_loss_roe_pct="30.0")
+    tracker = DSLTracker("STR_ROE", "long", 100.0, time.time(), pol,
+                         leverage=5, entry_atr_pct=0.0)
+    want = effective_max_loss_spot_pct(pol, 5, 0.0)   # min(5.0, 30/5) = 5.0
+    assert want == 5.0
+    # Ground truth is when check() FIRES (same probe as the other pins).
+    assert abs(_stop_pct(tracker) - want) < 1e-9
