@@ -1,10 +1,20 @@
 # Local state / secrets — must never end up in the image.
 .env
 .env.local
+# Timestamped backups (*.bak-*) carry the same live keys/config — never into an
+# image. One recursive pattern covers every backup convention in this repo
+# (.env.local.bak-*, .agent-config.json.bak-*, marketd-config.json.bak-*,
+# config-models/*.json.bak-*; the CA-01 probe found each of these leaking).
+**/*.bak-*
+archive/
 .agent-config.json
 marketd-config.json
 .agent-memory.json
 .dsl-state.json
+# Runtime state the loop writes on the host — stale and misleading in a fresh
+# image (found by the CA-01 build-context probe).
+.positions-snapshot.json
+.ratchet-state.json
 *.pid
 logs/
 
@@ -12,6 +22,7 @@ logs/
 __pycache__/
 *.pyc
 *.pyo
+*.egg-info/
 .pytest_cache/
 .ruff_cache/
 .venv/
@@ -22,6 +33,8 @@ hf-cache/
 # agent working data — 8+ GB of gauntlet archives must never enter the image)
 scratch/
 trader-logs/
+# Agent notes, plans and specs — operator material, never runtime code.
+.hermes/
 
 # Runtime bind-mount dirs (docker-compose mounts these from the host; baking
 # them bloats the image — candlestore alone is 275MB — and the bind hides the
@@ -41,8 +54,11 @@ copilot_audit/
 .DS_Store
 
 # Docs / notes that don't belong in the runtime image
+# NB: dockerignore '*' does NOT cross '/', so '*.md' only matched root-level
+# files (the CA-01 probe found 20 nested .hermes/*.md files in the image).
+# '**/*.md' is the recursive form; !README.md re-includes the root readme.
 docs/
-*.md
+**/*.md
 !README.md
 skills/
 tests/
