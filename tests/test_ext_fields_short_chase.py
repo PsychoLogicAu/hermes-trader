@@ -167,7 +167,10 @@ def test_lockstep_with_gauntlet_module(monkeypatch):
     # live prompts no longer match the arm the +106pp was priced with.
     bars = _bars()
     ts = bars[-1]["t"] + H // 2  # mid-bar: exercises the confirm rule
-    monkeypatch.setattr(cs, "series", lambda coin, tf: [dict(b) for b in bars])
+    # The live caller passes t1_ms=... (confirmed-bar cut); the double must accept
+    # the caller's kwargs or the live path fails open to "no field" and the pin
+    # compares None against the gauntlet's fields instead of measuring drift.
+    monkeypatch.setattr(cs, "series", lambda coin, tf, **kw: [dict(b) for b in bars])
     monkeypatch.setattr(dv.time, "time", lambda: ts / 1000.0)  # frozen clock:
     # build_state's now_ms then equals the ref ts — same confirmed-bar cut.
     extf_fields._cache.clear()
