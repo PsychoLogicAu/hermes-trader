@@ -1932,10 +1932,23 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _sizing_basis = str(_atr_sizing.get("sizing_basis", "atr_stop") or "atr_stop").lower()
         if _sizing_basis in ("primary_stop", "dsl_stop"):
             _dsl = config.get("dsl_exit", {}) or {}
-            _max_loss = float(_dsl.get("max_loss_pct", 2.0) or 2.0)
-            _max_roe = float(_dsl.get("max_loss_roe_pct", 40.0) or 40.0)
             _lev = max(1, leverage)
-            _stop_frac = min(_max_loss, _max_roe / _lev) / 100.0
+            # CA-33 (t_143922d4): sizing used to re-derive the stop with its OWN
+            # defaults (2.0 / 40.0) and ignored dsl_exit.atr_stop, so the funded
+            # risk could disagree with the stop that actually rests. ATR is
+            # guaranteed > 0 at this site (the no_atr_no_stop refusal above) and
+            # mid_price > 0, so the ATR-scaled stop is computable HERE. Use the
+            # SAME helper that feeds the DSL loop and the backup placement — one
+            # formula, one set of ExitPolicy defaults. Consequence to pin:
+            # max_loss_pct: 0 now fails closed through the _stop_frac <= 0 guard
+            # instead of silently becoming 2.0 via the old `or 2.0` fallback.
+            _entry_atr_pct = (atr / mid_price * 100.0) if mid_price > 0 else 0.0
+            _stop_frac = (effective_max_loss_from_config(_dsl, _lev, _entry_atr_pct)
+                          or 0.0) / 100.0
+            # The log-only B shadow below keeps its own max_loss_pct, but its ROE
+            # cap now reads the ExitPolicy default instead of a second literal.
+            _max_roe = float(_dsl.get("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct)
+                             or ExitPolicy.max_loss_roe_pct)
             if size_equity <= 0 or _risk_pct <= 0 or _stop_frac <= 0:
                 return {
                     "executed": False, "mode": mode, "analysis_id": analysis["id"],
