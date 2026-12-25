@@ -358,9 +358,30 @@ def test_real_trigger_order_rejects_boolean_filled_status(monkeypatch):
     assert result.get("error") in {"invalid_fill", "unconfirmed_trigger"}
 
 
+@pytest.mark.parametrize("status", [
+    {"resting": {"oid": 7}, "error": "bad"},
+    {"resting": {"oid": None}},
+    {"resting": {"oid": False}},
+    {"resting": {"oid": True}},
+])
+def test_real_trigger_order_rejects_invalid_resting_status(monkeypatch, status):
+    class FakeExchange:
+        def order(self, *args, **kwargs):
+            return {"status": "ok", "response": {"data": {"statuses": [status]}}}
+
+    monkeypatch.setattr(exchange, "PRIVATE_KEY_HEX", "synthetic-probe")
+    monkeypatch.setattr(exchange, "_make_exchange", lambda: FakeExchange())
+    monkeypatch.setattr(exchange, "get_coin_index", lambda coin: ("BTC", 2, None))
+    result = exchange.place_hl_trigger_order(False, 1.0, 95.0, "sl", "BTC")
+    assert result["ok"] is False
+
+
 def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
     assert _trigger_order_confirmed({"ok": True}) is False
-    assert _trigger_order_confirmed({"ok": True, "error": "invalid_fill"}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "7", "error": "invalid_fill"}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "avg_px": 100, "total_sz": 1, "error": "invalid_fill"}, 1) is False
     assert _trigger_order_confirmed(
         {"ok": True, "resting": True, "order_id": "7"}) is True
     assert _trigger_order_confirmed(

@@ -462,6 +462,19 @@ def _round_price_for_hl(price: float, sz_decimals: int, is_perp: bool = True,
     return f"{rounded:.0f}"
 
 
+def _normalize_order_id(value: Any) -> str | None:
+    """Return a safe SDK order id, or None for malformed/ambiguous values."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value) if value >= 0 else None
+    if isinstance(value, str):
+        value = value.strip()
+        if value and value.lower() not in {"none", "false", "true"}:
+            return value
+    return None
+
+
 def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, Any]:
     """Normalize SDK order statuses without turning malformed fills into numbers.
 
@@ -483,29 +496,46 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     if not statuses:
         return {"ok": True}
 
-    if accept_resting and all(
-            isinstance(status, dict) and status.get("resting") for status in statuses):
-        status = statuses[0]
-        resting = status.get("resting") if isinstance(status.get("resting"), dict) else {}
-        return {"ok": True, "order_id": str(resting.get("oid", "")), "resting": True}
-
     filled = [status for status in statuses
               if isinstance(status, dict) and status.get("filled")]
     errors = [status for status in statuses
               if isinstance(status, dict) and status.get("error")]
     if errors:
-        # If another status filled, force the consumer through its confirmed
-        # reconcile/flatten path rather than reporting an unqualified failure.
+        # Errors must be inspected before the resting fast path: a resting
+        # status with an SDK error is not a confirmed bracket.
         if filled:
             return {"ok": True, "error": "invalid_order_statuses"}
         return {"ok": False, "error": str(errors[0].get("error"))}
+
+    if accept_resting and all(
+            isinstance(status, dict) and status.get("resting")
+            and not status.get("filled") for status in statuses):
+        order_ids = []
+        for status in statuses:
+            resting = status.get("resting")
+            if not isinstance(resting, dict) or "oid" not in resting:
+                return {"ok": True, "error": "invalid_resting_order"}
+            order_id = _normalize_order_id(resting["oid"])
+            if order_id is None:
+                return {"ok": True, "error": "invalid_resting_order"}
+            order_ids.append(order_id)
+        if len(set(order_ids)) != 1:
+            return {"ok": True, "error": "invalid_order_statuses"}
+        return {"ok": True, "order_id": order_ids[0], "resting": True}
+
     if not filled:
         return {"ok": True}
 
     first_fill = filled[0]["filled"]
     if not isinstance(first_fill, dict):
         return {"ok": True, "error": "invalid_fill"}
-    out: Dict[str, Any] = {"ok": True, "order_id": str(first_fill.get("oid", ""))}
+    if "oid" in first_fill:
+        order_id = _normalize_order_id(first_fill["oid"])
+        if order_id is None:
+            return {"ok": True, "error": "invalid_order_id"}
+    else:
+        order_id = ""
+    out: Dict[str, Any] = {"ok": True, "order_id": order_id}
 
     total_sz = 0.0
     weighted_px = 0.0
