@@ -517,7 +517,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
             "avg_px", "total_sz", "order_id", "oid", "response", "data")):
         return {"ok": True, "error": "invalid_order_response"}
 
-    statuses = data.get("statuses") or []
+    statuses = data.get("statuses", [])
     if not isinstance(statuses, list):
         return {"ok": True, "error": "invalid_order_statuses"}
     if not statuses:

@@ -68,6 +68,7 @@ from hermes_trader.client.exchange import (
     entry_size_for_notional,
     get_hl_atr,
     get_hl_price,
+    get_coin_index,
     get_max_leverage,
     min_entry_notional_usd,
     place_hl_order,
@@ -1434,7 +1435,8 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
 
     # CA-02 (t_a2fe0a02): fail CLOSED — a fresh position with no exchange-side stop
     # is exactly the risk this executor exists to bound. Flatten it, same thread.
-    out["error"] = str(res.get("error") or "trigger_failed")
+    error_detail = res.get("error") if isinstance(res, dict) else res
+    out["error"] = str(error_detail or "trigger_failed")
     return _fail_closed(out["error"])
 
 
@@ -3534,7 +3536,20 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             else:
                 # The producer reconciles filled size to the requested size;
                 # this consumer must still require an explicit valid outcome.
-                tp_placed = _trigger_order_confirmed(tp_res, tp_size)
+                # The producer sends and validates the coin-precision size.
+                # Recompute that same requested size for a filled consumer
+                # result instead of comparing against an unrounded fraction.
+                requested_size = tp_size
+                if isinstance(tp_res, dict) and "total_sz" in tp_res:
+                    try:
+                        _, sz_dec, _ = get_coin_index(coin)
+                        requested_size = f"{tp_size:.{sz_dec}f}"
+                    except Exception:
+                        # A failed precision lookup must not turn into an
+                        # unconfirmed success: retain the raw size and let the
+                        # strict confirmation predicate fail closed.
+                        requested_size = tp_size
+                tp_placed = _trigger_order_confirmed(tp_res, requested_size)
                 if tp_placed:
                     logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
                                 f"at {tp_px_trig} ({_tp_mult}x ATR)")

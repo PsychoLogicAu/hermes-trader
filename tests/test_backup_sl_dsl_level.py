@@ -605,3 +605,23 @@ def test_backup_stop_rejects_unconfirmed_ok_and_accepts_confirmed_flat(monkeypat
     assert out["position_still_open"] is False
     assert out["error"] == "invalid_fill"
     assert cancels == ["BTC"]
+
+
+def test_backup_stop_handles_non_dict_trigger_results(monkeypatch):
+    for result, expected_error in ((None, "trigger_failed"), ("bad", "bad")):
+        close_calls = []
+        monkeypatch.setattr(ex, "place_hl_trigger_order", lambda *args: result)
+        monkeypatch.setattr(ex.time, "sleep", lambda _seconds: None)
+        monkeypatch.setattr(ex, "cancel_open_orders_for_coin", lambda coin: None)
+        out = ex.place_backup_stop(
+            coin="BTC", is_buy=False, size_in_coin=1.0, entry_px=100.0,
+            atr=2.0, sl_atr_mult=1.5, policy=_policy(), leverage=3,
+            entry_atr_pct=2.0,
+            close_fn=lambda coin, exit_reason="": close_calls.append(coin) or {
+                "ok": True, "noop": "confirmed_flat"},
+        )
+        assert out["sl_missing"] is True
+        assert out["flatten_attempted"] is True
+        assert out["auto_closed"] is True
+        assert out["error"] == expected_error
+        assert close_calls == ["BTC"]

@@ -68,6 +68,7 @@ def _open(monkeypatch, cfg_overrides=None, side="long", coin="BTC"):
 ])
 def test_tp_scaleout_requires_confirmed_trigger(monkeypatch, tp_res):
     ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "get_coin_index", lambda coin: ("BTC", 2, None))
     snapshots = []
     monkeypatch.setattr(ex, "record_open",
                         lambda **kw: snapshots.append(kw["config_snapshot"]))
@@ -86,6 +87,7 @@ def test_tp_scaleout_requires_confirmed_trigger(monkeypatch, tp_res):
 @pytest.mark.parametrize("outcome", ["resting", "fill"])
 def test_tp_scaleout_accepts_confirmed_outcome(monkeypatch, outcome):
     ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "get_coin_index", lambda coin: ("BTC", 2, None))
     snapshots = []
     monkeypatch.setattr(ex, "record_open",
                         lambda **kw: snapshots.append(kw["config_snapshot"]))
@@ -102,6 +104,39 @@ def test_tp_scaleout_accepts_confirmed_outcome(monkeypatch, outcome):
     res = ex.maybe_execute(_analysis())
     assert res.get("executed") is True, res
     assert snapshots and snapshots[0].get("tp_placed") is True
+
+
+def test_tp_scaleout_accepts_rounded_fill(monkeypatch):
+    ex, captured, _ = _exec_baseline(monkeypatch, {"tp_scale_fraction": 0.25})
+    monkeypatch.setattr(ex, "get_coin_index", lambda coin: ("BTC", 3, None))
+    monkeypatch.setattr(ex, "entry_size_for_notional",
+                        lambda coin, notional, px: 1.234)
+
+    def _place(is_buy, size, mid, coin):
+        captured["size"] = size
+        return {"ok": True, "order_id": "ENTRY",
+                "avg_px": mid, "total_sz": size}
+
+    monkeypatch.setattr(ex, "place_hl_order", _place)
+    tp_sizes = []
+
+    def _trig(is_buy, size, px, kind, coin=None):
+        if kind == "tp":
+            sent = float(f"{size:.3f}")
+            tp_sizes.append((size, sent))
+            return {"ok": True, "order_id": "TP",
+                    "avg_px": px, "total_sz": sent}
+        return {"ok": True, "resting": True, "order_id": "SL"}
+
+    monkeypatch.setattr(ex, "place_hl_trigger_order", _trig)
+    snapshots = []
+    monkeypatch.setattr(ex, "record_open",
+                        lambda **kw: snapshots.append(kw["config_snapshot"]))
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert snapshots and snapshots[0].get("tp_placed") is True
+    assert tp_sizes and tp_sizes[0][0] == pytest.approx(0.3085)
+    assert tp_sizes[0][1] == pytest.approx(0.308)
 
 
 # ── 1. absent key = byte-identical old behaviour ─────────────────────────────

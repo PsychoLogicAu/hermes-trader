@@ -504,6 +504,18 @@ def test_parse_order_result_rejects_error_locations():
         assert _trigger_order_confirmed(parsed, 1) is False
 
 
+@pytest.mark.parametrize("statuses", [None, False, 0, "", {}])
+def test_parse_order_result_rejects_non_list_statuses(statuses):
+    raw = {"status": "ok", "response": {"data": {"statuses": statuses}}}
+    parsed = _parse_order_result(raw, accept_resting=True)
+    assert parsed.get("error") == "invalid_order_statuses"
+
+
+def test_parse_order_result_allows_empty_status_list():
+    raw = {"status": "ok", "response": {"data": {"statuses": []}}}
+    assert _parse_order_result(raw, accept_resting=True) == {"ok": True}
+
+
 def test_parse_order_result_rejects_contradictory_raw_keys():
     fill = {"oid": "OID1", "avgPx": 100, "totalSz": 1}
     statuses = [{"filled": fill}]
