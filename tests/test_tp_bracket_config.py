@@ -30,6 +30,13 @@ import pytest
 from test_cleanup import _analysis, _exec_baseline  # repo convention (6 suites)
 
 
+@pytest.fixture(autouse=True)
+def _offline_regime_divergence(monkeypatch):
+    """Keep these bracket pins offline; divergence is display-only annotation."""
+    monkeypatch.setattr(
+        "hermes_trader.agents.market_regime.regime_divergence", lambda coin: {})
+
+
 def _with_tp_recorder(monkeypatch, executor, captured):
     """Replace the mocked trigger-order placer with one that records every level."""
     def _trig(is_buy, size, px, kind, coin=None):
@@ -269,3 +276,107 @@ def test_tiny_positive_atr_mult_fails_closed_before_entry(monkeypatch):
     assert "invalid_bracket_geometry" in res.get("reason", ""), res
     assert captured == {}
     assert leverage_calls == []
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0])
+def test_nonfinite_atr_fails_closed_before_entry(monkeypatch, bad):
+    ex, captured, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "get_hl_atr", lambda *a, **k: bad)
+    leverage_calls = []
+    monkeypatch.setattr(
+        ex, "set_leverage", lambda coin, leverage: leverage_calls.append((coin, leverage)))
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is False, res
+    assert "no_atr_no_stop" in res.get("reason", ""), res
+    assert captured == {}
+    assert leverage_calls == []
+
+
+@pytest.mark.parametrize("bad_avg", [float("nan"), float("inf"), 10 ** 400, "bad"])
+def test_malformed_fill_flattens_without_open_row(monkeypatch, bad_avg):
+    ex, captured, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "cancel_open_orders_for_coin", lambda coin: None)
+
+    def _place(is_buy, size, mid, coin):
+        captured["coin"] = coin
+        return {"ok": True, "avg_px": bad_avg, "total_sz": size}
+
+    monkeypatch.setattr(ex, "place_hl_order", _place)
+    snaps = []
+    monkeypatch.setattr(ex, "record_open", lambda **kw: snaps.append(kw))
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is False, res
+    assert "invalid_fill" in res.get("reason", ""), res
+    assert res.get("flatten", {}).get("ok") is True, res
+    assert snaps == []
+    assert captured.get("coin") == "BTC"
+
+
+@pytest.mark.parametrize("bad", [
+    True, None, "bad", float("nan"), float("inf"), float("-inf"),
+    -0.1, 1.1, 10 ** 400,
+])
+def test_invalid_tp_scale_fraction_fails_before_entry(monkeypatch, bad):
+    ex, captured, _ = _exec_baseline(monkeypatch, {"tp_scale_fraction": bad})
+    leverage_calls = []
+    monkeypatch.setattr(
+        ex, "set_leverage", lambda coin, leverage: leverage_calls.append((coin, leverage)))
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is False, res
+    assert "invalid_tp_scale_fraction" in res.get("reason", ""), res
+    assert captured == {}
+    assert leverage_calls == []
+
+
+def test_snapshot_records_actual_tp_placement(monkeypatch):
+    snaps = []
+    monkeypatch.setattr(
+        "hermes_trader.agents.executor.record_open",
+        lambda **kw: snaps.append(dict(kw.get("config_snapshot") or {})),
+    )
+    ex, captured, _ = _exec_baseline(
+        monkeypatch, {"tp_atr_mult": 2.0, "tp_scale_fraction": 0.25})
+    _with_tp_recorder(monkeypatch, ex, captured)
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert snaps and snaps[0]["tp_placed"] is True, snaps
+    assert snaps[0]["tp_scale_fraction"] == pytest.approx(0.25), snaps
+
+
+def test_snapshot_records_disabled_tp(monkeypatch):
+    snaps = []
+    monkeypatch.setattr(
+        "hermes_trader.agents.executor.record_open",
+        lambda **kw: snaps.append(dict(kw.get("config_snapshot") or {})),
+    )
+    ex, captured, _ = _exec_baseline(monkeypatch, {"tp_scale_fraction": 0.0})
+    _with_tp_recorder(monkeypatch, ex, captured)
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert snaps and snaps[0]["tp_placed"] is False, snaps
+    assert snaps[0]["tp_scale_fraction"] == 0.0, snaps
+    assert [t for t in captured.get("triggers", []) if t["kind"] == "tp"] == []
+
+
+def test_post_fill_tp_geometry_marks_snapshot_not_placed(monkeypatch):
+    snaps = []
+    monkeypatch.setattr(
+        "hermes_trader.agents.executor.record_open",
+        lambda **kw: snaps.append(dict(kw.get("config_snapshot") or {})),
+    )
+    ex, captured, _ = _exec_baseline(
+        monkeypatch, {"backup_sl_basis": "dsl", "tp_atr_mult": 1e-10})
+    _with_tp_recorder(monkeypatch, ex, captured)
+
+    def _place(is_buy, size, mid, coin):
+        captured["coin"] = coin
+        return {"ok": True, "avg_px": 1e12, "total_sz": size}
+
+    monkeypatch.setattr(ex, "place_hl_order", _place)
+    monkeypatch.setattr(ex, "place_backup_stop", lambda **kw: {
+        "ok": True, "sl_px": 95.0, "sl_pct": 5.0, "sl_basis": "dsl",
+    })
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert [t for t in captured.get("triggers", []) if t["kind"] == "tp"] == []
+    assert snaps and snaps[0]["tp_placed"] is False, snaps

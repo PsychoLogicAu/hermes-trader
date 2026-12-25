@@ -512,6 +512,20 @@ def _sl_atr_mult(config: Dict[str, Any]) -> float:
     return _atr_mult_setting(config, "sl_atr_mult", _DEFAULT_SL_ATR_MULT)
 
 
+def _tp_scale_fraction_setting(config: Dict[str, Any]) -> float:
+    """Validate TP scale-out fraction before any entry side effect."""
+    raw = config.get("tp_scale_fraction", 0.5)
+    if isinstance(raw, bool):
+        raise ValueError("tp_scale_fraction must be a finite number in [0, 1]")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid tp_scale_fraction: {raw!r}") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"tp_scale_fraction out of range: {raw!r}")
+    return value
+
+
 def bracket_price(entry_px: float, atr: float, mult: float, is_buy: bool, kind: str) -> float:
     """Return a strictly usable ATR bracket price or raise ValueError.
 
@@ -1024,7 +1038,9 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
                                sl_basis: str | None = None,
                                sl_stop_pct: float | None = None,
                                llm_confidence: float | None = None,
-                               seat_confidence: float | None = None) -> Dict[str, Any]:
+                               seat_confidence: float | None = None,
+                               tp_scale_fraction: float | None = None,
+                               tp_placed: bool | None = None) -> Dict[str, Any]:
     """Build the OPEN-row config snapshot for the append-only ledger.
 
     Cooldown windows are read FRESH from .agent-config.json (not a cached
@@ -1065,6 +1081,10 @@ def build_open_config_snapshot(regime: str, exit_policy_label: str,
         "cooldown_min": _live.get("cooldown_min"),
         "loss_cooldown_min": _live.get("loss_cooldown_min"),
     }
+    if tp_scale_fraction is not None:
+        snap["tp_scale_fraction"] = float(tp_scale_fraction)
+    if tp_placed is not None:
+        snap["tp_placed"] = bool(tp_placed)
     if lane:
         snap["lane"] = str(lane)
     if path:
@@ -1235,7 +1255,7 @@ def _liq_bound_leverage(config: Dict[str, Any], leverage: int, atr_frac: float,
 def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px: float,
                       atr: float, sl_atr_mult: float, policy: ExitPolicy, leverage: int,
                       entry_atr_pct: float, basis: str | None = "dsl_stop",
-                      close_fn=None) -> Dict[str, Any]:
+                      close_fn=None, before_fail_closed=None) -> Dict[str, Any]:
     """Place the ONLY exchange-side stop for a fresh entry — fail CLOSED on failure.
 
     Two board cards land in this one function (t_fd8e13ed CA-12, t_a2fe0a02 CA-02).
@@ -1296,6 +1316,12 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
         out["sl_missing"] = True
         out["error"] = reason
         out["flatten_attempted"] = True
+        if before_fail_closed is not None:
+            try:
+                before_fail_closed()
+            except Exception as exc:
+                logger.error(f"[executor] {coin}: OPEN-row write before fail-closed "
+                             f"flatten failed: {exc}")
         flatten = close_fn or close_position_market
         close_res = flatten(coin, exit_reason="backup_sl_unplaced_fail_closed") or {}
         if not close_res.get("ok"):
@@ -1360,6 +1386,92 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
     # is exactly the risk this executor exists to bound. Flatten it, same thread.
     out["error"] = str(res.get("error") or "trigger_failed")
     return _fail_closed(out["error"])
+
+
+def flatten_exchange_position(coin: str) -> Dict[str, Any]:
+    """Best-effort reduce-only flatten with exchange confirmation.
+
+    This helper deliberately does NOT write ledger rows or deregister DSL trackers.
+    Callers use it before booking an OPEN row, or for a manual operator order.
+    Two attempts are made; a flat book is confirmed with a fresh account read before
+    open orders are cancelled. A failed/unconfirmed read is never treated as flat.
+    """
+    user = resolve_user_address()
+    if not user:
+        return {"ok": False, "coin": coin, "error": "no_user_address"}
+
+    last_error = "flatten_not_confirmed"
+    for attempt in range(2):
+        try:
+            state = fetch_account_state(user, include_hip3=True) or {}
+            pos = next(
+                (p for p in state.get("asset_positions", [])
+                 if p.get("position", {}).get("coin") == coin),
+                None,
+            )
+            if not pos:
+                try:
+                    equity = float(state.get("equity") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    equity = 0.0
+                if equity > 0:
+                    cancel_open_orders_for_coin(coin)
+                    return {"ok": True, "coin": coin, "noop": "already_flat"}
+                last_error = "account_read_unconfirmed"
+                continue
+
+            try:
+                szi = float(pos["position"].get("szi", "0") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                return {"ok": False, "coin": coin, "error": f"bad_szi: {exc}"}
+            if not math.isfinite(szi):
+                return {"ok": False, "coin": coin, "error": "non_finite_szi"}
+            if szi == 0:
+                cancel_open_orders_for_coin(coin)
+                return {"ok": True, "coin": coin, "noop": "already_flat"}
+
+            mid_price = get_hl_price(coin)
+            if not math.isfinite(mid_price) or mid_price <= 0:
+                return {"ok": False, "coin": coin,
+                        "error": f"invalid_price_for_{coin}"}
+            res = place_hl_order(
+                is_buy=szi < 0, size=abs(szi), mid_price=mid_price,
+                coin=coin, reduce_only=True,
+            )
+            last_error = str(res.get("error") or "flatten_not_confirmed")
+
+            post = fetch_account_state(user, include_hip3=True) or {}
+            post_pos = next(
+                (p for p in post.get("asset_positions", [])
+                 if p.get("position", {}).get("coin") == coin),
+                None,
+            )
+            if not post_pos:
+                try:
+                    post_equity = float(post.get("equity") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    post_equity = 0.0
+                if post_equity > 0:
+                    cancel_open_orders_for_coin(coin)
+                    return {"ok": True, "coin": coin, "noop": "confirmed_flat"}
+                last_error = "post_close_account_read_unconfirmed"
+                continue
+            try:
+                post_szi = float(post_pos["position"].get("szi", "0") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                last_error = f"bad_post_close_szi: {exc}"
+                continue
+            if math.isfinite(post_szi) and post_szi == 0:
+                cancel_open_orders_for_coin(coin)
+                return {"ok": True, "coin": coin, "noop": "confirmed_flat"}
+            last_error = "position_still_open"
+        except Exception as exc:
+            last_error = str(exc)
+        if attempt == 0:
+            time.sleep(2)
+
+    return {"ok": False, "coin": coin, "error": last_error,
+            "position_still_open": True}
 
 
 @_serialized
@@ -3021,11 +3133,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
 
     position_notional = trade_notional
 
-    if atr <= 0:
+    if not math.isfinite(atr) or atr <= 0:
         atr = get_hl_atr("4h", 14, coin)
-        if atr <= 0:
+        if not math.isfinite(atr) or atr <= 0:
             atr = get_hl_atr("4h", 14, coin)
-        if atr <= 0:
+        if not math.isfinite(atr) or atr <= 0:
             return {
                 "executed": False, "mode": mode, "analysis_id": analysis["id"],
                 "reason": f"no_atr_no_stop ({coin}: insufficient candle history to size a stop)",
@@ -3038,11 +3150,21 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # Reject bracket geometry that would collapse onto the entry before any
     # exchange side effect. The backup SL uses the DSL basis in some regimes;
     # only validate its ATR price when that basis is actually selected.
+    try:
+        _tp_scale_fraction = _tp_scale_fraction_setting(config)
+    except ValueError as exc:
+        logger.warning(f"[executor] {coin}: refusing entry — {exc}")
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"],
+            "reason": f"invalid_tp_scale_fraction ({exc})",
+        }
+
     if atr > 0:
         try:
             if _sl_basis_eff == "atr":
                 bracket_price(mid_price, atr, _sl_mult_plan, is_buy, "sl")
-            if 0.0 < float(config.get("tp_scale_fraction", 0.5)) <= 1.0:
+            if 0.0 < _tp_scale_fraction <= 1.0:
                 bracket_price(mid_price, atr, _tp_mult, is_buy, "tp")
         except (TypeError, ValueError) as exc:
             logger.warning(f"[executor] {coin}: refusing entry — "
@@ -3064,14 +3186,29 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         }
 
     arrival_mid = float(mid_price or 0)
+    fill_error = None
     try:
         filled_px = float(order_res.get("avg_px") or 0)
-    except (TypeError, ValueError):
-        filled_px = 0.0
-    try:
         filled_size = float(order_res.get("total_sz") or 0)
-    except (TypeError, ValueError):
-        filled_size = 0.0
+    except (TypeError, ValueError, OverflowError) as exc:
+        fill_error = str(exc)
+        filled_px = filled_size = 0.0
+    if (fill_error is not None or not math.isfinite(filled_px)
+            or not math.isfinite(filled_size) or filled_px < 0 or filled_size < 0):
+        # A malformed/non-finite fill is not a no-fill IOC. The exchange may have
+        # filled, so fail closed with a confirmed reduce-only flatten instead of
+        # booking an OPEN row or leaving a live entry without stops/DSL.
+        logger.critical(f"[executor] {coin}: malformed fill details "
+                        f"({fill_error or 'non-finite/negative fill'}); flattening")
+        flatten = flatten_exchange_position(coin)
+        return {
+            "executed": False, "mode": mode, "analysis_id": analysis["id"],
+            "reason": f"invalid_fill ({fill_error or 'non-finite/negative fill'}); "
+                      f"flatten ok={flatten.get('ok')}",
+            "gate_results": gate_output["results"],
+            "flatten": flatten,
+            "position_still_open": not flatten.get("ok"),
+        }
     # ok-without-fill-detail means the IOC matched nothing (no avgPx in the
     # filled status). Refuse rather than book: an OPEN row + DSL tracker for a
     # position the exchange never held is the same defect class as the
@@ -3179,37 +3316,40 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         "order_id": order_res.get("order_id"),
         "executed_at": _entry_ts,
     })
-    # Append-only ledger (separate from operational memory)
-    try:
-        _sl_mult = _sl_mult_plan   # resolved once above; never raises here (t_c7f30f96)
-        record_open(
-            coin=coin,
-            side=trade_side,
-            entry_px=entry_px,
-            notional_usd=round(position_notional, 4),
-            order_id=order_res.get("order_id"),
-            leverage=leverage,
-            analysis_id=analysis.get("id"),
-            perception_id=analysis.get("perception_id"),
-            config_snapshot=build_open_config_snapshot(
-                _regime, _ex_label, _sl_mult, _tp_mult,
-                lane=str(analysis.get("_lane_tag") or "") or None,
-                path=open_path_markers(analysis),
-                # Seat confidence for the Telegram OPENED line (t_6ebe591f):
-                # llm_confidence is the value the gates read; seat_confidence
-                # is the raw verdict confidence, only present (and only written
-                # when different) after a structural PASS->LONG floor upgrade.
-                llm_confidence=analysis.get("confidence"),
-                seat_confidence=analysis.get("_seat_confidence"),
-                # CA-12 (t_fd8e13ed): the stop width we are about to ask the exchange to
-                # hold, in spot % — produced by backup_sl_planned_pct(), i.e. the SAME
-                # decision function place_backup_stop() uses below (review F3), so the
-                # ledger row and the real trigger cannot disagree.
-                sl_basis=_sl_basis_plan,
-                sl_stop_pct=_sl_pct_plan),
-        )
-    except Exception as _le:
-        logger.debug(f"[executor] ledger record_open failed (non-fatal): {_le}")
+
+    # Defer the OPEN-row write until TP is placed. On the backup-SL fail-closed
+    # path, `before_fail_closed` calls this with tp_placed=False so the CLOSE
+    # booking still has its OPEN row; normal entries record the ACTUAL TP result.
+    open_recorded = {"value": False}
+
+    def _write_open(tp_placed_value):
+        if open_recorded["value"]:
+            return
+        try:
+            _sl_mult = _sl_mult_plan   # resolved once above; never raises here
+            record_open(
+                coin=coin,
+                side=trade_side,
+                entry_px=entry_px,
+                notional_usd=round(position_notional, 4),
+                order_id=order_res.get("order_id"),
+                leverage=leverage,
+                analysis_id=analysis.get("id"),
+                perception_id=analysis.get("perception_id"),
+                config_snapshot=build_open_config_snapshot(
+                    _regime, _ex_label, _sl_mult, _tp_mult,
+                    lane=str(analysis.get("_lane_tag") or "") or None,
+                    path=open_path_markers(analysis),
+                    llm_confidence=analysis.get("confidence"),
+                    seat_confidence=analysis.get("_seat_confidence"),
+                    sl_basis=_sl_basis_plan,
+                    sl_stop_pct=_sl_pct_plan,
+                    tp_scale_fraction=_tp_scale_fraction,
+                    tp_placed=tp_placed_value),
+            )
+        except Exception as _le:
+            logger.debug(f"[executor] ledger record_open failed (non-fatal): {_le}")
+        open_recorded["value"] = True
 
     # Entry-context snapshot for the forward signal backtest: record WHEN we opened
     # and WHAT the free signals said at entry (cache-only — no network on the hot
@@ -3288,7 +3428,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         sl_info = place_backup_stop(
             coin=coin, is_buy=is_buy, size_in_coin=size_in_coin, entry_px=entry_px,
             atr=atr, sl_atr_mult=sl_atr_mult, policy=policy, leverage=leverage,
-            entry_atr_pct=entry_atr_pct, basis=_sl_basis_eff)
+            entry_atr_pct=entry_atr_pct, basis=_sl_basis_eff,
+            before_fail_closed=lambda: _write_open(False))
         if sl_info.get("ok"):
             logger.info(f"[executor] Placed backup SL at {sl_info['sl_px']} "
                         f"({sl_info['sl_basis']} {float(sl_info['sl_pct']):.2f}% spot, {leverage}x)")
@@ -3323,30 +3464,32 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             # protection while telling the operator the entry had been flattened.
             sl_missing = True
 
-    # Take-profit scale-out — the OFFENSIVE complement to the backup SL. Banks a
-    # fraction of the position SERVER-SIDE at the TP target so a winner is
-    # CAPTURED at target (instantly, between 60s DSL checks) instead of running
-    # to a peak and round-tripping back into the trailing stop — the documented
-    # "we had it all and gave it back" leak. The remainder rides the DSL trail,
-    # so we lock realized profit AND keep upside. Disable with tp_scale_fraction<=0.
-    tp_scale_fraction = float(config.get("tp_scale_fraction", 0.5))
+    # Take-profit scale-out — after backup SL, so a confirmed fail-closed flatten
+    # returns before any TP is placed. The OPEN row is written afterward with the
+    # ACTUAL TP result (or False when TP is disabled/skipped/unconfirmed).
+    tp_scale_fraction = _tp_scale_fraction
+    tp_placed = False
     if atr > 0 and size_in_coin > 0 and 0 < tp_scale_fraction <= 1.0:
         try:
             tp_px_trig = bracket_price(entry_px, atr, _tp_mult, is_buy, "tp")
         except ValueError as exc:
-            # The pre-order mid-price guard normally catches this. If the actual
-            # fill changes the geometry, never rest an immediate-fill TP; the
-            # backup SL and DSL loop remain armed.
             logger.critical(f"[executor] {coin}: TP bracket unusable at fill "
                             f"{entry_px} ({exc}); skipping TP, SL/DSL remain armed")
         else:
             tp_size = size_in_coin * tp_scale_fraction
-            tp_res = place_hl_trigger_order(is_buy, tp_size, tp_px_trig, "tp", coin)
-            if tp_res.get("ok"):
-                logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
-                            f"at {tp_px_trig} ({_tp_mult}x ATR)")
+            try:
+                tp_res = place_hl_trigger_order(is_buy, tp_size, tp_px_trig, "tp", coin)
+            except Exception as exc:
+                logger.critical(f"[executor] {coin}: TP scale-out raised: {exc}; not placed")
             else:
-                logger.error(f"[executor] TP scale-out FAILED for {coin}: {tp_res.get('error')}")
+                tp_placed = bool(tp_res.get("ok"))
+                if tp_placed:
+                    logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
+                                f"at {tp_px_trig} ({_tp_mult}x ATR)")
+                else:
+                    logger.error(f"[executor] TP scale-out FAILED for {coin}: "
+                                 f"{tp_res.get('error')}")
+    _write_open(tp_placed)
 
     # Ledger/memory stop level = what we ACTUALLY rested on the exchange (CA-12), so
     # the ledger can be audited against the real trigger. If nothing was rested (the

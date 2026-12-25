@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -146,12 +147,25 @@ def load_band_params_for_open_row(cfg: dict, coin: str, op: dict) -> dict:
     the legacy SL knob still falls back to the current config value.
     """
     params = load_band_params(cfg, coin)
+    params["tp_scale_fraction"] = TP_SCALE_FRACTION
+    params["tp_placed"] = True
     snapshot = op.get("config_snapshot") or {}
     if isinstance(snapshot, dict):
         params["sl_atr_mult"] = resolve_atr_mult(
             snapshot, "sl_atr_mult", params["sl_atr_mult"])
         params["tp_atr_mult"] = resolve_atr_mult(
             snapshot, "tp_atr_mult", TP_ATR_MULT)
+        try:
+            fraction = float(snapshot.get("tp_scale_fraction", TP_SCALE_FRACTION))
+        except (TypeError, ValueError, OverflowError):
+            fraction = TP_SCALE_FRACTION
+        if not math.isfinite(fraction) or not 0.0 <= fraction <= 1.0:
+            fraction = TP_SCALE_FRACTION
+        params["tp_scale_fraction"] = fraction
+        raw_placed = snapshot.get("tp_placed")
+        params["tp_placed"] = (
+            raw_placed is True if raw_placed is not None else fraction > 0.0
+        )
     else:
         params["tp_atr_mult"] = TP_ATR_MULT
     return params
@@ -361,7 +375,7 @@ def plot_trade(coin: str, side: str, op: dict, cl: dict | None,
     if tp_px:
         ax.axhline(tp_px, color=TP_COLOR, linewidth=0.9, linestyle="--",
                    xmin=e_x / max(len(xs) - 1, 1), zorder=4)
-        ax.text(_lbl_x, tp_px, f" TP {TP_SCALE_FRACTION:.0%}@{bp['tp_atr_mult']:g}×ATR4h @{tp_px:.6g} ",
+        ax.text(_lbl_x, tp_px, f" TP {bp.get('tp_scale_fraction', TP_SCALE_FRACTION):.0%}@{bp['tp_atr_mult']:g}×ATR4h @{tp_px:.6g} ",
                 color=TP_COLOR, fontsize=7, va=tp_va, ha="left",
                 bbox=dict(boxstyle="round,pad=0.15", facecolor="#1b2129",
                           edgecolor=TP_COLOR))
@@ -455,7 +469,12 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
         atr4 = 0.0
     sign = 1 if side == "long" else -1
     sl_px = (float(op["entry_px"]) - sign * bp["sl_atr_mult"] * atr4) if atr4 > 0 else None
-    tp_px = (float(op["entry_px"]) + sign * bp["tp_atr_mult"] * atr4) if atr4 > 0 else None
+    tp_px = (
+        float(op["entry_px"]) + sign * bp["tp_atr_mult"] * atr4
+        if atr4 > 0 and bp.get("tp_placed", True)
+        and bp.get("tp_scale_fraction", TP_SCALE_FRACTION) > 0
+        else None
+    )
 
     e_dt = datetime.fromtimestamp(entry_ms / 1000.0, tz=timezone.utc)
     name = f"{coin}_{e_dt:%Y%m%d_%H%M}_{side}.png"
@@ -464,7 +483,8 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
     plot_trade(coin, side, op, cl, candles, interval, bp, state, sl_px, tp_px, atr4, path)
     print(f"[{coin}] band verdict @ entry: {state.get('reason')}")
     if atr4 > 0:
-        print(f"[{coin}] ATR4h @{entry_dt(e_dt)} {atr4:.6g} — SL {sl_px:.6g}, TP {tp_px:.6g}")
+        tp_text = f"{tp_px:.6g}" if tp_px is not None else "none"
+        print(f"[{coin}] ATR4h @{entry_dt(e_dt)} {atr4:.6g} — SL {sl_px:.6g}, TP {tp_text}")
     print(f"[{coin}] chart: {path}")
     return path
 

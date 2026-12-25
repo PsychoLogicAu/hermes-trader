@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from contextlib import asynccontextmanager
@@ -48,7 +49,9 @@ from hermes_trader.agents.config_store import (  # noqa: E402
     canonicalize_neutral_keys, config_jsonable, read_agent_config,
     validate_atr_mult, write_agent_config,
 )
-from hermes_trader.agents.executor import maybe_execute, validate_bracket_geometry  # noqa: E402
+from hermes_trader.agents.executor import (  # noqa: E402
+    flatten_exchange_position, maybe_execute, validate_bracket_geometry,
+)
 from hermes_trader.agents.memory import memory                        # noqa: E402
 from hermes_trader.agents.perception import scan_once                 # noqa: E402
 from hermes_trader.agents.research import research                    # noqa: E402
@@ -524,11 +527,12 @@ async def place_order(request: Request):
             raise HTTPException(400, f"invalid price for {coin}")
 
         atr = get_hl_atr("4h", 14, coin)
-        if atr > 0:
-            try:
-                validate_bracket_geometry(mid_price, atr, sl_mult, tp_mult, is_buy)
-            except ValueError as exc:
-                raise HTTPException(400, f"invalid bracket geometry: {exc}")
+        if not math.isfinite(atr) or atr <= 0:
+            raise HTTPException(400, f"invalid ATR for {coin}")
+        try:
+            validate_bracket_geometry(mid_price, atr, sl_mult, tp_mult, is_buy)
+        except ValueError as exc:
+            raise HTTPException(400, f"invalid bracket geometry: {exc}")
 
         set_leverage(coin, leverage)
 
@@ -553,14 +557,29 @@ async def place_order(request: Request):
         if not result.get("ok"):
             raise HTTPException(400, f"order failed: {result.get('error')}")
 
+        fill_error = None
         try:
             fill_px = float(result.get("avg_px") or 0.0)
-        except (TypeError, ValueError):
-            fill_px = 0.0
-        try:
             fill_sz = float(result.get("total_sz") or 0.0)
-        except (TypeError, ValueError):
-            fill_sz = 0.0
+        except (TypeError, ValueError, OverflowError) as exc:
+            fill_error = str(exc)
+            fill_px = fill_sz = 0.0
+        if (fill_error is not None or not math.isfinite(fill_px)
+                or not math.isfinite(fill_sz) or fill_px < 0 or fill_sz < 0):
+            flatten = flatten_exchange_position(coin)
+            await _append_session_log({
+                "event": "place_order_invalid_fill",
+                "coin": coin,
+                "ok": flatten.get("ok"),
+                "error": fill_error or "non-finite/negative fill detail",
+            })
+            logger.critical(f"[server] {coin}: malformed fill details; "
+                            f"flatten ok={flatten.get('ok')}")
+            raise HTTPException(
+                409 if flatten.get("ok") else 500,
+                f"invalid fill details: {fill_error or 'non-finite/negative fill'}; "
+                f"flatten ok={flatten.get('ok')}",
+            )
         entry_px = fill_px if fill_px > 0 else mid_price
         if fill_sz > 0:
             size_in_coin = fill_sz
@@ -575,13 +594,7 @@ async def place_order(request: Request):
                 # The pre-order guard uses mid_price; if the actual fill changes
                 # the geometry, fail closed with a reduce-only flatten instead of
                 # resting an immediate-fill or unprotected bracket.
-                flatten = place_hl_order(
-                    is_buy=not is_buy,
-                    size=abs(size_in_coin),
-                    mid_price=get_hl_price(coin),
-                    coin=coin,
-                    reduce_only=True,
-                )
+                flatten = flatten_exchange_position(coin)
                 await _append_session_log({
                     "event": "place_order_flattened_invalid_bracket",
                     "coin": coin,
@@ -591,7 +604,9 @@ async def place_order(request: Request):
                 logger.critical(f"[server] {coin}: invalid bracket geometry after fill; "
                                 f"flatten ok={flatten.get('ok')} ({exc})")
                 raise HTTPException(
-                    409, f"invalid bracket geometry after fill: {exc}; flatten ok={flatten.get('ok')}"
+                    409 if flatten.get("ok") else 500,
+                    f"invalid bracket geometry after fill: {exc}; "
+                    f"flatten ok={flatten.get('ok')}",
                 )
 
             sl = place_hl_trigger_order(is_buy, size_in_coin, sl_px, "sl", coin)

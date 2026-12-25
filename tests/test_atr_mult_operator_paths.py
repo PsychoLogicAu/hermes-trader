@@ -8,7 +8,12 @@ temporary config file, never the live config or a live order.
 import ast
 import asyncio
 import json
+import math
+import os
 import pathlib
+import time
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Dict
 
 import pytest
@@ -63,6 +68,45 @@ def config_file(tmp_path, monkeypatch):
     return path
 
 
+@pytest.mark.parametrize("bad_atr", [float("nan"), float("inf"), float("-inf"), 0.0, -1.0])
+def test_place_order_rejects_invalid_atr_before_entry(config_file, monkeypatch, bad_atr):
+    calls = _stub_exchange(monkeypatch)
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+    monkeypatch.setattr(exchange, "get_hl_atr", lambda *args: bad_atr)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 400
+    assert calls["leverage"] == []
+    assert calls["orders"] == []
+    assert calls["triggers"] == []
+
+
+@pytest.mark.parametrize("bad_avg", [float("nan"), float("inf"), 10 ** 400, "bad"])
+def test_place_order_flattens_on_malformed_fill(config_file, monkeypatch, bad_avg):
+    config_file.write_text(json.dumps({"sl_atr_mult": 1.5, "tp_atr_mult": 2.0}))
+    calls = _stub_exchange(monkeypatch)
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    def malformed_place(is_buy, size, mid_price, coin, **kwargs):
+        calls["orders"].append((is_buy, size, mid_price, coin))
+        calls["order_kwargs"].append(kwargs)
+        return {"ok": True, "avg_px": bad_avg, "total_sz": size}
+
+    monkeypatch.setattr(exchange, "place_hl_order", malformed_place)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 409
+    assert len(calls["orders"]) == 2
+    assert calls["order_kwargs"][1].get("reduce_only") is True
+    assert calls["triggers"] == []
+
+
 def _stub_exchange(monkeypatch):
     from hermes_trader.client import exchange
 
@@ -87,6 +131,22 @@ def _stub_exchange(monkeypatch):
 
     monkeypatch.setattr(exchange, "place_hl_order", place_hl_order)
     monkeypatch.setattr(exchange, "place_hl_trigger_order", place_hl_trigger_order)
+
+    from hermes_trader.agents import executor
+    monkeypatch.setattr(executor, "place_hl_order", place_hl_order)
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    monkeypatch.setattr(executor, "cancel_open_orders_for_coin", lambda coin: None)
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xMASTER")
+
+    def fetch_state(user, **kwargs):
+        if len(calls["orders"]) >= 2:
+            return {"equity": 1000.0, "asset_positions": []}
+        return {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}],
+        }
+
+    monkeypatch.setattr(executor, "fetch_account_state", fetch_state)
     return calls
 
 
@@ -278,6 +338,8 @@ def _chart_open_row_params(cfg, op):
         "load_band_params": load_params,
         "resolve_atr_mult": config_store.resolve_atr_mult,
         "TP_ATR_MULT": 1.0,
+        "TP_SCALE_FRACTION": 0.5,
+        "math": math,
     })
     return helper(cfg, "BTC", op)
 
@@ -299,3 +361,63 @@ def test_chart_legacy_open_row_uses_old_tp_default():
     )
     assert params["sl_atr_mult"] == 2.0
     assert params["tp_atr_mult"] == 1.0
+
+
+@pytest.mark.parametrize("snapshot,expected_sl,expected_tp,expected_fraction", [
+    ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
+      "tp_scale_fraction": 0.25, "tp_placed": True}, 96.0, 106.0, 0.25),
+    ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
+      "tp_scale_fraction": 0.0, "tp_placed": False}, 96.0, None, 0.0),
+    (None, 98.0, 102.0, 0.5),
+])
+def test_render_one_uses_open_row_tp_presence(
+        tmp_path, snapshot, expected_sl, expected_tp, expected_fraction):
+    load_params = _function_from_script(BAND_CHART, "load_band_params", {
+        "TP_ATR_MULT": 1.0,
+        "resolve_atr_mult": config_store.resolve_atr_mult,
+    })
+    open_params = _function_from_script(BAND_CHART, "load_band_params_for_open_row", {
+        "load_band_params": load_params,
+        "resolve_atr_mult": config_store.resolve_atr_mult,
+        "TP_ATR_MULT": 1.0,
+        "TP_SCALE_FRACTION": 0.5,
+        "math": math,
+    })
+    entry_ms = 1_000_000
+    op = {"ts": entry_ms, "side": "long", "entry_px": 100.0}
+    if snapshot is not None:
+        op["config_snapshot"] = snapshot
+    cfg = {"sl_atr_mult": 1.0, "tp_atr_mult": 1.0}
+    captured = {}
+
+    def fake_fetch(coin, interval, start_ms, end_ms):
+        if interval == "4h":
+            return [SimpleNamespace(t=entry_ms)]
+        return [SimpleNamespace(t=entry_ms - i * 1000) for i in range(40)]
+
+    def fake_plot(*args):
+        captured["bp"] = args[6]
+        captured["sl_px"] = args[8]
+        captured["tp_px"] = args[9]
+
+    render = _function_from_script(BAND_CHART, "render_one", {
+        "locate_trade": lambda rows, coin, at: (op, None),
+        "datetime": datetime,
+        "timezone": timezone,
+        "load_band_params_for_open_row": open_params,
+        "load_band_params": load_params,
+        "TP_SCALE_FRACTION": 0.5,
+        "WIN_MS": {"1h": 3_600_000, "4h": 14_400_000},
+        "time": time,
+        "fetch_range": fake_fetch,
+        "band_snapback": lambda *a, **k: {"reason": "ok", "fired": False},
+        "atr4h_at_entry": lambda a, i: 2.0,
+        "plot_trade": fake_plot,
+        "os": os,
+        "entry_dt": lambda dt: "00:00Z",
+    })
+    at = datetime.fromtimestamp(entry_ms / 1000.0, tz=timezone.utc)
+    render([], cfg, "BTC", at, str(tmp_path))
+    assert captured["sl_px"] == expected_sl
+    assert captured["tp_px"] == expected_tp
+    assert captured["bp"]["tp_scale_fraction"] == expected_fraction
