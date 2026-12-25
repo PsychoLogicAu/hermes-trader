@@ -405,6 +405,24 @@ def test_real_trigger_order_rejects_mixed_or_malformed_fill_statuses(monkeypatch
     assert result["ok"] is False
 
 
+@pytest.mark.parametrize("status", [
+    {"resting": {"oid": "OID2"}, "filled": {}},
+    {"resting": {"oid": "OID2"}, "filled": None},
+    {"resting": {"oid": "OID2"}, "filled": False},
+    {"resting": {"oid": "OID2", "avgPx": 100, "totalSz": 1}},
+])
+def test_real_trigger_order_rejects_contradictory_resting_status(monkeypatch, status):
+    class FakeExchange:
+        def order(self, *args, **kwargs):
+            return {"status": "ok", "response": {"data": {"statuses": [status]}}}
+
+    monkeypatch.setattr(exchange, "PRIVATE_KEY_HEX", "synthetic-probe")
+    monkeypatch.setattr(exchange, "_make_exchange", lambda: FakeExchange())
+    monkeypatch.setattr(exchange, "get_coin_index", lambda coin: ("BTC", 2, None))
+    result = exchange.place_hl_trigger_order(False, 1.0, 95.0, "sl", "BTC")
+    assert result["ok"] is False
+
+
 def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
     assert _trigger_order_confirmed({"ok": True}) is False
     assert _trigger_order_confirmed(
@@ -421,11 +439,20 @@ def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
         {"ok": True, "resting": True, "order_id": "7",
          "avg_px": 100, "total_sz": 1}, 1) is False
     assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "OID2",
+         "filled": {"oid": "OID1", "avgPx": 100, "totalSz": 1}}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "7", "error": ""}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "7", "error": False}) is False
+    assert _trigger_order_confirmed(
         {"ok": True, "resting": True, "order_id": "7"}) is True
     assert _trigger_order_confirmed(
-        {"ok": True, "avg_px": 100, "total_sz": 1}, 1) is True
+        {"ok": True, "avg_px": 100, "total_sz": 1}, 1) is False
     assert _trigger_order_confirmed(
-        {"ok": True, "avg_px": 100, "total_sz": 2}, 1) is False
+        {"ok": True, "order_id": "OID1", "avg_px": 100, "total_sz": 1}, 1) is True
+    assert _trigger_order_confirmed(
+        {"ok": True, "order_id": "OID1", "avg_px": 100, "total_sz": 2}, 1) is False
 
 
 def test_parse_order_result_rejects_error_locations():
@@ -442,6 +469,39 @@ def test_parse_order_result_rejects_error_locations():
         ]}}},
         {"status": "ok", "response": {"data": {"statuses": [
             {"resting": {"oid": 7, "error": "bad"}},
+        ]}}},
+    ]
+    for marker in ("", False, 0):
+        cases.extend([
+            {"status": "ok", "error": marker,
+             "response": {"data": {"statuses": [{"filled": fill}]}}},
+            {"status": "ok",
+             "response": {"error": marker, "data": {"statuses": [{"filled": fill}]}}},
+            {"status": "ok",
+             "response": {"data": {"error": marker, "statuses": [{"filled": fill}]}}},
+            {"status": "ok", "response": {"data": {"statuses": [
+                {"filled": {**fill, "error": marker}},
+            ]}}},
+            {"status": "ok", "response": {"data": {"statuses": [
+                {"resting": {"oid": 7, "error": marker}},
+            ]}}},
+        ])
+    for raw in cases:
+        parsed = _parse_order_result(raw, accept_resting=True)
+        assert parsed.get("error"), parsed
+        assert _trigger_order_confirmed(parsed, 1) is False
+
+
+def test_parse_order_result_rejects_contradictory_raw_keys():
+    fill = {"oid": "OID1", "avgPx": 100, "totalSz": 1}
+    statuses = [{"filled": fill}]
+    cases = [
+        {"status": "ok", "filled": fill,
+         "response": {"data": {"statuses": statuses}}},
+        {"status": "ok", "response": {"resting": {}, "data": {"statuses": statuses}}},
+        {"status": "ok", "response": {"data": {"filled": fill, "statuses": statuses}}},
+        {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {**fill, "avg_px": 99, "total_sz": 2}},
         ]}}},
     ]
     for raw in cases:

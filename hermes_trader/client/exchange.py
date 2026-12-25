@@ -462,6 +462,16 @@ def _round_price_for_hl(price: float, sz_decimals: int, is_perp: bool = True,
     return f"{rounded:.0f}"
 
 
+def _has_error_marker(value: Any) -> bool:
+    """Return whether a mapping carries an actual error marker.
+
+    ``error: None`` is the SDK's explicit no-error shape. Any other present
+    value, including an empty string or False, is malformed and must not be
+    treated as a successful confirmation.
+    """
+    return isinstance(value, dict) and "error" in value and value["error"] is not None
+
+
 def _normalize_order_id(value: Any) -> str | None:
     """Return a safe SDK order id, or None for malformed/ambiguous values."""
     if value is None or isinstance(value, bool):
@@ -485,14 +495,18 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     """
     if not (isinstance(result, dict) and result.get("status") == "ok"):
         return {"ok": False, "error": str(result)}
-    if result.get("error"):
+    if _has_error_marker(result) or any(key in result for key in ("filled", "resting")):
         return {"ok": True, "error": "invalid_order_response"}
 
     response = result.get("response") or {}
     data = response.get("data") if isinstance(response, dict) else {}
-    if isinstance(response, dict) and response.get("error"):
+    if (_has_error_marker(response)
+            or (isinstance(response, dict)
+                and any(key in response for key in ("filled", "resting")))):
         return {"ok": True, "error": "invalid_order_response"}
-    if isinstance(data, dict) and data.get("error"):
+    if (_has_error_marker(data)
+            or (isinstance(data, dict)
+                and any(key in data for key in ("filled", "resting")))):
         return {"ok": True, "error": "invalid_order_response"}
     if data is not None and not isinstance(data, dict):
         return {"ok": True, "error": "invalid_order_response"}
@@ -505,7 +519,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     filled = [status for status in statuses
               if isinstance(status, dict) and status.get("filled")]
     errors = [status for status in statuses
-              if isinstance(status, dict) and status.get("error")]
+              if isinstance(status, dict) and _has_error_marker(status)]
     if errors:
         # Errors must be inspected before the resting fast path: a resting
         # status with an SDK error is not a confirmed bracket.
@@ -515,12 +529,13 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
 
     if accept_resting and all(
             isinstance(status, dict) and status.get("resting")
-            and not status.get("filled") for status in statuses):
+            and "filled" not in status for status in statuses):
         order_ids = []
         for status in statuses:
             resting = status.get("resting")
             if (not isinstance(resting, dict) or "oid" not in resting
-                    or resting.get("error") or "filled" in resting):
+                    or _has_error_marker(resting) or "filled" in resting
+                    or any(key in resting for key in ("avgPx", "totalSz", "avg_px", "total_sz"))):
                 return {"ok": True, "error": "invalid_resting_order"}
             order_id = _normalize_order_id(resting["oid"])
             if order_id is None:
@@ -542,7 +557,9 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     order_ids = []
     for status in filled:
         fill = status["filled"]
-        if not isinstance(fill, dict) or fill.get("error") or "resting" in fill:
+        if (not isinstance(fill, dict) or _has_error_marker(fill)
+                or "resting" in fill or "filled" in fill
+                or any(key in fill for key in ("avg_px", "total_sz"))):
             return {"ok": True, "error": "invalid_fill"}
         if "oid" not in fill:
             return {"ok": True, "error": "invalid_order_id"}
@@ -585,7 +602,10 @@ def _trigger_order_confirmed(result: Any, requested_size: Any = None) -> bool:
     and size fields; when requested_size is supplied, the filled size must
     reconcile to it. Resting results must have a nonempty order id.
     """
-    if not isinstance(result, dict) or result.get("ok") is not True or result.get("error"):
+    if (not isinstance(result, dict) or result.get("ok") is not True
+            or _has_error_marker(result)):
+        return False
+    if any(key in result for key in ("filled", "avgPx", "totalSz")):
         return False
     if "resting" in result:
         if result.get("resting") is not True:
@@ -594,7 +614,7 @@ def _trigger_order_confirmed(result: Any, requested_size: Any = None) -> bool:
             return False
         order_id = result.get("order_id")
         return isinstance(order_id, str) and _normalize_order_id(order_id) is not None
-    if "order_id" in result and _normalize_order_id(result.get("order_id")) is None:
+    if _normalize_order_id(result.get("order_id")) is None:
         return False
     avg_px = strict_finite_float(result.get("avg_px"))
     total_sz = strict_finite_float(result.get("total_sz"))

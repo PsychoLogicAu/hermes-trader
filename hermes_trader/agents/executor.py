@@ -3532,7 +3532,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             except Exception as exc:
                 logger.critical(f"[executor] {coin}: TP scale-out raised: {exc}; not placed")
             else:
-                tp_placed = bool(tp_res.get("ok"))
+                # The producer reconciles filled size to the requested size;
+                # this consumer must still require an explicit valid outcome.
+                tp_placed = _trigger_order_confirmed(tp_res)
                 if tp_placed:
                     logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
                                 f"at {tp_px_trig} ({_tp_mult}x ATR)")
