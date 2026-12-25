@@ -820,7 +820,7 @@ def test_label_flood_evicts_expired_reservations(env, monkeypatch):
     # round-2 probe g: MIXED-age label (one entry expired, one in-window)
     # must SURVIVE eviction — the guard keys on the NEWEST entry (v[-1]),
     # evicting on the oldest (v[0]) would discard live demand.
-    md._RESERVE["mixed"] = deque([(base, 20), (base + 30, 20)])
+    md._RESERVE["mixed"] = deque([(base, 20, -2), (base + 30, 20, -1)])
     _t[0] = 61.0  # flooded labels fully expired; "mixed" keeps its +30 entry
     md._cap_reserve("fresh", "candleSnapshot", 20, {})
     assert len(md._RESERVE) == 2  # guard EVICTS expired, keeps mixed+fresh
@@ -926,28 +926,27 @@ def test_cap_reserve_holds_failed_candle_dispatch(client, env, monkeypatch):
 
 
 def test_cap_refund_is_idempotent_and_window_safe(env, monkeypatch):
-    """Refund must release exactly one reservation, be safe to call twice,
-    and never remove a NEW reservation when its own handle is stale."""
+    """Refund releases exactly one reservation, is idempotent, and cannot
+    remove a different live entry when its own handle is stale."""
     clock = [1_000_000.0]
     monkeypatch.setattr(md.time, "time", lambda: clock[0])
     md._RESERVE.clear()
-    first = md._cap_reserve("unit", "candleSnapshot", 20,
-                            {"consumer_caps": {"unit": 40}})
-    assert first is not None
-    clock[0] += 0.001
-    second = md._cap_reserve("unit", "candleSnapshot", 20,
-                             {"consumer_caps": {"unit": 40}})
+    cfg = {"consumer_caps": {"unit": 40}}
+    first = md._cap_reserve("unit", "candleSnapshot", 20, cfg)
+    second = md._cap_reserve("unit", "candleSnapshot", 20, cfg)  # same time
+    assert first is not None and second is not None
+    assert first != second  # frozen-clock review pin: handles stay unique
     assert md._cap_used("unit") == 40.0
     md._cap_refund(second)
     assert md._cap_used("unit") == 20.0
-    md._cap_refund(second)              # idempotent: entry already released
+    md._cap_refund(second)  # idempotent: must not remove the first entry
     assert md._cap_used("unit") == 20.0
     md._cap_refund(first)
     assert md._cap_used("unit") == 0.0
-    # Window lapse: the stale handle's entry was evicted by a later reserve.
+
     clock[0] += 61.0
-    fresh = md._cap_reserve("unit", "candleSnapshot", 20, {})
-    md._cap_refund(second)
+    fresh = md._cap_reserve("unit", "candleSnapshot", 20, cfg)
+    md._cap_refund(second)  # stale handle: evicted entry must stay a no-op
     assert md._cap_used("unit") == 20.0
     md._cap_refund(fresh)
     assert md._cap_used("unit") == 0.0
@@ -1607,7 +1606,7 @@ def test_cap_reserve_keeps_exact_boundary_reservation(client, env, monkeypatch):
     fixed = 1_000_000.0
     monkeypatch.setattr(md.time, "time", lambda: fixed)
     md._RESERVE.clear()
-    md._RESERVE["analysis"] = collections.deque([(fixed - 60.0, 60.0)])
+    md._RESERVE["analysis"] = collections.deque([(fixed - 60.0, 60.0, 1)])
     with pytest.raises(md.HTTPException) as exc:
         md._cap_reserve("analysis", "candleSnapshot", 1,
                         {"consumer_caps": {"analysis": 60}})
@@ -1625,7 +1624,7 @@ def test_cap_used_counts_exact_window_boundary(client, env, monkeypatch):
     monkeypatch.setattr(md.time, "time", lambda: fixed)
     md._RESERVE.clear()
     md._RESERVE["analysis"] = collections.deque(
-        [(fixed - 60.0, 40.0), (fixed - 59.999, 20.0)])
+        [(fixed - 60.0, 40.0, 1), (fixed - 59.999, 20.0, 2)])
     assert md._cap_used("analysis") == 60.0          # boundary counted
     md._RESERVE.clear()
 

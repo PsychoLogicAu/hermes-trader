@@ -268,6 +268,7 @@ STATS = _Stats()
 #   * INERT by default: caps exist only where the hot config names them.
 _RESERVE: Dict[str, deque] = {}
 _RESERVE_LOCK = threading.Lock()
+_RESERVE_NEXT_ID = 0
 
 
 def _cap_for(consumer: str, cfg: Dict[str, Any]) -> float:
@@ -286,17 +287,19 @@ def _cap_for(consumer: str, cfg: Dict[str, Any]) -> float:
 
 
 def _cap_reserve(consumer: str, ptype: str, weight: int,
-                 cfg: Dict[str, Any]) -> Optional[Tuple[str, float, int]]:
+                 cfg: Dict[str, Any]) -> Optional[Tuple[str, float, int, int]]:
     """Reserve `weight` against this consumer's 60s window or 503.
     RESERVATION IS UNCONDITIONAL (whenever real weight is about to be
     spent) so a hot-added cap sees the window's TRUE spend and /stats
     shows every consumer's live demand; only the CHECK is conditional.
 
-    Returns a reservation handle (consumer, at, weight) so a bucket-timeout
-    refusal (NO bytes sent to HL) can hand it back to ``_cap_refund``. A
-    zero-egress retry must never hold cap weight for a full 60s window (the
-    reserve leak: preflight refusals used to starve the consumer for the
-    rest of the window)."""
+    Returns a reservation handle (consumer, at, weight, reservation_id) so a
+    bucket-timeout refusal (NO bytes sent to HL) can hand it back to
+    ``_cap_refund``. The unique ID makes handles distinct even under a frozen
+    clock. A zero-egress retry must never hold cap weight for a full 60s
+    window (the reserve leak: preflight refusals used to starve the consumer
+    for the rest of the window)."""
+    global _RESERVE_NEXT_ID
     if weight <= 0:
         return None
     cap = _cap_for(consumer, cfg)
@@ -310,7 +313,7 @@ def _cap_reserve(consumer: str, ptype: str, weight: int,
         while dq and dq[0][0] < now - 60.0:
             dq.popleft()
         if cap > 0:
-            used = sum(w for _t, w in dq)
+            used = sum(w for _t, w, _rid in dq)
             if used + weight > cap:
                 STATS.record(consumer, ptype, weight, "capped")
                 _log_503(consumer, ptype, f"consumer_cap(cap={cap:g}/min)")
@@ -318,30 +321,32 @@ def _cap_reserve(consumer: str, ptype: str, weight: int,
                     status_code=503,
                     detail=f"marketd consumer cap reached: {consumer} "
                            f"{used + weight}>{cap:g} w/min for {ptype}")
-        dq.append((now, weight))
-    return (consumer, now, weight)
+        _RESERVE_NEXT_ID += 1
+        reservation_id = _RESERVE_NEXT_ID
+        dq.append((now, weight, reservation_id))
+    return (consumer, now, weight, reservation_id)
 
 
-def _cap_refund(reservation: Optional[Tuple[str, float, int]]) -> None:
+def _cap_refund(reservation: Optional[Tuple[str, float, int, int]]) -> None:
     """Release a reservation on the bucket-timeout/preflight-refusal path.
 
     That path sent NO bytes to HL, so its weight is zero-egress noise; a
     saturated window must not let its own retries fast-refuse for a full
     60s. Real upstream-error paths still HOLD their reservation (bytes may
-    have reached HL and been metered). Idempotent, and safe if the 60s
-    window already evicted the entry. The global HL bucket still meters
-    every real upstream POST, so this only softens per-consumer fairness
-    (never the per-IP pool safety).
+    have reached HL and been metered). The unique reservation ID makes
+    refunds idempotent and prevents a stale handle removing a different live
+    entry. The global HL bucket still meters every real upstream POST, so this
+    only softens per-consumer fairness (never the per-IP pool safety).
     """
     if not reservation:
         return
-    consumer, at, weight = reservation
+    consumer, at, weight, reservation_id = reservation
     with _RESERVE_LOCK:
         dq = _RESERVE.get(consumer)
         if not dq:
             return
         try:
-            dq.remove((at, weight))
+            dq.remove((at, weight, reservation_id))
         except ValueError:
             return
         if not dq:
@@ -355,7 +360,7 @@ def cap_reserve_snapshot(window_s: float = 60.0) -> Dict[str, float]:
     out: Dict[str, float] = {}
     with _RESERVE_LOCK:
         for consumer, dq in _RESERVE.items():
-            s = sum(w for t, w in dq if t >= cutoff)
+            s = sum(w for t, w, _rid in dq if t >= cutoff)
             if s:
                 out[consumer] = float(s)
     return out
@@ -726,7 +731,7 @@ def _cap_used(consumer: str) -> float:
         dq = _RESERVE.get(consumer)
         if not dq:
             return 0.0
-        return float(sum(w for t, w in dq if t >= now - 60.0))
+        return float(sum(w for t, w, _rid in dq if t >= now - 60.0))
 
 
 def _persist_confirmed(coin: str, interval: str, bars: List[Any],
