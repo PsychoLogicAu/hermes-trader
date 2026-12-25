@@ -487,7 +487,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
             isinstance(status, dict) and status.get("resting") for status in statuses):
         status = statuses[0]
         resting = status.get("resting") if isinstance(status.get("resting"), dict) else {}
-        return {"ok": True, "order_id": str(resting.get("oid", ""))}
+        return {"ok": True, "order_id": str(resting.get("oid", "")), "resting": True}
 
     filled = [status for status in statuses
               if isinstance(status, dict) and status.get("filled")]
@@ -530,6 +530,30 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     out["avg_px"] = avg_px
     out["total_sz"] = total_sz
     return out
+
+
+def _trigger_order_confirmed(result: Any, requested_size: Any = None) -> bool:
+    """Require an explicit, confirmed resting or filled trigger outcome.
+
+    A bare ``ok`` (or an SDK error carried alongside ``ok``) is not evidence
+    that the trigger exists. Filled results must contain strict positive price
+    and size fields; when requested_size is supplied, the filled size must
+    reconcile to it. Resting results must have a nonempty order id.
+    """
+    if not isinstance(result, dict) or result.get("ok") is not True or result.get("error"):
+        return False
+    if result.get("resting") is True:
+        return bool(result.get("order_id"))
+    avg_px = strict_finite_float(result.get("avg_px"))
+    total_sz = strict_finite_float(result.get("total_sz"))
+    if avg_px is None or total_sz is None or avg_px <= 0 or total_sz <= 0:
+        return False
+    if requested_size is not None:
+        requested = strict_finite_float(requested_size)
+        if requested is None or requested <= 0 or not math.isclose(
+                total_sz, requested, rel_tol=1e-9, abs_tol=1e-12):
+            return False
+    return True
 
 
 def _min_order_size(price: float, sz_decimals: int) -> float:
@@ -719,7 +743,10 @@ def place_hl_trigger_order(
             reduce_only=True,
         )
 
-        return _parse_order_result(result, accept_resting=True)
+        parsed = _parse_order_result(result, accept_resting=True)
+        if not _trigger_order_confirmed(parsed, size_str):
+            return {"ok": False, "error": parsed.get("error") or "unconfirmed_trigger"}
+        return parsed
     except Exception as e:
         logger.error(f"Failed to place trigger order for {coin}: {e}")
         return {"ok": False, "error": str(e)}

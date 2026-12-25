@@ -42,7 +42,7 @@ def _with_tp_recorder(monkeypatch, executor, captured):
     def _trig(is_buy, size, px, kind, coin=None):
         captured.setdefault("triggers", []).append(
             {"kind": kind, "px": float(px), "size": float(size), "is_buy": bool(is_buy)})
-        return {"ok": True, "order_id": f"TRIG-{kind}"}
+        return {"ok": True, "resting": True, "order_id": f"TRIG-{kind}"}
     monkeypatch.setattr(executor, "place_hl_trigger_order", _trig)
 
 
@@ -414,7 +414,7 @@ def test_entry_fill_size_mismatch_flattens_without_brackets(monkeypatch, fill_si
     monkeypatch.setattr(ex, "place_hl_order", mismatched_fill)
     monkeypatch.setattr(
         ex, "place_hl_trigger_order",
-        lambda *a, **k: triggers.append((a, k)) or {"ok": True})
+        lambda *a, **k: triggers.append((a, k)) or {"ok": True, "resting": True, "order_id": "TRIG"})
     res = ex.maybe_execute(_analysis())
     assert res.get("executed") is False, res
     assert triggers == []

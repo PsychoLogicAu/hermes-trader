@@ -184,7 +184,9 @@ def test_parse_order_result():
     err = {"status": "ok", "response": {"data": {"statuses": [{"error": "bad px"}]}}}
     assert _parse_order_result(err) == {"ok": False, "error": "bad px"}
     resting = {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
-    assert _parse_order_result(resting, accept_resting=True) == {"ok": True, "order_id": "7"}
+    assert _parse_order_result(resting, accept_resting=True) == {
+        "ok": True, "order_id": "7", "resting": True,
+    }
     assert _parse_order_result("boom")["ok"] is False
 
 
@@ -2516,7 +2518,8 @@ def _exec_baseline(monkeypatch, cfg_overrides=None, state_overrides=None):
     monkeypatch.setattr(executor, "min_entry_notional_usd", lambda c, mid: 10.5)
     monkeypatch.setattr(executor, "entry_size_for_notional", lambda c, n, mid: n / mid)
     monkeypatch.setattr(executor, "set_leverage", lambda c, l: {"ok": True})
-    monkeypatch.setattr(executor, "place_hl_trigger_order", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(executor, "place_hl_trigger_order",
+                        lambda *a, **k: {"ok": True, "resting": True, "order_id": "TRIG"})
     # _http_post is imported locally inside maybe_execute (hip3 preflight) —
     # patch at the source module, not on executor.
     monkeypatch.setattr("hermes_trader.client.hl_client._http_post",

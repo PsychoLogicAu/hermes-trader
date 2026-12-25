@@ -63,7 +63,8 @@ class _FakeTrigger:
         if self._fail_first > 0:
             self._fail_first -= 1
             return {"ok": False, "error": "transient 429"}
-        return {"ok": self._ok, "order_id": "oid-1" if self._ok else None,
+        return {"ok": self._ok, "resting": self._ok,
+                "order_id": "oid-1" if self._ok else None,
                 "error": None if self._ok else "rejected"}
 
 
@@ -412,7 +413,9 @@ def _call_site(monkeypatch, *, cfg_over=None, atr_value=2.0, trigger_ok=True,
 
     def _trig(is_buy, size, px, kind, coin):
         trig.append({"px": px, "kind": kind})
-        return {"ok": trigger_ok, "error": None if trigger_ok else "rejected"}
+        return {"ok": trigger_ok, "resting": trigger_ok,
+                "order_id": "oid-1" if trigger_ok else None,
+                "error": None if trigger_ok else "rejected"}
     monkeypatch.setattr(ex_mod, "place_hl_trigger_order", _trig)
 
     registered = []
@@ -531,7 +534,9 @@ def test_unconfirmed_backup_sl_skips_tp_and_keeps_false_snapshot(monkeypatch):
 
     def _trig(is_buy, size, px, kind, coin):
         triggers.append(kind)
-        return {"ok": kind != "sl", "error": "rejected" if kind == "sl" else None}
+        return {"ok": kind != "sl", "resting": kind != "sl",
+                "order_id": f"TRIG-{kind}" if kind != "sl" else None,
+                "error": "rejected" if kind == "sl" else None}
 
     monkeypatch.setattr(ex_mod, "place_hl_trigger_order", _trig)
     monkeypatch.setattr(
@@ -573,3 +578,29 @@ def test_invalid_fill_price_noop_is_not_auto_closed(monkeypatch):
     assert out["position_still_open"] is True
     assert out["auto_closed"] is False
     assert cancels == []
+
+
+def test_backup_stop_rejects_unconfirmed_ok_and_accepts_confirmed_flat(monkeypatch):
+    trigger_calls = []
+    cancels = []
+
+    def unconfirmed(*args):
+        trigger_calls.append(args)
+        return {"ok": True, "error": "invalid_fill"}
+
+    monkeypatch.setattr(ex, "place_hl_trigger_order", unconfirmed)
+    monkeypatch.setattr(ex.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(ex, "cancel_open_orders_for_coin", lambda coin: cancels.append(coin))
+    out = ex.place_backup_stop(
+        coin="BTC", is_buy=False, size_in_coin=1.0, entry_px=100.0,
+        atr=2.0, sl_atr_mult=1.5, policy=_policy(), leverage=3,
+        entry_atr_pct=2.0,
+        close_fn=lambda coin, exit_reason="": {"ok": True, "noop": "confirmed_flat"},
+    )
+    assert len(trigger_calls) == 2
+    assert out["sl_missing"] is True
+    assert out["flatten_attempted"] is True
+    assert out["auto_closed"] is True
+    assert out["position_still_open"] is False
+    assert out["error"] == "invalid_fill"
+    assert cancels == ["BTC"]

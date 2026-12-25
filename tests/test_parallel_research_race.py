@@ -134,7 +134,7 @@ def _install_mocks():
         return {"ok": True, "order_id": f"oid-{len(orders_placed)}",
                 "avg_px": mid, "total_sz": size}
     ex.place_hl_order = _place
-    ex.place_hl_trigger_order = lambda *a, **k: {"ok": True}
+    ex.place_hl_trigger_order = lambda *a, **k: {"ok": True, "resting": True, "order_id": "TRIG"}
     ex.cancel_open_orders_for_coin = lambda coin: None
     # Ledger — must not append test rows to the live trades.jsonl
     ex.record_open = lambda **kw: None

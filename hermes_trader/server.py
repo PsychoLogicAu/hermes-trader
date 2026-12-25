@@ -51,7 +51,7 @@ from hermes_trader.agents.config_store import (  # noqa: E402
 )
 from hermes_trader.agents.executor import (  # noqa: E402
     _CONFIRMED_CLOSE_NOOPS, _close_result_unconfirmed, _finite_float, _same_fill_size,
-    close_position_market, flatten_exchange_position, maybe_execute,
+    _trigger_order_confirmed, close_position_market, flatten_exchange_position, maybe_execute,
     validate_bracket_geometry,
 )
 from hermes_trader.agents.memory import memory                        # noqa: E402
@@ -639,7 +639,7 @@ async def place_order(request: Request):
                 sl = place_hl_trigger_order(is_buy, size_in_coin, sl_px, "sl", coin)
             except Exception as exc:
                 sl = {"ok": False, "error": str(exc)}
-            if not sl.get("ok"):
+            if not _trigger_order_confirmed(sl, size_in_coin):
                 try:
                     flatten = flatten_exchange_position(coin)
                 except Exception as exc:
@@ -661,6 +661,24 @@ async def place_order(request: Request):
                 tp = place_hl_trigger_order(is_buy, size_in_coin, tp_px, "tp", coin)
             except Exception as exc:
                 tp = {"ok": False, "error": str(exc)}
+            if not _trigger_order_confirmed(tp, size_in_coin):
+                try:
+                    flatten = flatten_exchange_position(coin)
+                except Exception as exc:
+                    flatten = {"ok": False, "error": str(exc)}
+                await _append_session_log({
+                    "event": "place_order_flattened_missing_tp",
+                    "coin": coin,
+                    "ok": flatten.get("ok"),
+                    "error": tp.get("error"),
+                })
+                logger.critical(f"[server] {coin}: server-side TP placement failed; "
+                                f"flatten ok={flatten.get('ok')}")
+                raise HTTPException(
+                    409 if flatten.get("ok") else 500,
+                    f"server-side TP placement failed: {tp.get('error')}; "
+                    f"flatten ok={flatten.get('ok')}",
+                )
             brackets = [
                 {"type": "SL", "price": sl_px, "ok": sl.get("ok")},
                 {"type": "TP", "price": tp_px, "ok": tp.get("ok")},

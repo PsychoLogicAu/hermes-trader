@@ -4,7 +4,8 @@ import pytest
 
 from hermes_trader.agents import executor
 from hermes_trader.agents.config_store import JsonUnderflowFloat
-from hermes_trader.client.exchange import _parse_order_result
+from hermes_trader.client import exchange
+from hermes_trader.client.exchange import _parse_order_result, _trigger_order_confirmed
 
 
 def _no_side_effects(monkeypatch):
@@ -342,3 +343,45 @@ def test_close_postread_zero_szi_with_bad_entry_px_is_not_flat(monkeypatch):
     assert calls["deregistered"] == []
     assert calls["cancelled"] == []
     assert calls["closed"] == []
+
+
+def test_real_trigger_order_rejects_boolean_filled_status(monkeypatch):
+    class FakeExchange:
+        def order(self, *args, **kwargs):
+            return {"status": "ok", "response": {"data": {"statuses": [{"filled": True}]}}}
+
+    monkeypatch.setattr(exchange, "PRIVATE_KEY_HEX", "synthetic-probe")
+    monkeypatch.setattr(exchange, "_make_exchange", lambda: FakeExchange())
+    monkeypatch.setattr(exchange, "get_coin_index", lambda coin: ("BTC", 2, None))
+    result = exchange.place_hl_trigger_order(False, 1.0, 95.0, "sl", "BTC")
+    assert result["ok"] is False
+    assert result.get("error") in {"invalid_fill", "unconfirmed_trigger"}
+
+
+def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
+    assert _trigger_order_confirmed({"ok": True}) is False
+    assert _trigger_order_confirmed({"ok": True, "error": "invalid_fill"}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "7"}) is True
+    assert _trigger_order_confirmed(
+        {"ok": True, "avg_px": 100, "total_sz": 1}, 1) is True
+    assert _trigger_order_confirmed(
+        {"ok": True, "avg_px": 100, "total_sz": 2}, 1) is False
+
+
+@pytest.mark.parametrize("noop,confirmed", [
+    ("already_flat", True),
+    ("confirmed_flat", True),
+    ("already_flat_settle_pending", True),
+    ("zero_szi_settle_pending", True),
+    ("zero_szi", True),
+    ("no_fill_position_already_flat", True),
+    ("duplicate_close_recent", True),
+    ("no_fill_position_still_open", False),
+    ("no_fill_postread_failed", False),
+    ("invalid_fill_price", False),
+    ("fill_size_unconfirmed", False),
+    ("partial_fill_position_still_open", False),
+])
+def test_every_producer_close_noop_has_explicit_classification(noop, confirmed):
+    assert executor._close_result_unconfirmed({"ok": True, "noop": noop}) is not confirmed

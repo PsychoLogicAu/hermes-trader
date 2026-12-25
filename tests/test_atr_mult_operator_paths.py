@@ -127,7 +127,7 @@ def _stub_exchange(monkeypatch):
 
     def place_hl_trigger_order(is_buy, size, px, kind, coin):
         calls["triggers"].append((is_buy, size, px, kind, coin))
-        return {"ok": True}
+        return {"ok": True, "resting": True, "order_id": f"TRIG-{kind}"}
 
     monkeypatch.setattr(exchange, "place_hl_order", place_hl_order)
     monkeypatch.setattr(exchange, "place_hl_trigger_order", place_hl_trigger_order)
@@ -363,7 +363,9 @@ def test_place_order_flattens_when_server_sl_fails(config_file, monkeypatch):
 
     def sl_fails(is_buy, size, px, kind, coin):
         calls["triggers"].append((is_buy, size, px, kind, coin))
-        return {"ok": kind != "sl", "error": "sl rejected" if kind == "sl" else None}
+        return {"ok": kind != "sl", "resting": kind != "sl",
+                "order_id": f"TRIG-{kind}" if kind != "sl" else None,
+                "error": "sl rejected" if kind == "sl" else None}
 
     monkeypatch.setattr(exchange, "place_hl_trigger_order", sl_fails)
     monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
@@ -372,6 +374,31 @@ def test_place_order_flattens_when_server_sl_fails(config_file, monkeypatch):
         asyncio.run(server.place_order(_Request(body)))
     assert exc.value.status_code == 409
     assert [t[3] for t in calls["triggers"]] == ["sl"]
+    assert len(calls["orders"]) == 2
+
+
+@pytest.mark.parametrize("bad_kind", ["sl", "tp"])
+def test_place_order_rejects_unconfirmed_trigger_result(config_file, monkeypatch, bad_kind):
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    config_file.write_text(json.dumps({"sl_atr_mult": 1.5, "tp_atr_mult": 2.0}))
+    calls = _stub_exchange(monkeypatch)
+
+    def unconfirmed(is_buy, size, px, kind, coin):
+        calls["triggers"].append((is_buy, size, px, kind, coin))
+        if kind == bad_kind:
+            return {"ok": True, "error": "invalid_fill"}
+        return {"ok": True, "resting": True, "order_id": f"TRIG-{kind}"}
+
+    monkeypatch.setattr(exchange, "place_hl_trigger_order", unconfirmed)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 409
+    expected = ["sl"] if bad_kind == "sl" else ["sl", "tp"]
+    assert [t[3] for t in calls["triggers"]] == expected
     assert len(calls["orders"]) == 2
 
 

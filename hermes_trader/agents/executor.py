@@ -72,6 +72,7 @@ from hermes_trader.client.exchange import (
     min_entry_notional_usd,
     place_hl_order,
     place_hl_trigger_order,
+    _trigger_order_confirmed,
     set_leverage,
 )
 from hermes_trader.client.hl_client import (fetch_account_state,
@@ -546,6 +547,7 @@ _CONFIRMED_CLOSE_NOOPS = frozenset({
     "zero_szi_settle_pending",
     "no_fill_position_already_flat",
     "duplicate_close_recent",
+    "confirmed_flat",
 })
 
 
@@ -1423,10 +1425,10 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
     out["sl_pct"] = sl_frac * 100.0
 
     res = place_hl_trigger_order(is_buy, size_in_coin, px, "sl", coin)
-    if not res.get("ok"):
+    if not _trigger_order_confirmed(res, size_in_coin):
         time.sleep(2)
         res = place_hl_trigger_order(is_buy, size_in_coin, px, "sl", coin)
-    if res.get("ok"):
+    if _trigger_order_confirmed(res, size_in_coin):
         out["ok"] = True
         return out
 

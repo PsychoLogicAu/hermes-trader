@@ -146,7 +146,8 @@ def _exec_baseline(monkeypatch, cfg_overrides=None, state_overrides=None):
     monkeypatch.setattr(executor, "min_entry_notional_usd", lambda c, mid: 10.5)
     monkeypatch.setattr(executor, "entry_size_for_notional", lambda c, n, mid: n / mid)
     monkeypatch.setattr(executor, "set_leverage", lambda c, l: {"ok": True})
-    monkeypatch.setattr(executor, "place_hl_trigger_order", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(executor, "place_hl_trigger_order",
+                        lambda *a, **k: {"ok": True, "resting": True, "order_id": "TRIG"})
     monkeypatch.setattr("hermes_trader.client.hl_client._http_post",
                         lambda p, pl: {"marginSummary": {"accountValue": "500"}})
     monkeypatch.setattr("hermes_trader.agents.market_regime.detect_regime", lambda c: "neutral")
