@@ -376,6 +376,33 @@ def test_real_trigger_order_rejects_invalid_resting_status(monkeypatch, status):
     assert result["ok"] is False
 
 
+@pytest.mark.parametrize("case", ["fill_resting", "fill_scalar", "later_null", "later_bool", "later_missing"])
+def test_real_trigger_order_rejects_mixed_or_malformed_fill_statuses(monkeypatch, case):
+    first = {"filled": {"oid": "OID1", "avgPx": 100, "totalSz": 1}}
+    if case == "fill_resting":
+        statuses, size = [first, {"resting": {"oid": "OID2"}}], 1
+    elif case == "fill_scalar":
+        statuses, size = [first, "scalar"], 1
+    else:
+        later = {"avgPx": 100, "totalSz": 1}
+        if case == "later_null":
+            later["oid"] = None
+        elif case == "later_bool":
+            later["oid"] = False
+        statuses = [first, {"filled": later}]
+        size = 2
+
+    class FakeExchange:
+        def order(self, *args, **kwargs):
+            return {"status": "ok", "response": {"data": {"statuses": statuses}}}
+
+    monkeypatch.setattr(exchange, "PRIVATE_KEY_HEX", "synthetic-probe")
+    monkeypatch.setattr(exchange, "_make_exchange", lambda: FakeExchange())
+    monkeypatch.setattr(exchange, "get_coin_index", lambda coin: ("BTC", 2, None))
+    result = exchange.place_hl_trigger_order(False, size, 95.0, "sl", "BTC")
+    assert result["ok"] is False
+
+
 def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
     assert _trigger_order_confirmed({"ok": True}) is False
     assert _trigger_order_confirmed(

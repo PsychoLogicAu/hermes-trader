@@ -388,7 +388,8 @@ def test_place_order_rejects_unconfirmed_trigger_result(config_file, monkeypatch
     def unconfirmed(is_buy, size, px, kind, coin):
         calls["triggers"].append((is_buy, size, px, kind, coin))
         if kind == bad_kind:
-            return {"ok": True, "error": "invalid_fill"}
+            return {"ok": True, "resting": True, "order_id": f"TRIG-{kind}",
+                    "error": "invalid_fill"}
         return {"ok": True, "resting": True, "order_id": f"TRIG-{kind}"}
 
     monkeypatch.setattr(exchange, "place_hl_trigger_order", unconfirmed)

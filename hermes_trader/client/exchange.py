@@ -526,22 +526,30 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     if not filled:
         return {"ok": True}
 
-    first_fill = filled[0]["filled"]
-    if not isinstance(first_fill, dict):
-        return {"ok": True, "error": "invalid_fill"}
-    if "oid" in first_fill:
-        order_id = _normalize_order_id(first_fill["oid"])
+    # A fill is only confirmed when every returned status is a fill. A
+    # resting, scalar, or otherwise ambiguous sibling must not be ignored.
+    if any(not isinstance(status, dict) or not status.get("filled")
+           or status.get("resting") for status in statuses):
+        return {"ok": True, "error": "invalid_order_statuses"}
+
+    order_ids = []
+    for status in filled:
+        fill = status["filled"]
+        if not isinstance(fill, dict):
+            return {"ok": True, "error": "invalid_fill"}
+        if "oid" not in fill:
+            return {"ok": True, "error": "invalid_order_id"}
+        order_id = _normalize_order_id(fill["oid"])
         if order_id is None:
             return {"ok": True, "error": "invalid_order_id"}
-    else:
-        order_id = ""
-    out: Dict[str, Any] = {"ok": True, "order_id": order_id}
+        order_ids.append(order_id)
+    out: Dict[str, Any] = {"ok": True, "order_id": order_ids[0]}
 
     total_sz = 0.0
     weighted_px = 0.0
     for status in filled:
         fill = status["filled"]
-        if not isinstance(fill, dict) or "avgPx" not in fill or "totalSz" not in fill:
+        if "avgPx" not in fill or "totalSz" not in fill:
             return out
         avg_px = strict_finite_float(fill.get("avgPx"))
         filled_sz = strict_finite_float(fill.get("totalSz"))

@@ -586,7 +586,8 @@ def test_backup_stop_rejects_unconfirmed_ok_and_accepts_confirmed_flat(monkeypat
 
     def unconfirmed(*args):
         trigger_calls.append(args)
-        return {"ok": True, "error": "invalid_fill"}
+        return {"ok": True, "resting": True, "order_id": "7",
+                "error": "invalid_fill"}
 
     monkeypatch.setattr(ex, "place_hl_trigger_order", unconfirmed)
     monkeypatch.setattr(ex.time, "sleep", lambda _seconds: None)
