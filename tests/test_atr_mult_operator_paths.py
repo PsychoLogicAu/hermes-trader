@@ -276,6 +276,25 @@ def test_manual_close_uses_shared_state_validation(monkeypatch):
     assert orders == []
 
 
+@pytest.mark.parametrize("noop", [
+    "no_fill_position_still_open",
+    "partial_fill_position_still_open",
+    "fill_size_unconfirmed",
+    "invalid_fill_price",
+    "no_fill_postread_failed",
+])
+def test_manual_close_rejects_unconfirmed_noops(monkeypatch, noop):
+    from hermes_trader import server
+
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    monkeypatch.setattr(
+        server, "close_position_market",
+        lambda coin, exit_reason="": {"ok": True, "noop": noop})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.close_position(_Request({"coin": "BTC"})))
+    assert exc.value.status_code == 400
+
+
 @pytest.mark.parametrize("bad_leverage", [1.5, "1.5", 0, -1, True, "bad", float("nan"), 10 ** 400])
 def test_place_order_rejects_invalid_leverage_before_side_effects(config_file, monkeypatch, bad_leverage):
     from hermes_trader import server
@@ -476,6 +495,12 @@ def _assert_shared_atr_resolver(script):
                 or (args.kwarg is not None and args.kwarg.arg == "resolve_atr_mult")
             ):
                 return True
+        if isinstance(node, ast.ClassDef) and node.name == "resolve_atr_mult":
+            return True
+        if isinstance(node, ast.Delete):
+            if any(isinstance(part, ast.Name) and part.id == "resolve_atr_mult"
+                   for target in node.targets for part in ast.walk(target)):
+                return True
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(isinstance(part, ast.Name) and part.id == "resolve_atr_mult"
@@ -529,6 +554,11 @@ def test_analysis_scripts_import_shared_atr_resolver(script):
     "from hermes_trader.agents.config_store import resolve_atr_mult\n"
     "for resolve_atr_mult in []:\n"
     "    pass\n",
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "class resolve_atr_mult:\n"
+    "    pass\n",
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "del resolve_atr_mult\n",
 ])
 def test_resolver_ast_pin_rejects_nested_import_and_parameter_overrides(tmp_path, source):
     script = tmp_path / "mutated.py"
@@ -667,4 +697,13 @@ def test_write_agent_config_rejects_unrelated_nonfinite(config_file, bad_value):
     with pytest.raises(ValueError):
         config_store.write_agent_config({"other": bad_value})
     assert json.loads(config_file.read_text()) == {"sl_atr_mult": 1.5}
+
+
+def test_write_agent_config_rejects_nested_underflow(config_file):
+    original = config_file.read_text()
+    with pytest.raises(ValueError):
+        config_store.write_agent_config({
+            "dsl_exit": {"atr_stop": {"atr_mult": config_store.parse_json_float("1e-999")}},
+        })
+    assert config_file.read_text() == original
     assert not pathlib.Path(f"{config_file}.tmp").exists()

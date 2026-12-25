@@ -565,3 +565,11 @@ def test_tracker_uses_shared_helper_for_string_roe_cap():
     assert want == 5.0
     # Ground truth is when check() FIRES (same probe as the other pins).
     assert abs(_stop_pct(tracker) - want) < 1e-9
+
+
+def test_invalid_fill_price_noop_is_not_auto_closed(monkeypatch):
+    out, _, _, cancels = _place(
+        monkeypatch, trigger_ok=False, close_noop="invalid_fill_price")
+    assert out["position_still_open"] is True
+    assert out["auto_closed"] is False
+    assert cancels == []

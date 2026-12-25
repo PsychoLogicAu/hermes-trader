@@ -37,6 +37,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_trader.agents.risk_gates import _shadow_finite_float
+from hermes_trader.agents.config_store import strict_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -225,19 +226,16 @@ class DslConfigError(ValueError):
 
 
 def _dsl_finite_float(value: Any, key: str):
-    """Absent/None -> None (the caller applies the ExitPolicy default). A real
-    number or numeric string -> float. Anything else (bool, NaN/inf,
-    non-numeric string) -> DslConfigError."""
+    """Absent/None -> None; present values must be strict finite numbers.
+
+    In particular, booleans and nonzero underflow lexemes are malformed, not
+    numeric zero/one. The shared parser also rejects non-ASCII numerals.
+    """
     if value is None:
         return None
-    if isinstance(value, bool):
-        raise DslConfigError(f"{key} must be a number, got boolean {value!r}")
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
-        raise DslConfigError(f"{key} must be a number, got {value!r}")
-    if not math.isfinite(out):
-        raise DslConfigError(f"{key} must be finite, got {value!r}")
+    out = strict_finite_float(value)
+    if out is None:
+        raise DslConfigError(f"{key} must be a finite number, got {value!r}")
     return out
 
 

@@ -254,3 +254,15 @@ def test_stale_flat_min_positions_preserves_legacy_string_fallback():
     assert normalize_dsl_config(
         {"stale_flat_min_positions": 1.5}
     )["stale_flat_min_positions"] == 1
+
+
+@pytest.mark.parametrize("field", ["atr_mult", "floor_pct", "ceiling_pct"])
+def test_nested_atr_underflow_is_refused_before_entry(monkeypatch, caplog, field):
+    atr_stop = {"enabled": True, "atr_mult": 1.5, "floor_pct": 1.0, "ceiling_pct": 4.0}
+    atr_stop[field] = "1e-999"
+    dsl = {"max_loss_pct": 5.0, "atr_stop": atr_stop}
+    with pytest.raises(DslConfigError):
+        normalize_dsl_config(dsl)
+    result, captured = _run(monkeypatch, caplog, dsl)
+    _refused(result, captured)
+    assert field in result["reason"]

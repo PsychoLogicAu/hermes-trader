@@ -50,8 +50,9 @@ from hermes_trader.agents.config_store import (  # noqa: E402
     validate_atr_mult, write_agent_config,
 )
 from hermes_trader.agents.executor import (  # noqa: E402
-    _finite_float, _same_fill_size, close_position_market, flatten_exchange_position,
-    maybe_execute, validate_bracket_geometry,
+    _CONFIRMED_CLOSE_NOOPS, _close_result_unconfirmed, _finite_float, _same_fill_size,
+    close_position_market, flatten_exchange_position, maybe_execute,
+    validate_bracket_geometry,
 )
 from hermes_trader.agents.memory import memory                        # noqa: E402
 from hermes_trader.agents.perception import scan_once                 # noqa: E402
@@ -706,10 +707,10 @@ async def close_position(request: Request):
             "coin": coin,
             "ok": result.get("ok"),
         })
-        if not result.get("ok"):
+        if _close_result_unconfirmed(result):
             raise HTTPException(
                 400, result.get("error") or result.get("noop") or "close failed")
-        if result.get("noop") in {"already_flat", "zero_szi", "zero_szi_settle_pending"}:
+        if result.get("noop") in _CONFIRMED_CLOSE_NOOPS:
             raise HTTPException(400, f"no open position for {coin}")
         return JSONResponse(content={**result, "coin": coin})
     except HTTPException:

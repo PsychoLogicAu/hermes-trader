@@ -643,6 +643,20 @@ def read_agent_config() -> Dict[str, Any]:
         return dict(DEFAULT_CONFIG)
 
 
+def _reject_config_numeric_sentinels(value: Any, path: str = "config") -> None:
+    """Refuse underflow/non-finite sentinels anywhere in a config write."""
+    if isinstance(value, JsonUnderflowFloat):
+        raise ValueError(f"{path}: nonzero underflow sentinel is not a valid config value")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{path}: non-finite float is not a valid config value")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_config_numeric_sentinels(item, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _reject_config_numeric_sentinels(item, f"{path}[{index}]")
+
+
 def write_agent_config(cfg: Dict[str, Any]) -> None:
     """Write the agent config atomically without losing underflow lexemes.
 
@@ -650,6 +664,8 @@ def write_agent_config(cfg: Dict[str, Any]) -> None:
     (MCP, HTTP config update, or another caller) rejects an unsafe value instead
     of persisting it for a later order path.
     """
+    if "dsl_exit" in cfg:
+        _reject_config_numeric_sentinels(cfg["dsl_exit"], "config.dsl_exit")
     for key in ("sl_atr_mult", "tp_atr_mult"):
         if key in cfg:
             validate_atr_mult(key, cfg[key])

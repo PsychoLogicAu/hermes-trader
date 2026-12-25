@@ -524,6 +524,41 @@ def _finite_float(value: Any) -> float | None:
     return strict_finite_float(value)
 
 
+def _position_entry_px_valid(position: Any) -> bool:
+    """Reject malformed entryPx when a position supplies that field.
+
+    Some legacy fixtures omit entryPx entirely; absence is not coerced. A
+    present boolean, non-finite, overflow, underflow, zero, or negative value is
+    unconfirmed and must never authorize flat confirmation or cleanup.
+    """
+    if not isinstance(position, dict):
+        return False
+    if "entryPx" not in position:
+        return True
+    value = _finite_float(position.get("entryPx"))
+    return value is not None and value > 0
+
+
+_CONFIRMED_CLOSE_NOOPS = frozenset({
+    "already_flat",
+    "already_flat_settle_pending",
+    "zero_szi",
+    "zero_szi_settle_pending",
+    "no_fill_position_already_flat",
+    "duplicate_close_recent",
+})
+
+
+def _close_result_unconfirmed(result: Any) -> bool:
+    """Classify every close result; unknown noops are never confirmed flat."""
+    if not isinstance(result, dict) or not result.get("ok"):
+        return True
+    noop = result.get("noop")
+    if not noop:
+        return False
+    return noop not in _CONFIRMED_CLOSE_NOOPS
+
+
 def _same_fill_size(filled: float | None, requested: float | None) -> bool:
     """Reconcile a fill to the requested size, allowing only float rounding."""
     return (filled is not None and requested is not None
@@ -1344,10 +1379,11 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
         # ~4900, where it deliberately keeps tracker + bracket and books nothing).
         # ok alone therefore does NOT prove the book is clear. The other noop family
         # (already_flat*, zero_szi, duplicate_close_recent) does mean flat.
+        # A bare ok is not enough: every still-open/unconfirmed noop family
+        # (including invalid fill price and unknown post-read state) keeps the
+        # tracker/bracket and must not be treated as auto_closed.
+        still_open = _close_result_unconfirmed(close_res)
         noop = str(close_res.get("noop") or "")
-        still_open = (not close_res.get("ok")) or noop in (
-            "no_fill_position_still_open", "no_fill_postread_failed",
-            "partial_fill_position_still_open", "fill_size_unconfirmed")
         out["position_still_open"] = bool(still_open)
         out["auto_closed"] = not still_open
         if out["auto_closed"]:
@@ -1437,6 +1473,8 @@ def flatten_exchange_position(coin: str) -> Dict[str, Any]:
             szi = _finite_float(pos["position"].get("szi"))
             if szi is None:
                 return {"ok": False, "coin": coin, "error": "bad_szi"}
+            if not _position_entry_px_valid(pos["position"]):
+                return {"ok": False, "coin": coin, "error": "bad_entry_px"}
             if szi == 0:
                 if not _confirmed_positive_equity(state):
                     last_error = "account_read_unconfirmed"
@@ -1469,6 +1507,9 @@ def flatten_exchange_position(coin: str) -> Dict[str, Any]:
             post_szi = _finite_float(post_pos["position"].get("szi"))
             if post_szi is None:
                 last_error = "bad_post_close_szi"
+                continue
+            if not _position_entry_px_valid(post_pos["position"]):
+                last_error = "bad_post_close_entry_px"
                 continue
             if post_szi == 0:
                 if not _confirmed_positive_equity(post):
@@ -3080,12 +3121,12 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                         # second rotation so this can't loop.
                         logger.warning(f"[rotation][LIVE] {_d.reason} — closing {_d.evict_coin}")
                         _cr = close_position_market(_d.evict_coin, "rotation_evict")
-                        if _cr.get("ok"):
+                        if not _close_result_unconfirmed(_cr):
                             logger.warning(f"[rotation][LIVE] evicted {_d.evict_coin} "
                                            f"(rl {_cr.get('realized_pnl_pct')}%) → retrying {analysis['coin']}")
                             return maybe_execute(analysis, _rotation_retry=True)
-                        logger.warning(f"[rotation][LIVE] evict {_d.evict_coin} failed "
-                                       f"({_cr.get('error')}) — no rotation")
+                        logger.warning(f"[rotation][LIVE] evict {_d.evict_coin} failed/unconfirmed "
+                                       f"({_cr.get('error') or _cr.get('noop')}) — no rotation")
         except Exception as _e:
             logger.warning(f"[rotation] eval failed (non-fatal): {_e}")
 
@@ -5975,6 +6016,11 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             post_szi = 0.0
             if post_pos:
                 post_szi = _finite_float(post_pos["position"].get("szi"))
+            if post_pos and not _position_entry_px_valid(post_pos["position"]):
+                logger.warning(f"[executor] {coin} close: malformed post-read entryPx — "
+                               "no-op, tracker + bracket KEPT")
+                out["noop"] = "no_fill_position_still_open"
+                return out
             if post_pos and (post_szi is None or post_szi != 0):
                 logger.warning(f"[executor] {coin} close: no fill evidence and "
                                f"post-read position size {post_szi!r} — no-op, tracker kept")

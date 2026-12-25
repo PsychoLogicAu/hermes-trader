@@ -32,6 +32,7 @@ from hermes_trader.client.hl_client import (
     fetch_hl_candles,
     resolve_user_address,
 )
+from hermes_trader.agents.config_store import strict_finite_float
 
 logger = logging.getLogger(__name__)
 
@@ -462,34 +463,73 @@ def _round_price_for_hl(price: float, sz_decimals: int, is_perp: bool = True,
 
 
 def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, Any]:
-    """Normalize a raw SDK order response into {ok, order_id?, avg_px?, total_sz?, error?}.
+    """Normalize SDK order statuses without turning malformed fills into numbers.
 
-    For `filled` statuses we extract avgPx and totalSz too — downstream uses
-    these to compute realized PnL from the actual fill price rather than the
-    pre-trade mid (the two differ by spread + slippage, which compounds at
-    leverage).
+    Every filled status is considered. Multiple partial fills are aggregated,
+    and any missing/malformed fill field makes the result unconfirmed rather
+    than silently dropping the other fills or coercing a boolean to 1.0.
+    Consumers must still reconcile the returned size to the requested size.
     """
     if not (isinstance(result, dict) and result.get("status") == "ok"):
         return {"ok": False, "error": str(result)}
-    statuses = result.get("response", {}).get("data", {}).get("statuses", [])
-    if statuses:
-        st = statuses[0]
-        if accept_resting and st.get("resting"):
-            return {"ok": True, "order_id": str(st["resting"]["oid"])}
-        if st.get("filled"):
-            f = st["filled"]
-            out: Dict[str, Any] = {"ok": True, "order_id": str(f.get("oid", ""))}
-            try:
-                if "avgPx" in f:
-                    out["avg_px"] = float(f["avgPx"])
-                if "totalSz" in f:
-                    out["total_sz"] = float(f["totalSz"])
-            except (TypeError, ValueError, OverflowError):
-                pass
+
+    response = result.get("response") or {}
+    data = response.get("data") if isinstance(response, dict) else {}
+    if data is not None and not isinstance(data, dict):
+        return {"ok": True, "error": "invalid_order_response"}
+    statuses = (data or {}).get("statuses") or []
+    if not isinstance(statuses, list):
+        return {"ok": True, "error": "invalid_order_statuses"}
+    if not statuses:
+        return {"ok": True}
+
+    if accept_resting and all(
+            isinstance(status, dict) and status.get("resting") for status in statuses):
+        status = statuses[0]
+        resting = status.get("resting") if isinstance(status.get("resting"), dict) else {}
+        return {"ok": True, "order_id": str(resting.get("oid", ""))}
+
+    filled = [status for status in statuses
+              if isinstance(status, dict) and status.get("filled")]
+    errors = [status for status in statuses
+              if isinstance(status, dict) and status.get("error")]
+    if errors:
+        # If another status filled, force the consumer through its confirmed
+        # reconcile/flatten path rather than reporting an unqualified failure.
+        if filled:
+            return {"ok": True, "error": "invalid_order_statuses"}
+        return {"ok": False, "error": str(errors[0].get("error"))}
+    if not filled:
+        return {"ok": True}
+
+    first_fill = filled[0]["filled"]
+    if not isinstance(first_fill, dict):
+        return {"ok": True, "error": "invalid_fill"}
+    out: Dict[str, Any] = {"ok": True, "order_id": str(first_fill.get("oid", ""))}
+
+    total_sz = 0.0
+    weighted_px = 0.0
+    for status in filled:
+        fill = status["filled"]
+        if not isinstance(fill, dict) or "avgPx" not in fill or "totalSz" not in fill:
             return out
-        if st.get("error"):
-            return {"ok": False, "error": st["error"]}
-    return {"ok": True}
+        avg_px = strict_finite_float(fill.get("avgPx"))
+        filled_sz = strict_finite_float(fill.get("totalSz"))
+        if avg_px is None or filled_sz is None or avg_px <= 0 or filled_sz <= 0:
+            # Do not coerce bool/NaN/inf/overflow/underflow to a plausible fill.
+            # Returning no numeric fields makes consumers reconcile via flatten.
+            return out
+        total_sz += filled_sz
+        weighted_px += avg_px * filled_sz
+        if not math.isfinite(total_sz) or not math.isfinite(weighted_px):
+            return out
+
+    avg_px = weighted_px / total_sz
+    if not math.isfinite(avg_px) or avg_px <= 0:
+        return out
+    out["avg_px"] = avg_px
+    out["total_sz"] = total_sz
+    return out
 
 
 def _min_order_size(price: float, sz_decimals: int) -> float:

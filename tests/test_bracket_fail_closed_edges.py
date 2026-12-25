@@ -3,6 +3,8 @@
 import pytest
 
 from hermes_trader.agents import executor
+from hermes_trader.agents.config_store import JsonUnderflowFloat
+from hermes_trader.client.exchange import _parse_order_result
 
 
 def _no_side_effects(monkeypatch):
@@ -240,6 +242,102 @@ def test_close_overfilled_fill_is_not_confirmed_or_booked(monkeypatch):
     monkeypatch.setattr(executor, "place_hl_order", overfilled)
     result = executor.close_position_market("BTC")
     assert result["noop"] == "fill_size_unconfirmed"
+    assert len(calls["orders"]) == 1
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+    assert calls["closed"] == []
+
+
+@pytest.mark.parametrize("fill", [
+    {"avgPx": True, "totalSz": 1},
+    {"avgPx": 100, "totalSz": True},
+    {"avgPx": False, "totalSz": False},
+])
+def test_parse_order_result_does_not_coerce_boolean_fill_fields(fill):
+    result = _parse_order_result({
+        "status": "ok",
+        "response": {"data": {"statuses": [{"filled": {"oid": "OID", **fill}}]}},
+    })
+    assert result["ok"] is True
+    assert "avg_px" not in result
+    assert "total_sz" not in result
+
+
+def test_parse_order_result_aggregates_every_filled_status():
+    result = _parse_order_result({
+        "status": "ok",
+        "response": {"data": {"statuses": [
+            {"filled": {"oid": "OID1", "avgPx": "100", "totalSz": "1"}},
+            {"filled": {"oid": "OID2", "avgPx": "100", "totalSz": "2"}},
+        ]}},
+    })
+    assert result["total_sz"] == 3.0
+    assert result["avg_px"] == 100.0
+
+
+@pytest.mark.parametrize("size", ["0", "1"])
+@pytest.mark.parametrize("bad_entry_px", [
+    True, False, "bad", "1e-999", 10 ** 400, JsonUnderflowFloat("1e-999"),
+])
+def test_flatten_rejects_malformed_entry_px_before_side_effects(
+        monkeypatch, size, bad_entry_px):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {
+                "coin": "BTC", "szi": size, "entryPx": bad_entry_px,
+            }}],
+        })
+    calls = _no_side_effects(monkeypatch)
+    result = executor.flatten_exchange_position("BTC")
+    assert result["ok"] is False
+    assert result["error"] == "bad_entry_px"
+    assert calls == {"orders": [], "deregistered": [], "cancelled": [], "closed": []}
+
+
+def test_flatten_postread_malformed_entry_px_is_not_flat(monkeypatch):
+    initial = {"equity": 1000.0, "asset_positions": [
+        {"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}},
+    ]}
+    post = {"equity": 1000.0, "asset_positions": [
+        {"position": {"coin": "BTC", "szi": "0", "entryPx": "bad"}},
+    ]}
+    states = iter([initial, post, initial, post])
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(executor, "fetch_account_state", lambda *a, **k: next(states))
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    calls = _no_side_effects(monkeypatch)
+    result = executor.flatten_exchange_position("BTC")
+    assert result["ok"] is False
+    assert result["position_still_open"] is True
+    assert len(calls["orders"]) == 2
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+    assert calls["closed"] == []
+
+
+def test_close_postread_zero_szi_with_bad_entry_px_is_not_flat(monkeypatch):
+    initial = {"equity": 1000.0, "asset_positions": [
+        {"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}},
+    ]}
+    post = {"equity": 1000.0, "asset_positions": [
+        {"position": {"coin": "BTC", "szi": "0", "entryPx": True}},
+    ]}
+    states = iter([initial, post])
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(executor, "fetch_account_state", lambda *a, **k: next(states))
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    calls = _no_side_effects(monkeypatch)
+
+    def no_fill(**kwargs):
+        calls["orders"].append(kwargs)
+        return {"ok": True, "order_id": "OID"}
+
+    monkeypatch.setattr(executor, "place_hl_order", no_fill)
+    result = executor.close_position_market("BTC")
+    assert result["noop"] == "no_fill_position_still_open"
     assert len(calls["orders"]) == 1
     assert calls["deregistered"] == []
     assert calls["cancelled"] == []
