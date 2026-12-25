@@ -820,7 +820,7 @@ def test_label_flood_evicts_expired_reservations(env, monkeypatch):
     # round-2 probe g: MIXED-age label (one entry expired, one in-window)
     # must SURVIVE eviction — the guard keys on the NEWEST entry (v[-1]),
     # evicting on the oldest (v[0]) would discard live demand.
-    md._RESERVE["mixed"] = deque([(base, 20), (base + 30, 20)])
+    md._RESERVE["mixed"] = deque([(base, 20, -2), (base + 30, 20, -1)])
     _t[0] = 61.0  # flooded labels fully expired; "mixed" keeps its +30 entry
     md._cap_reserve("fresh", "candleSnapshot", 20, {})
     assert len(md._RESERVE) == 2  # guard EVICTS expired, keeps mixed+fresh
@@ -838,6 +838,118 @@ def test_capped_refusal_logs_greppable_reason(client, env, caplog):
     lines = [r.getMessage() for r in caplog.records]
     assert any("[marketd] 503 candleSnapshot reason=consumer_cap" in m
                and "consumer=main" in m for m in lines)
+
+
+# ── reserve leak (t_4fe2bfa9): failed dispatches must refund their reservation ──
+
+def test_cap_refund_releases_failed_preflight_reservation(client, env, monkeypatch):
+    """A preflight refusal spent no egress: the reservation must be handed
+    back, or one failed scan starves the consumer for the rest of the 60s
+    window (the exact reserve leak t_4fe2bfa9)."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 0.0)
+    monkeypatch.setattr(md, "_wait_for_tokens", lambda weight: False)
+    r = _candle_post(client, "BTC")
+    assert r.status_code == 503 and "preflight" in r.text
+    assert md._cap_used("main") == 0.0
+    assert client.get("/stats").json()["reserved_weight_per_consumer"] == {}
+
+
+def test_cap_refund_releases_failed_info_preflight_reservation(client, env, monkeypatch):
+    """The /info dispatch point has the same leak: bucket timeout != spend."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 0.0)
+    monkeypatch.setattr(md, "_wait_for_tokens", lambda weight: False)
+    r = client.post("/info", headers={"X-Consumer": "main"},
+                    json={"type": "allMids"})
+    assert r.status_code == 503 and "preflight" in r.text
+    assert md._cap_used("main") == 0.0
+
+
+def test_cap_refund_releases_failed_historical_preflight_reservation(client, env,
+                                                                    monkeypatch):
+    """Historical passthrough's preflight refusal is zero-egress too."""
+    monkeypatch.delenv("HERMES_HL_SOURCE", raising=False)
+    _set_md(env, {"fetch": True, "writer_ack": "p2",
+                  "consumer_caps": {"hist": 20}})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 0.0)
+    monkeypatch.setattr(md, "_wait_for_tokens", lambda weight: False)
+    body = {"type": "candleSnapshot",
+            "req": {"coin": "HISTX", "interval": "5m",
+                    "startTime": 1700000000000, "endTime": 1700000600000}}
+    r = client.post("/info", headers={"X-Consumer": "hist"}, json=body)
+    assert r.status_code == 503 and "preflight" in r.text
+    assert md._cap_used("hist") == 0.0
+
+
+def test_cap_reserve_holds_upstream_failure_reservation(client, env, monkeypatch):
+    """Real upstream failures HOLD the reservation: bytes may have reached
+    HL and been metered, so refunding would under-count the window."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+    monkeypatch.setattr(hl, "_http_post", lambda *a, **k: None)
+    r = client.post("/info", headers={"X-Consumer": "main"},
+                    json={"type": "allMids"})
+    assert r.status_code == 503 and "upstream" in r.text
+    w = endpoint_weight("allMids")
+    assert md._cap_used("main") == w
+    assert client.get("/stats").json()["reserved_weight_per_consumer"] == {
+        "main": float(w)}
+
+
+def test_cap_reserve_holds_historical_upstream_failure_reservation(client, env,
+                                                                  monkeypatch):
+    """Historical passthrough's upstream-error path keeps its reservation."""
+    monkeypatch.delenv("HERMES_HL_SOURCE", raising=False)
+    _set_md(env, {"fetch": True, "writer_ack": "p2",
+                  "consumer_caps": {"hist": 20}})
+    monkeypatch.setattr(hl, "_http_post", lambda *a, **k: None)
+    body = {"type": "candleSnapshot",
+            "req": {"coin": "HISTX", "interval": "5m",
+                    "startTime": 1700000000000, "endTime": 1700000600000}}
+    r = client.post("/info", headers={"X-Consumer": "hist"}, json=body)
+    assert r.status_code == 503 and "upstream" in r.text
+    assert md._cap_used("hist") == endpoint_weight("candleSnapshot")
+
+
+def test_cap_reserve_holds_failed_candle_dispatch(client, env, monkeypatch):
+    """A raised candle fetch is a real upstream-error path: HOLD, do not
+    refund (bytes may have been sent)."""
+    _set_md(env, {"fetch": True, "consumer_caps": {"main": 20}})
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("upstream exploded")
+
+    monkeypatch.setattr(hl, "fetch_hl_candles", boom)
+    with pytest.raises(RuntimeError):
+        _candle_post(client, "BTC")
+    assert md._cap_used("main") == endpoint_weight("candleSnapshot")
+
+
+def test_cap_refund_is_idempotent_and_window_safe(env, monkeypatch):
+    """Refund releases exactly one reservation, is idempotent, and cannot
+    remove a different live entry when its own handle is stale."""
+    clock = [1_000_000.0]
+    monkeypatch.setattr(md.time, "time", lambda: clock[0])
+    md._RESERVE.clear()
+    cfg = {"consumer_caps": {"unit": 40}}
+    first = md._cap_reserve("unit", "candleSnapshot", 20, cfg)
+    second = md._cap_reserve("unit", "candleSnapshot", 20, cfg)  # same time
+    assert first is not None and second is not None
+    assert first != second  # frozen-clock review pin: handles stay unique
+    assert md._cap_used("unit") == 40.0
+    md._cap_refund(second)
+    assert md._cap_used("unit") == 20.0
+    md._cap_refund(second)  # idempotent: must not remove the first entry
+    assert md._cap_used("unit") == 20.0
+    md._cap_refund(first)
+    assert md._cap_used("unit") == 0.0
+
+    clock[0] += 61.0
+    fresh = md._cap_reserve("unit", "candleSnapshot", 20, cfg)
+    md._cap_refund(second)  # stale handle: evicted entry must stay a no-op
+    assert md._cap_used("unit") == 20.0
+    md._cap_refund(fresh)
+    assert md._cap_used("unit") == 0.0
 
 
 # ── candles_range: backtest/replay store reads (zero weight, explicit holes)
@@ -1494,7 +1606,7 @@ def test_cap_reserve_keeps_exact_boundary_reservation(client, env, monkeypatch):
     fixed = 1_000_000.0
     monkeypatch.setattr(md.time, "time", lambda: fixed)
     md._RESERVE.clear()
-    md._RESERVE["analysis"] = collections.deque([(fixed - 60.0, 60.0)])
+    md._RESERVE["analysis"] = collections.deque([(fixed - 60.0, 60.0, 1)])
     with pytest.raises(md.HTTPException) as exc:
         md._cap_reserve("analysis", "candleSnapshot", 1,
                         {"consumer_caps": {"analysis": 60}})
@@ -1512,7 +1624,7 @@ def test_cap_used_counts_exact_window_boundary(client, env, monkeypatch):
     monkeypatch.setattr(md.time, "time", lambda: fixed)
     md._RESERVE.clear()
     md._RESERVE["analysis"] = collections.deque(
-        [(fixed - 60.0, 40.0), (fixed - 59.999, 20.0)])
+        [(fixed - 60.0, 40.0, 1), (fixed - 59.999, 20.0, 2)])
     assert md._cap_used("analysis") == 60.0          # boundary counted
     md._RESERVE.clear()
 

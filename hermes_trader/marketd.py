@@ -268,6 +268,7 @@ STATS = _Stats()
 #   * INERT by default: caps exist only where the hot config names them.
 _RESERVE: Dict[str, deque] = {}
 _RESERVE_LOCK = threading.Lock()
+_RESERVE_NEXT_ID = 0
 
 
 def _cap_for(consumer: str, cfg: Dict[str, Any]) -> float:
@@ -286,13 +287,21 @@ def _cap_for(consumer: str, cfg: Dict[str, Any]) -> float:
 
 
 def _cap_reserve(consumer: str, ptype: str, weight: int,
-                 cfg: Dict[str, Any]) -> None:
+                 cfg: Dict[str, Any]) -> Optional[Tuple[str, float, int, int]]:
     """Reserve `weight` against this consumer's 60s window or 503.
     RESERVATION IS UNCONDITIONAL (whenever real weight is about to be
     spent) so a hot-added cap sees the window's TRUE spend and /stats
-    shows every consumer's live demand; only the CHECK is conditional."""
+    shows every consumer's live demand; only the CHECK is conditional.
+
+    Returns a reservation handle (consumer, at, weight, reservation_id) so a
+    bucket-timeout refusal (NO bytes sent to HL) can hand it back to
+    ``_cap_refund``. The unique ID makes handles distinct even under a frozen
+    clock. A zero-egress retry must never hold cap weight for a full 60s
+    window (the reserve leak: preflight refusals used to starve the consumer
+    for the rest of the window)."""
+    global _RESERVE_NEXT_ID
     if weight <= 0:
-        return
+        return None
     cap = _cap_for(consumer, cfg)
     now = time.time()
     with _RESERVE_LOCK:
@@ -304,7 +313,7 @@ def _cap_reserve(consumer: str, ptype: str, weight: int,
         while dq and dq[0][0] < now - 60.0:
             dq.popleft()
         if cap > 0:
-            used = sum(w for _t, w in dq)
+            used = sum(w for _t, w, _rid in dq)
             if used + weight > cap:
                 STATS.record(consumer, ptype, weight, "capped")
                 _log_503(consumer, ptype, f"consumer_cap(cap={cap:g}/min)")
@@ -312,7 +321,36 @@ def _cap_reserve(consumer: str, ptype: str, weight: int,
                     status_code=503,
                     detail=f"marketd consumer cap reached: {consumer} "
                            f"{used + weight}>{cap:g} w/min for {ptype}")
-        dq.append((now, weight))
+        _RESERVE_NEXT_ID += 1
+        reservation_id = _RESERVE_NEXT_ID
+        dq.append((now, weight, reservation_id))
+    return (consumer, now, weight, reservation_id)
+
+
+def _cap_refund(reservation: Optional[Tuple[str, float, int, int]]) -> None:
+    """Release a reservation on the bucket-timeout/preflight-refusal path.
+
+    That path sent NO bytes to HL, so its weight is zero-egress noise; a
+    saturated window must not let its own retries fast-refuse for a full
+    60s. Real upstream-error paths still HOLD their reservation (bytes may
+    have reached HL and been metered). The unique reservation ID makes
+    refunds idempotent and prevents a stale handle removing a different live
+    entry. The global HL bucket still meters every real upstream POST, so this
+    only softens per-consumer fairness (never the per-IP pool safety).
+    """
+    if not reservation:
+        return
+    consumer, at, weight, reservation_id = reservation
+    with _RESERVE_LOCK:
+        dq = _RESERVE.get(consumer)
+        if not dq:
+            return
+        try:
+            dq.remove((at, weight, reservation_id))
+        except ValueError:
+            return
+        if not dq:
+            _RESERVE.pop(consumer, None)
 
 
 def cap_reserve_snapshot(window_s: float = 60.0) -> Dict[str, float]:
@@ -322,7 +360,7 @@ def cap_reserve_snapshot(window_s: float = 60.0) -> Dict[str, float]:
     out: Dict[str, float] = {}
     with _RESERVE_LOCK:
         for consumer, dq in _RESERVE.items():
-            s = sum(w for t, w in dq if t >= cutoff)
+            s = sum(w for t, w, _rid in dq if t >= cutoff)
             if s:
                 out[consumer] = float(s)
     return out
@@ -491,7 +529,7 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             if val is not None:
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
-        _cap_reserve(consumer, ptype, weight, marketd_config())
+        reservation = _cap_reserve(consumer, ptype, weight, marketd_config())
         if HL_LIMITER.available() < weight:
             # DIRECT PARITY (2026-11-30, P2 finding): the original preflight
             # refused INSTANTLY when the bucket looked dry — but on
@@ -504,6 +542,10 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             # count is capped so the uvicorn thread pool can't starve
             # (round-1 lesson).
             if not _wait_for_tokens(weight):
+                # Bucket timeout: NO bytes went to HL. Refund the reservation
+                # so a saturated window's retries aren't fast-refused by
+                # their own zero-egress reserves (t_4fe2bfa9).
+                _cap_refund(reservation)
                 STATS.record(consumer, ptype, weight, "exhausted")
                 _log_503(consumer, ptype, "preflight")
                 raise HTTPException(
@@ -512,6 +554,8 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
         with _UPSTREAM_SEM:
             result = hl_client._http_post("/info", payload)
         if result is None:
+            # Real upstream-error path: bytes may have reached HL and been
+            # metered, so HOLD the reservation (round-1 posture, t_4fe2bfa9).
             STATS.record(consumer, ptype, weight, "upstream_error")
             _log_503(consumer, ptype, "upstream")
             raise HTTPException(
@@ -687,7 +731,7 @@ def _cap_used(consumer: str) -> float:
         dq = _RESERVE.get(consumer)
         if not dq:
             return 0.0
-        return float(sum(w for t, w in dq if t >= now - 60.0))
+        return float(sum(w for t, w, _rid in dq if t >= now - 60.0))
 
 
 def _persist_confirmed(coin: str, interval: str, bars: List[Any],
@@ -784,14 +828,17 @@ def serve_candles(coin: str, interval: str, count: int,
             if not fresh and _window_hit(coin, interval, count):
                 source = "window"
             else:
-                _cap_reserve(consumer, "candleSnapshot", w, cfg)
+                reservation = _cap_reserve(consumer, "candleSnapshot",
+                                           w, cfg)
                 if HL_LIMITER.available() < w:
                     # F1 (round-4 audit, BLOCKER): this was the INCIDENT path
                     # — scan candleSnapshot POSTs land here, NOT in
                     # _cached_info_post — and it fast-refused while the
                     # snapshot fix waited. Same direct-parity wait now.
                     if not _wait_for_tokens(w):
-                        STATS.record(consumer, "candleSnapshot", w, "exhausted")
+                        _cap_refund(reservation)
+                        STATS.record(consumer, "candleSnapshot", w,
+                                     "exhausted")
                         _log_503(consumer, "candleSnapshot", "preflight")
                         raise HTTPException(
                             status_code=503,
@@ -1150,8 +1197,9 @@ def _historical_candles(payload: dict, consumer: str,
             detail=f"marketd posture fetch:false — candleSnapshot(hist) would "
                    f"spend upstream weight")
     w = endpoint_weight("candleSnapshot")
-    _cap_reserve(consumer, "candleSnapshot", w, cfg)
+    reservation = _cap_reserve(consumer, "candleSnapshot", w, cfg)
     if HL_LIMITER.available() < w and not _wait_for_tokens(w):
+        _cap_refund(reservation)
         STATS.record(consumer, "candleSnapshot", w, "exhausted")
         _log_503(consumer, "candleSnapshot", "preflight")
         raise HTTPException(status_code=503,
@@ -1170,6 +1218,8 @@ def _historical_candles(payload: dict, consumer: str,
             if attempt < 2:
                 time.sleep(0.5 * (attempt + 1))
     if not isinstance(bars, list):
+        # Real upstream-error path: bytes may have reached HL and been
+        # metered, so HOLD the reservation (round-1 posture, t_4fe2bfa9).
         STATS.record(consumer, "candleSnapshot", w, "upstream_error")
         _log_503(consumer, "candleSnapshot", "upstream")
         raise HTTPException(status_code=503,
