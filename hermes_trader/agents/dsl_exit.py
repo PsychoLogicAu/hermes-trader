@@ -234,56 +234,198 @@ def _dsl_finite_float(value: Any, key: str):
         raise DslConfigError(f"{key} must be a number, got boolean {value!r}")
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise DslConfigError(f"{key} must be a number, got {value!r}")
     if not math.isfinite(out):
         raise DslConfigError(f"{key} must be finite, got {value!r}")
     return out
 
 
-def normalize_dsl_config(dsl_cfg: Dict[str, Any] | None) -> Dict[str, Any]:
-    """Validate and normalize the `.agent-config.json` dsl_exit block ONCE, for
-    every reader (executor entry gate, pre-sizing, _policy_from_config).
+def _dsl_mapping(value: Any, key: str) -> Dict[str, Any]:
+    """Return a mapping for a nested DSL block, or refuse malformed shapes."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise DslConfigError(
+            f"{key} must be a mapping, got {type(value).__name__} {value!r}")
+    return value
 
-    Returns the same key names with numeric values coerced to finite floats and
-    atr_stop.enabled a REAL bool. Absent or null keys fall back to the
-    ExitPolicy class defaults. Raises DslConfigError on anything malformed —
-    in particular atr_stop.enabled must be a JSON boolean: bool("false") is
-    True, so a hand-written string must never silently flip the ATR-scaled
-    stop. Numeric strings ARE accepted and coerced, because every reader then
-    sees the same float (the loop must never receive a str ROE cap).
+
+def _dsl_bool(value: Any, key: str, default: bool = False,
+              allow_none: bool = True) -> bool:
+    """Require a real JSON boolean; never use truthiness for config flags."""
+    if value is None and allow_none:
+        return default
+    if not isinstance(value, bool):
+        raise DslConfigError(
+            f"{key} must be a boolean (true/false), got {value!r}")
+    return value
+
+
+def _dsl_int(value: Any, key: str, default: int) -> int:
+    """Normalize a finite integer config value without silent truncation."""
+    if value is None:
+        return default
+    number = _dsl_finite_float(value, key)
+    if number is None:
+        return default
+    if not number.is_integer():
+        raise DslConfigError(f"{key} must be an integer, got {value!r}")
+    return int(number)
+
+
+def _dsl_int_or_default(value: Any, key: str, default: int) -> int:
+    """Legacy stale-flat knob: malformed values fail open to the class default.
+
+    This field has an existing contract that entry still executes with the default
+    when the value is unusable. Normalize it here so the post-order int() cannot
+    raise, without changing that contract.
+    """
+    try:
+        number = _dsl_finite_float(value, key)
+        if number is None:
+            return default
+        if isinstance(value, str):
+            # Legacy int(raw or 0) rejects fractional numeric strings such as
+            # "1.5" and "7.0"; do not silently accept them as floats.
+            return int(value)
+        return int(number)
+    except (DslConfigError, TypeError, ValueError, OverflowError):
+        return default
+
+
+def _dsl_tiers(raw: Any, key: str) -> List[Dict[str, float]]:
+    """Validate and normalize phase-2 tier dictionaries before RetraceTier(**t)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise DslConfigError(
+            f"{key} must be a list, got {type(raw).__name__} {raw!r}")
+    out: List[Dict[str, float]] = []
+    for index, tier in enumerate(raw):
+        tier_key = f"{key}[{index}]"
+        if not isinstance(tier, dict):
+            raise DslConfigError(
+                f"{tier_key} must be a mapping, got {type(tier).__name__} {tier!r}")
+        unknown = set(tier) - {"pct_above_entry", "retrace_threshold"}
+        if unknown:
+            raise DslConfigError(f"{tier_key} has unknown keys: {sorted(unknown)!r}")
+        if "pct_above_entry" not in tier or "retrace_threshold" not in tier:
+            raise DslConfigError(
+                f"{tier_key} must contain pct_above_entry and retrace_threshold")
+        pct = _dsl_finite_float(tier["pct_above_entry"],
+                                f"{tier_key}.pct_above_entry")
+        retrace = _dsl_finite_float(tier["retrace_threshold"],
+                                    f"{tier_key}.retrace_threshold")
+        if pct is None or retrace is None:
+            raise DslConfigError(f"{tier_key} values must not be null")
+        out.append({"pct_above_entry": pct, "retrace_threshold": retrace})
+    return out
+
+
+def normalize_dsl_config(dsl_cfg: Dict[str, Any] | None) -> Dict[str, Any]:
+    """Validate and normalize the complete `.agent-config.json` dsl_exit block.
 
     The executor calls this before ANY order is placed and refuses the entry on
-    DslConfigError, so a bad hand edit can never open an unprotected position.
+    DslConfigError. Numeric fields and tier entries are normalized to finite
+    floats so every later reader sees the same values. Nested blocks and flags
+    are validated too: a malformed phase2_tiers/regime_aware/noise_band value
+    must never survive to post-order RetraceTier or ExitPolicy construction.
+    Absent keys retain the existing class defaults; numeric strings are accepted
+    and coerced, while booleans, non-finite numbers, and malformed shapes refuse.
     """
     if dsl_cfg is None:
         dsl_cfg = {}
     if not isinstance(dsl_cfg, dict):
         raise DslConfigError(
             f"dsl_exit must be a mapping, got {type(dsl_cfg).__name__} {dsl_cfg!r}")
-    out: Dict[str, Any] = {}
-    for key, default in (("max_loss_pct", ExitPolicy.max_loss_pct),
-                         ("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct)):
+
+    # Preserve unrelated keys, but replace every key consumed by the entry path
+    # with its validated/normalized value.
+    out: Dict[str, Any] = dict(dsl_cfg)
+    for key, default in (
+            ("max_loss_pct", ExitPolicy.max_loss_pct),
+            ("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct),
+            ("protect_pct", ExitPolicy.protect_pct),
+            ("retrace_threshold", ExitPolicy.retrace_threshold),
+            ("hard_timeout_minutes", ExitPolicy.hard_timeout_minutes),
+            ("breakeven_trigger_pct", ExitPolicy.breakeven_trigger_pct),
+            ("breakeven_lock_pct", ExitPolicy.breakeven_lock_pct),
+            ("stale_flat_timeout_minutes", 0.0),
+            ("floor_exit_grace_sec", 0.0),
+            ("fast_exit_interval_sec", 15.0)):
         value = _dsl_finite_float(dsl_cfg.get(key), f"dsl_exit.{key}")
         out[key] = default if value is None else value
-    atr_raw = dsl_cfg.get("atr_stop")
-    if atr_raw is None:
-        atr_raw = {}
-    if not isinstance(atr_raw, dict):
-        raise DslConfigError(
-            f"dsl_exit.atr_stop must be a mapping, got {type(atr_raw).__name__}")
-    enabled = atr_raw.get("enabled", False)
-    if not isinstance(enabled, bool):
-        raise DslConfigError(
-            f"dsl_exit.atr_stop.enabled must be a boolean (true/false), "
-            f"got {enabled!r}")
-    atr: Dict[str, Any] = {"enabled": enabled}
+
+    if "stale_flat_min_positions" in dsl_cfg and dsl_cfg["stale_flat_min_positions"] is None:
+        # Preserve the existing explicit-null behavior: None means no floor.
+        out["stale_flat_min_positions"] = 0
+    else:
+        out["stale_flat_min_positions"] = _dsl_int_or_default(
+            dsl_cfg.get("stale_flat_min_positions"),
+            "dsl_exit.stale_flat_min_positions",
+            ExitPolicy.stale_flat_min_positions)
+    raw_breaches = dsl_cfg.get("consecutive_breaches_required")
+    out["consecutive_breaches_required"] = (
+        1 if raw_breaches is None or
+        (raw_breaches == 0 and not isinstance(raw_breaches, bool))
+        else _dsl_int(raw_breaches, "dsl_exit.consecutive_breaches_required", 1))
+
+    if "phase2_tiers" in dsl_cfg:
+        out["phase2_tiers"] = _dsl_tiers(
+            dsl_cfg["phase2_tiers"], "dsl_exit.phase2_tiers")
+
+    atr_raw = _dsl_mapping(dsl_cfg.get("atr_stop"), "dsl_exit.atr_stop")
+    atr: Dict[str, Any] = dict(atr_raw)
+    # Preserve the stricter existing rule for this flag: explicit null is invalid.
+    atr["enabled"] = _dsl_bool(atr_raw.get("enabled", False),
+                               "dsl_exit.atr_stop.enabled", allow_none=False)
     for key, default in (("atr_mult", ExitPolicy.atr_stop_mult),
                          ("floor_pct", ExitPolicy.atr_stop_floor_pct),
                          ("ceiling_pct", ExitPolicy.atr_stop_ceiling_pct)):
         value = _dsl_finite_float(atr_raw.get(key), f"dsl_exit.atr_stop.{key}")
         atr[key] = default if value is None else value
     out["atr_stop"] = atr
+
+    deep_raw = _dsl_mapping(dsl_cfg.get("stale_flat_deep_release"),
+                            "dsl_exit.stale_flat_deep_release")
+    deep: Dict[str, Any] = dict(deep_raw)
+    deep["enabled"] = _dsl_bool(deep_raw.get("enabled"),
+                                "dsl_exit.stale_flat_deep_release.enabled")
+    depth = _dsl_finite_float(deep_raw.get("depth_pct"),
+                              "dsl_exit.stale_flat_deep_release.depth_pct")
+    deep["depth_pct"] = 0.0 if depth is None else depth
+    out["stale_flat_deep_release"] = deep
+
+    noise_raw = _dsl_mapping(dsl_cfg.get("noise_band"), "dsl_exit.noise_band")
+    noise: Dict[str, Any] = dict(noise_raw)
+    noise["enabled"] = _dsl_bool(noise_raw.get("enabled"), "dsl_exit.noise_band.enabled")
+    mult = _dsl_finite_float(noise_raw.get("atr_mult"), "dsl_exit.noise_band.atr_mult")
+    noise["atr_mult"] = ExitPolicy.noise_band_atr_mult if mult is None else mult
+    out["noise_band"] = noise
+
+    regime_raw = _dsl_mapping(dsl_cfg.get("regime_aware"), "dsl_exit.regime_aware")
+    regime: Dict[str, Any] = dict(regime_raw)
+    regime["enabled"] = _dsl_bool(regime_raw.get("enabled"),
+                                  "dsl_exit.regime_aware.enabled")
+    scope = regime_raw.get("scope")
+    if scope is not None and not isinstance(scope, str):
+        raise DslConfigError(
+            f"dsl_exit.regime_aware.scope must be a string, got {scope!r}")
+    regime["scope"] = scope if scope is not None else ""
+    trend_raw = _dsl_mapping(regime_raw.get("trend_ride"),
+                             "dsl_exit.regime_aware.trend_ride")
+    trend: Dict[str, Any] = dict(trend_raw)
+    for key, default in (("protect_pct", 3.0), ("retrace_threshold", 0.55)):
+        value = _dsl_finite_float(
+            trend_raw.get(key), f"dsl_exit.regime_aware.trend_ride.{key}")
+        trend[key] = default if value is None else value
+    if "phase2_tiers" in trend_raw:
+        trend["phase2_tiers"] = _dsl_tiers(
+            trend_raw["phase2_tiers"],
+            "dsl_exit.regime_aware.trend_ride.phase2_tiers")
+    regime["trend_ride"] = trend
+    out["regime_aware"] = regime
     return out
 
 
@@ -983,8 +1125,9 @@ def _policy_from_config() -> ExitPolicy:
         # entries on the same error, so this fallback only covers synthesized
         # trackers for positions that are already open.
         norm = normalize_dsl_config(dsl)
-        if not isinstance(dsl, dict):
-            dsl = {}
+        # Use the normalized block for every field, including nested tiers and
+        # flags; reading the raw block here could reintroduce malformed values.
+        dsl = norm
         tiers_raw = dsl.get("phase2_tiers")
         tiers = [RetraceTier(**t) for t in tiers_raw] if tiers_raw else None
         noise_cfg = dsl.get("noise_band", {}) or {}

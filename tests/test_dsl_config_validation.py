@@ -192,3 +192,65 @@ def test_normalizer_defaults_and_boolean_rejection():
         assert norm["max_loss_roe_pct"] == ExitPolicy.max_loss_roe_pct
         assert norm["atr_stop"]["enabled"] is False
         assert norm["atr_stop"]["atr_mult"] == ExitPolicy.atr_stop_mult
+
+
+@pytest.mark.parametrize("bad", [
+    "bad",
+    [1],
+    [{"pct_above_entry": 8.0}],
+    [{"pct_above_entry": 8.0, "retrace_threshold": 0.35, "extra": 1}],
+    [{"pct_above_entry": 10 ** 1000, "retrace_threshold": 0.35}],
+])
+def test_malformed_phase2_tiers_refused_before_any_order(monkeypatch, caplog, bad):
+    dsl = {"max_loss_pct": 5.0, "phase2_tiers": bad}
+    with pytest.raises(DslConfigError):
+        normalize_dsl_config(dsl)
+    result, captured = _run(monkeypatch, caplog, dsl)
+    _refused(result, captured)
+    assert "phase2_tiers" in result["reason"]
+
+
+@pytest.mark.parametrize("dsl", [
+    {"noise_band": []},
+    {"stale_flat_deep_release": []},
+    {"regime_aware": {"enabled": "false"}},
+    {"regime_aware": {"enabled": True, "trend_ride": {"phase2_tiers": "bad"}}},
+])
+def test_malformed_nested_dsl_blocks_refused_before_any_order(monkeypatch, caplog, dsl):
+    with pytest.raises(DslConfigError):
+        normalize_dsl_config(dsl)
+    result, captured = _run(monkeypatch, caplog, dsl)
+    _refused(result, captured)
+    assert "dsl_exit" in result["reason"]
+
+
+def test_huge_json_integer_is_a_dsl_config_error(monkeypatch, caplog):
+    dsl = {"max_loss_pct": 10 ** 1000}
+    with pytest.raises(DslConfigError):
+        normalize_dsl_config(dsl)
+    result, captured = _run(monkeypatch, caplog, dsl)
+    _refused(result, captured)
+
+
+def test_numeric_string_tiers_are_normalized_to_floats():
+    norm = normalize_dsl_config({
+        "phase2_tiers": [{"pct_above_entry": "8.0", "retrace_threshold": "0.35"}]
+    })
+    assert norm["phase2_tiers"] == [
+        {"pct_above_entry": 8.0, "retrace_threshold": 0.35}
+    ]
+
+
+def test_stale_flat_min_positions_preserves_legacy_string_fallback():
+    # int(raw or 0) rejects fractional numeric strings, while integer strings
+    # and actual numeric floats retain their legacy behavior.
+    for raw in ("1.5", "7.0"):
+        assert normalize_dsl_config(
+            {"stale_flat_min_positions": raw}
+        )["stale_flat_min_positions"] == 3
+    assert normalize_dsl_config(
+        {"stale_flat_min_positions": "7"}
+    )["stale_flat_min_positions"] == 7
+    assert normalize_dsl_config(
+        {"stale_flat_min_positions": 1.5}
+    )["stale_flat_min_positions"] == 1
