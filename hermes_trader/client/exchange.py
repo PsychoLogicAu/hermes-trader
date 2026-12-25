@@ -485,9 +485,15 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     """
     if not (isinstance(result, dict) and result.get("status") == "ok"):
         return {"ok": False, "error": str(result)}
+    if result.get("error"):
+        return {"ok": True, "error": "invalid_order_response"}
 
     response = result.get("response") or {}
     data = response.get("data") if isinstance(response, dict) else {}
+    if isinstance(response, dict) and response.get("error"):
+        return {"ok": True, "error": "invalid_order_response"}
+    if isinstance(data, dict) and data.get("error"):
+        return {"ok": True, "error": "invalid_order_response"}
     if data is not None and not isinstance(data, dict):
         return {"ok": True, "error": "invalid_order_response"}
     statuses = (data or {}).get("statuses") or []
@@ -513,7 +519,8 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
         order_ids = []
         for status in statuses:
             resting = status.get("resting")
-            if not isinstance(resting, dict) or "oid" not in resting:
+            if (not isinstance(resting, dict) or "oid" not in resting
+                    or resting.get("error") or "filled" in resting):
                 return {"ok": True, "error": "invalid_resting_order"}
             order_id = _normalize_order_id(resting["oid"])
             if order_id is None:
@@ -535,7 +542,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     order_ids = []
     for status in filled:
         fill = status["filled"]
-        if not isinstance(fill, dict):
+        if not isinstance(fill, dict) or fill.get("error") or "resting" in fill:
             return {"ok": True, "error": "invalid_fill"}
         if "oid" not in fill:
             return {"ok": True, "error": "invalid_order_id"}
@@ -582,6 +589,8 @@ def _trigger_order_confirmed(result: Any, requested_size: Any = None) -> bool:
         return False
     if "resting" in result:
         if result.get("resting") is not True:
+            return False
+        if "avg_px" in result or "total_sz" in result:
             return False
         order_id = result.get("order_id")
         return isinstance(order_id, str) and _normalize_order_id(order_id) is not None

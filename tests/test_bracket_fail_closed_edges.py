@@ -418,11 +418,36 @@ def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
     assert _trigger_order_confirmed(
         {"ok": True, "resting": "yes", "avg_px": 100, "total_sz": 1}, 1) is False
     assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "7",
+         "avg_px": 100, "total_sz": 1}, 1) is False
+    assert _trigger_order_confirmed(
         {"ok": True, "resting": True, "order_id": "7"}) is True
     assert _trigger_order_confirmed(
         {"ok": True, "avg_px": 100, "total_sz": 1}, 1) is True
     assert _trigger_order_confirmed(
         {"ok": True, "avg_px": 100, "total_sz": 2}, 1) is False
+
+
+def test_parse_order_result_rejects_error_locations():
+    fill = {"oid": "OID1", "avgPx": 100, "totalSz": 1}
+    cases = [
+        {"status": "ok", "error": "bad",
+         "response": {"data": {"statuses": [{"filled": fill}]}}},
+        {"status": "ok",
+         "response": {"error": "bad", "data": {"statuses": [{"filled": fill}]}}},
+        {"status": "ok",
+         "response": {"data": {"error": "bad", "statuses": [{"filled": fill}]}}},
+        {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": {**fill, "error": "bad"}},
+        ]}}},
+        {"status": "ok", "response": {"data": {"statuses": [
+            {"resting": {"oid": 7, "error": "bad"}},
+        ]}}},
+    ]
+    for raw in cases:
+        parsed = _parse_order_result(raw, accept_resting=True)
+        assert parsed.get("error"), parsed
+        assert _trigger_order_confirmed(parsed, 1) is False
 
 
 @pytest.mark.parametrize("noop,confirmed", [
