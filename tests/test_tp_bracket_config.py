@@ -59,6 +59,12 @@ def _open(monkeypatch, cfg_overrides=None, side="long", coin="BTC"):
 @pytest.mark.parametrize("tp_res", [
     {"ok": True},
     {"ok": True, "resting": True, "order_id": "BAD-TP", "error": "invalid_fill"},
+    {"ok": True, "status": "error", "resting": True, "order_id": "BAD-TP"},
+    {"ok": True, "response": {"error": "bad"},
+     "resting": True, "order_id": "BAD-TP"},
+    {"ok": True, "order_id": "BAD-TP", "avg_px": 100, "total_sz": 999},
+    None,
+    "bad",
 ])
 def test_tp_scaleout_requires_confirmed_trigger(monkeypatch, tp_res):
     ex, _, _ = _exec_baseline(monkeypatch)
@@ -68,13 +74,34 @@ def test_tp_scaleout_requires_confirmed_trigger(monkeypatch, tp_res):
 
     def _trig(is_buy, size, px, kind, coin=None):
         if kind == "tp":
-            return dict(tp_res)
+            return tp_res
         return {"ok": True, "resting": True, "order_id": "SL"}
 
     monkeypatch.setattr(ex, "place_hl_trigger_order", _trig)
     res = ex.maybe_execute(_analysis())
     assert res.get("executed") is True, res
     assert snapshots and snapshots[0].get("tp_placed") is False
+
+
+@pytest.mark.parametrize("outcome", ["resting", "fill"])
+def test_tp_scaleout_accepts_confirmed_outcome(monkeypatch, outcome):
+    ex, _, _ = _exec_baseline(monkeypatch)
+    snapshots = []
+    monkeypatch.setattr(ex, "record_open",
+                        lambda **kw: snapshots.append(kw["config_snapshot"]))
+
+    def _trig(is_buy, size, px, kind, coin=None):
+        if kind == "tp":
+            if outcome == "resting":
+                return {"ok": True, "resting": True, "order_id": "GOOD-TP"}
+            return {"ok": True, "order_id": "GOOD-TP",
+                    "avg_px": px, "total_sz": size}
+        return {"ok": True, "resting": True, "order_id": "SL"}
+
+    monkeypatch.setattr(ex, "place_hl_trigger_order", _trig)
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is True, res
+    assert snapshots and snapshots[0].get("tp_placed") is True
 
 
 # ── 1. absent key = byte-identical old behaviour ─────────────────────────────

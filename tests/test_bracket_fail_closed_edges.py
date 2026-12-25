@@ -421,6 +421,11 @@ def test_real_trigger_order_rejects_contradictory_resting_status(monkeypatch, st
     monkeypatch.setattr(exchange, "get_coin_index", lambda coin: ("BTC", 2, None))
     result = exchange.place_hl_trigger_order(False, 1.0, 95.0, "sl", "BTC")
     assert result["ok"] is False
+    parsed = _parse_order_result(
+        {"status": "ok", "response": {"data": {"statuses": [status]}}},
+        accept_resting=True,
+    )
+    assert parsed.get("error"), parsed
 
 
 def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
@@ -445,6 +450,13 @@ def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
         {"ok": True, "resting": True, "order_id": "7", "error": ""}) is False
     assert _trigger_order_confirmed(
         {"ok": True, "resting": True, "order_id": "7", "error": False}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "status": "error", "resting": True, "order_id": "BAD"}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "response": {"error": "bad"},
+         "resting": True, "order_id": "BAD"}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": "GOOD", "oid": "WRONG"}) is False
     assert _trigger_order_confirmed(
         {"ok": True, "resting": True, "order_id": "7"}) is True
     assert _trigger_order_confirmed(
@@ -502,6 +514,19 @@ def test_parse_order_result_rejects_contradictory_raw_keys():
         {"status": "ok", "response": {"data": {"filled": fill, "statuses": statuses}}},
         {"status": "ok", "response": {"data": {"statuses": [
             {"filled": {**fill, "avg_px": 99, "total_sz": 2}},
+        ]}}},
+        {"status": "ok", "ok": False,
+         "response": {"data": {"statuses": statuses}}},
+        {"status": "ok", "avgPx": 999, "totalSz": 999,
+         "response": {"data": {"statuses": statuses}}},
+        {"status": "ok", "order_id": "WRONG",
+         "response": {"data": {"statuses": statuses}}},
+        {"status": "ok", "response": {"avgPx": 999, "totalSz": 999,
+                                      "data": {"statuses": statuses}}},
+        {"status": "ok", "response": {"data": {"avgPx": 999, "totalSz": 999,
+                                                "statuses": statuses}}},
+        {"status": "ok", "response": {"data": {"statuses": [
+            {"filled": fill, "avgPx": 999, "totalSz": 999},
         ]}}},
     ]
     for raw in cases:

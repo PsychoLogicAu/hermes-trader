@@ -3534,13 +3534,15 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             else:
                 # The producer reconciles filled size to the requested size;
                 # this consumer must still require an explicit valid outcome.
-                tp_placed = _trigger_order_confirmed(tp_res)
+                tp_placed = _trigger_order_confirmed(tp_res, tp_size)
                 if tp_placed:
                     logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
                                 f"at {tp_px_trig} ({_tp_mult}x ATR)")
                 else:
+                    error_detail = (tp_res.get("error") if isinstance(tp_res, dict)
+                                    else tp_res)
                     logger.error(f"[executor] TP scale-out FAILED for {coin}: "
-                                 f"{tp_res.get('error')}")
+                                 f"{error_detail}")
     _write_open(tp_placed)
 
     # Ledger/memory stop level = what we ACTUALLY rested on the exchange (CA-12), so

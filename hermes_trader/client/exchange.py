@@ -495,22 +495,29 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     """
     if not (isinstance(result, dict) and result.get("status") == "ok"):
         return {"ok": False, "error": str(result)}
-    if _has_error_marker(result) or any(key in result for key in ("filled", "resting")):
+    if "ok" in result and result["ok"] is not True:
+        return {"ok": True, "error": "invalid_order_response"}
+    if _has_error_marker(result) or any(key in result for key in (
+            "filled", "resting", "avgPx", "totalSz", "avg_px", "total_sz",
+            "order_id", "oid", "data", "statuses")):
         return {"ok": True, "error": "invalid_order_response"}
 
     response = result.get("response") or {}
-    data = response.get("data") if isinstance(response, dict) else {}
-    if (_has_error_marker(response)
-            or (isinstance(response, dict)
-                and any(key in response for key in ("filled", "resting")))):
+    if not isinstance(response, dict):
         return {"ok": True, "error": "invalid_order_response"}
-    if (_has_error_marker(data)
-            or (isinstance(data, dict)
-                and any(key in data for key in ("filled", "resting")))):
+    if _has_error_marker(response) or any(key in response for key in (
+            "ok", "status", "filled", "resting", "avgPx", "totalSz",
+            "avg_px", "total_sz", "order_id", "oid", "response", "statuses")):
         return {"ok": True, "error": "invalid_order_response"}
-    if data is not None and not isinstance(data, dict):
+    data = response.get("data")
+    if not isinstance(data, dict):
         return {"ok": True, "error": "invalid_order_response"}
-    statuses = (data or {}).get("statuses") or []
+    if _has_error_marker(data) or any(key in data for key in (
+            "ok", "status", "filled", "resting", "avgPx", "totalSz",
+            "avg_px", "total_sz", "order_id", "oid", "response", "data")):
+        return {"ok": True, "error": "invalid_order_response"}
+
+    statuses = data.get("statuses") or []
     if not isinstance(statuses, list):
         return {"ok": True, "error": "invalid_order_statuses"}
     if not statuses:
@@ -527,40 +534,66 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
             return {"ok": True, "error": "invalid_order_statuses"}
         return {"ok": False, "error": str(errors[0].get("error"))}
 
-    if accept_resting and all(
-            isinstance(status, dict) and status.get("resting")
-            and "filled" not in status for status in statuses):
-        order_ids = []
-        for status in statuses:
-            resting = status.get("resting")
-            if (not isinstance(resting, dict) or "oid" not in resting
-                    or _has_error_marker(resting) or "filled" in resting
-                    or any(key in resting for key in ("avgPx", "totalSz", "avg_px", "total_sz"))):
+    # Validate every status shape, including falsey contradictory keys. This
+    # prevents a malformed status from falling through to a bare ok result.
+    resting_ids = []
+    for status in statuses:
+        if not isinstance(status, dict):
+            return {"ok": True, "error": "invalid_order_statuses"}
+        if "filled" in status and "resting" in status:
+            return {"ok": True, "error": "invalid_order_statuses"}
+        if "filled" in status:
+            if not status.get("filled"):
+                return {"ok": True, "error": "invalid_fill"}
+            if any(key in status for key in (
+                    "ok", "status", "order_id", "oid", "avgPx", "totalSz",
+                    "avg_px", "total_sz", "response", "data", "statuses")):
+                return {"ok": True, "error": "invalid_order_statuses"}
+            fill = status["filled"]
+            if not isinstance(fill, dict):
+                return {"ok": True, "error": "invalid_fill"}
+            if (_has_error_marker(fill) or "resting" in fill or "filled" in fill
+                    or any(key in fill for key in (
+                        "ok", "status", "order_id", "response", "data",
+                        "statuses", "avg_px", "total_sz"))):
+                return {"ok": True, "error": "invalid_fill"}
+        elif "resting" in status:
+            if any(key in status for key in (
+                    "ok", "status", "filled", "avgPx", "totalSz", "avg_px",
+                    "total_sz", "order_id", "oid", "response", "data", "statuses")):
+                return {"ok": True, "error": "invalid_order_statuses"}
+            resting = status["resting"]
+            if not isinstance(resting, dict):
+                return {"ok": True, "error": "invalid_resting_order"}
+            if ("oid" not in resting or _has_error_marker(resting)
+                    or "filled" in resting
+                    or any(key in resting for key in (
+                        "avgPx", "totalSz", "avg_px", "total_sz", "order_id",
+                        "resting", "ok", "status", "response", "data", "statuses"))):
                 return {"ok": True, "error": "invalid_resting_order"}
             order_id = _normalize_order_id(resting["oid"])
             if order_id is None:
                 return {"ok": True, "error": "invalid_resting_order"}
-            order_ids.append(order_id)
-        if len(set(order_ids)) != 1:
+            resting_ids.append(order_id)
+        else:
+            # An error-only status with error=None is not an outcome either.
             return {"ok": True, "error": "invalid_order_statuses"}
-        return {"ok": True, "order_id": order_ids[0], "resting": True}
 
     if not filled:
+        if accept_resting and len(resting_ids) == len(statuses):
+            if len(set(resting_ids)) != 1:
+                return {"ok": True, "error": "invalid_order_statuses"}
+            return {"ok": True, "order_id": resting_ids[0], "resting": True}
         return {"ok": True}
 
     # A fill is only confirmed when every returned status is a fill. A
     # resting, scalar, or otherwise ambiguous sibling must not be ignored.
-    if any(not isinstance(status, dict) or not status.get("filled")
-           or "resting" in status for status in statuses):
+    if any(not status.get("filled") or "resting" in status for status in statuses):
         return {"ok": True, "error": "invalid_order_statuses"}
 
     order_ids = []
     for status in filled:
         fill = status["filled"]
-        if (not isinstance(fill, dict) or _has_error_marker(fill)
-                or "resting" in fill or "filled" in fill
-                or any(key in fill for key in ("avg_px", "total_sz"))):
-            return {"ok": True, "error": "invalid_fill"}
         if "oid" not in fill:
             return {"ok": True, "error": "invalid_order_id"}
         order_id = _normalize_order_id(fill["oid"])
@@ -605,7 +638,10 @@ def _trigger_order_confirmed(result: Any, requested_size: Any = None) -> bool:
     if (not isinstance(result, dict) or result.get("ok") is not True
             or _has_error_marker(result)):
         return False
-    if any(key in result for key in ("filled", "avgPx", "totalSz")):
+    if "status" in result and result.get("status") != "ok":
+        return False
+    if any(key in result for key in (
+            "filled", "avgPx", "totalSz", "oid", "response", "data", "statuses")):
         return False
     if "resting" in result:
         if result.get("resting") is not True:
