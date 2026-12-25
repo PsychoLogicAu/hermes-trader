@@ -214,18 +214,30 @@ def test_snapshot_and_placement_agree_on_the_sl_width(monkeypatch):
 
 
 def test_bracket_knobs_resolve_before_the_entry_is_spent(monkeypatch):
-    """Order of operations pin: if a bracket knob is resolved only AFTER
-    place_hl_order, any raise on that line strands a filled position. Both
-    multipliers must be in hand before the spend."""
-    ex, captured, cfg = _exec_baseline(monkeypatch, {"tp_atr_mult": 2.0,
-                                                     "sl_atr_mult": 2.5})
-    _with_tp_recorder(monkeypatch, ex, captured)
+    """Instrument the real pre-spend assignments; a resolver moved after the
+    entry order must make this pin fail rather than being called inside the mock."""
+    ex, captured, cfg = _exec_baseline(
+        monkeypatch, {"tp_atr_mult": 2.0, "sl_atr_mult": 2.5})
+    calls = []
     seen = {}
+    original_sl = ex._sl_atr_mult
+    original_tp = ex._tp_atr_mult
+
+    def resolve_sl(config):
+        calls.append("sl_resolve")
+        seen["sl"] = original_sl(config)
+        return seen["sl"]
+
+    def resolve_tp(config):
+        calls.append("tp_resolve")
+        seen["tp"] = original_tp(config)
+        return seen["tp"]
+
+    monkeypatch.setattr(ex, "_sl_atr_mult", resolve_sl)
+    monkeypatch.setattr(ex, "_tp_atr_mult", resolve_tp)
 
     def _place(is_buy, size, mid, coin):
-        # at the moment the order is sent, the effective multipliers must already exist
-        seen["tp"] = ex._tp_atr_mult(cfg)
-        seen["sl"] = ex._sl_atr_mult(cfg)
+        calls.append("entry_order")
         captured["is_buy"] = is_buy
         captured["size"] = size
         captured["coin"] = coin
@@ -235,6 +247,8 @@ def test_bracket_knobs_resolve_before_the_entry_is_spent(monkeypatch):
     res = ex.maybe_execute(_analysis())
     assert res.get("executed") is True, res
     assert seen == {"tp": 2.0, "sl": 2.5}, seen
+    assert calls.index("sl_resolve") < calls.index("entry_order")
+    assert calls.index("tp_resolve") < calls.index("entry_order")
 
 
 def test_log_states_the_effective_mult(caplog, monkeypatch):
@@ -242,3 +256,16 @@ def test_log_states_the_effective_mult(caplog, monkeypatch):
     _open(monkeypatch, {"tp_atr_mult": 2.0})
     lines = [r.message for r in caplog.records if "TP scale-out" in r.message]
     assert lines and "2.0x ATR" in lines[0], lines
+
+
+def test_tiny_positive_atr_mult_fails_closed_before_entry(monkeypatch):
+    ex, captured, _ = _exec_baseline(
+        monkeypatch, {"sl_atr_mult": 1e-20, "tp_atr_mult": 1e-20})
+    leverage_calls = []
+    monkeypatch.setattr(
+        ex, "set_leverage", lambda coin, leverage: leverage_calls.append((coin, leverage)))
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is False, res
+    assert "invalid_bracket_geometry" in res.get("reason", ""), res
+    assert captured == {}
+    assert leverage_calls == []

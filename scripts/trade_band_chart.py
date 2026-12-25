@@ -137,6 +137,26 @@ def load_band_params(cfg: dict, coin: str) -> dict:
     }
 
 
+def load_band_params_for_open_row(cfg: dict, coin: str, op: dict) -> dict:
+    """Band parameters plus the multipliers actually recorded for this OPEN row.
+
+    New rows carry the effective SL/TP multipliers in `config_snapshot`; using the
+    current config here would redraw a different bracket after a hot config edit.
+    Legacy rows without a TP snapshot use the old hard-coded TP=1.0 fallback;
+    the legacy SL knob still falls back to the current config value.
+    """
+    params = load_band_params(cfg, coin)
+    snapshot = op.get("config_snapshot") or {}
+    if isinstance(snapshot, dict):
+        params["sl_atr_mult"] = resolve_atr_mult(
+            snapshot, "sl_atr_mult", params["sl_atr_mult"])
+        params["tp_atr_mult"] = resolve_atr_mult(
+            snapshot, "tp_atr_mult", TP_ATR_MULT)
+    else:
+        params["tp_atr_mult"] = TP_ATR_MULT
+    return params
+
+
 # ── data ───────────────────────────────────────────────────────────────
 
 def fetch_range(coin: str, interval: str, start_ms: int, end_ms: int,
@@ -392,7 +412,7 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
     op, cl = locate_trade(rows, coin, at)
     entry_ms = op["ts"]
     side = op.get("side", "long")
-    bp = load_band_params(cfg, coin)
+    bp = load_band_params_for_open_row(cfg, coin, op)
     interval, span = bp["interval"], bp["band_span"]
     step = WIN_MS[interval]
     print(f"[{coin}] {side} entry {float(op['entry_px']):.6g} @ "

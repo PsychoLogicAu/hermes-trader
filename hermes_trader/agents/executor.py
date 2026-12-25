@@ -512,6 +512,35 @@ def _sl_atr_mult(config: Dict[str, Any]) -> float:
     return _atr_mult_setting(config, "sl_atr_mult", _DEFAULT_SL_ATR_MULT)
 
 
+def bracket_price(entry_px: float, atr: float, mult: float, is_buy: bool, kind: str) -> float:
+    """Return a strictly usable ATR bracket price or raise ValueError.
+
+    Tiny positive multipliers can round `entry ± atr * mult` back onto the entry.
+    Reject that geometry instead of resting an immediate-fill SL/TP.
+    """
+    if not math.isfinite(entry_px) or entry_px <= 0 or not math.isfinite(atr) or atr <= 0:
+        raise ValueError(f"invalid bracket inputs entry={entry_px!r}, atr={atr!r}")
+    if kind == "sl":
+        px = entry_px - atr * mult if is_buy else entry_px + atr * mult
+        correct_side = px < entry_px if is_buy else px > entry_px
+    elif kind == "tp":
+        px = entry_px + atr * mult if is_buy else entry_px - atr * mult
+        correct_side = px > entry_px if is_buy else px < entry_px
+    else:
+        raise ValueError(f"unknown bracket kind {kind!r}")
+    if not math.isfinite(px) or px <= 0 or px == entry_px or not correct_side:
+        raise ValueError(
+            f"{kind} bracket {px!r} is not strictly on the correct side of entry {entry_px!r}"
+        )
+    return px
+
+
+def validate_bracket_geometry(entry_px: float, atr: float, sl_mult: float, tp_mult: float, is_buy: bool) -> None:
+    """Validate both ATR brackets before an exchange side effect."""
+    bracket_price(entry_px, atr, sl_mult, is_buy, "sl")
+    bracket_price(entry_px, atr, tp_mult, is_buy, "tp")
+
+
 def select_exit_params(dsl_config: Dict[str, Any], regime: str,
                        entry_class: Optional[str] = None,
                        side: Optional[str] = None) -> tuple:
@@ -1310,7 +1339,8 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
         return _fail_closed("no_stop_level")
 
     px = entry_px * (1.0 - sl_frac) if is_buy else entry_px * (1.0 + sl_frac)
-    if not math.isfinite(px) or px <= 0:
+    if (not math.isfinite(px) or px <= 0 or px == entry_px
+            or (is_buy and px >= entry_px) or (not is_buy and px <= entry_px)):
         logger.critical(f"[executor] {coin}: resolved stop level {px} is unusable "
                         f"(entry {entry_px}, frac {sl_frac:.4f}); failing closed")
         return _fail_closed("unusable_stop_price")
@@ -3005,6 +3035,24 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # the only values used by the liq bound, the sizing, the ledger snapshot, the backup
     # SL and the TP scale-out below.
 
+    # Reject bracket geometry that would collapse onto the entry before any
+    # exchange side effect. The backup SL uses the DSL basis in some regimes;
+    # only validate its ATR price when that basis is actually selected.
+    if atr > 0:
+        try:
+            if _sl_basis_eff == "atr":
+                bracket_price(mid_price, atr, _sl_mult_plan, is_buy, "sl")
+            if 0.0 < float(config.get("tp_scale_fraction", 0.5)) <= 1.0:
+                bracket_price(mid_price, atr, _tp_mult, is_buy, "tp")
+        except (TypeError, ValueError) as exc:
+            logger.warning(f"[executor] {coin}: refusing entry — "
+                           f"invalid bracket geometry: {exc}")
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": f"invalid_bracket_geometry ({exc})",
+            }
+
     set_leverage(coin, leverage)
     order_res = place_hl_order(is_buy, size_in_coin, mid_price, coin)
 
@@ -3283,14 +3331,22 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # so we lock realized profit AND keep upside. Disable with tp_scale_fraction<=0.
     tp_scale_fraction = float(config.get("tp_scale_fraction", 0.5))
     if atr > 0 and size_in_coin > 0 and 0 < tp_scale_fraction <= 1.0:
-        tp_px_trig = entry_px + atr * _tp_mult if is_buy else entry_px - atr * _tp_mult
-        tp_size = size_in_coin * tp_scale_fraction
-        tp_res = place_hl_trigger_order(is_buy, tp_size, tp_px_trig, "tp", coin)
-        if tp_res.get("ok"):
-            logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
-                        f"at {tp_px_trig} ({_tp_mult}x ATR)")
+        try:
+            tp_px_trig = bracket_price(entry_px, atr, _tp_mult, is_buy, "tp")
+        except ValueError as exc:
+            # The pre-order mid-price guard normally catches this. If the actual
+            # fill changes the geometry, never rest an immediate-fill TP; the
+            # backup SL and DSL loop remain armed.
+            logger.critical(f"[executor] {coin}: TP bracket unusable at fill "
+                            f"{entry_px} ({exc}); skipping TP, SL/DSL remain armed")
         else:
-            logger.error(f"[executor] TP scale-out FAILED for {coin}: {tp_res.get('error')}")
+            tp_size = size_in_coin * tp_scale_fraction
+            tp_res = place_hl_trigger_order(is_buy, tp_size, tp_px_trig, "tp", coin)
+            if tp_res.get("ok"):
+                logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
+                            f"at {tp_px_trig} ({_tp_mult}x ATR)")
+            else:
+                logger.error(f"[executor] TP scale-out FAILED for {coin}: {tp_res.get('error')}")
 
     # Ledger/memory stop level = what we ACTUALLY rested on the exchange (CA-12), so
     # the ledger can be audited against the real trigger. If nothing was rested (the

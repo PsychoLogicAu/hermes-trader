@@ -66,7 +66,7 @@ def config_file(tmp_path, monkeypatch):
 def _stub_exchange(monkeypatch):
     from hermes_trader.client import exchange
 
-    calls = {"orders": [], "triggers": [], "leverage": []}
+    calls = {"orders": [], "triggers": [], "leverage": [], "order_kwargs": []}
     monkeypatch.setattr(exchange, "get_hl_price", lambda coin: 100.0)
     monkeypatch.setattr(exchange, "get_hl_atr", lambda *args: 2.0)
     monkeypatch.setattr(
@@ -76,9 +76,10 @@ def _stub_exchange(monkeypatch):
     monkeypatch.setattr(exchange, "min_entry_notional_usd", lambda *args: 0.0)
     monkeypatch.setattr(exchange, "entry_size_for_notional", lambda *args: 1.0)
 
-    def place_hl_order(is_buy, size, px, coin):
-        calls["orders"].append((is_buy, size, px, coin))
-        return {"ok": True, "avg_px": px, "total_sz": size}
+    def place_hl_order(is_buy, size, mid_price, coin, **kwargs):
+        calls["orders"].append((is_buy, size, mid_price, coin))
+        calls["order_kwargs"].append(kwargs)
+        return {"ok": True, "avg_px": mid_price, "total_sz": size}
 
     def place_hl_trigger_order(is_buy, size, px, kind, coin):
         calls["triggers"].append((is_buy, size, px, kind, coin))
@@ -157,6 +158,7 @@ def test_place_order_rejects_unsafe_atr_before_entry(config_file, monkeypatch, k
     with pytest.raises(HTTPException) as exc:
         asyncio.run(server.place_order(_Request(body)))
     assert exc.value.status_code == 400
+    assert calls["leverage"] == []
     assert calls["orders"] == []
     assert calls["triggers"] == []
 
@@ -178,6 +180,50 @@ def test_place_order_places_validated_brackets(config_file, monkeypatch):
         {"type": "SL", "price": 97.0, "ok": True},
         {"type": "TP", "price": 104.0, "ok": True},
     ]
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_place_order_rejects_tiny_positive_brackets_before_entry(config_file, monkeypatch, side):
+    from hermes_trader import server
+
+    config_file.write_text(json.dumps({"sl_atr_mult": 1e-20, "tp_atr_mult": 1e-20}))
+    calls = _stub_exchange(monkeypatch)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": side, "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 400
+    assert calls["leverage"] == []
+    assert calls["orders"] == []
+    assert calls["triggers"] == []
+
+
+def test_place_order_flattens_when_fill_makes_brackets_collapse(config_file, monkeypatch):
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    # Valid at mid=100, but rounds onto entry=1e12 after the mocked fill.
+    config_file.write_text(json.dumps({"sl_atr_mult": 1e-10, "tp_atr_mult": 1e-10}))
+    calls = _stub_exchange(monkeypatch)
+
+    def place_with_large_fill(is_buy, size, mid_price, coin, **kwargs):
+        calls["orders"].append((is_buy, size, mid_price, coin))
+        calls["order_kwargs"].append(kwargs)
+        if len(calls["orders"]) == 1:
+            return {"ok": True, "avg_px": 1e12, "total_sz": size}
+        return {"ok": True, "avg_px": mid_price, "total_sz": size}
+
+    monkeypatch.setattr(exchange, "place_hl_order", place_with_large_fill)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 409
+    assert len(calls["orders"]) == 2
+    assert calls["orders"][0][0] is True
+    assert calls["orders"][1][0] is False
+    assert calls["order_kwargs"][1].get("reduce_only") is True
+    assert calls["triggers"] == []
 
 
 def test_band_chart_uses_guarded_atr_mult(caplog):
@@ -204,3 +250,52 @@ def test_strategy_grid_uses_guarded_sl_atr_mult(caplog):
     option = current_option({"sl_atr_mult": 10 ** 400})
     assert option["sl_atr_mult"] == 1.5
     assert "sl_atr_mult" in caplog.text
+
+
+@pytest.mark.parametrize("script", [
+    BAND_CHART,
+    STRATEGY_GRID,
+    ROOT / "scripts" / "band_snapback_backtest.py",
+    ROOT / "scripts" / "band_snapback_grid.py",
+    ROOT / "scripts" / "backtest_logged.py",
+])
+def test_analysis_scripts_import_shared_atr_resolver(script):
+    tree = ast.parse(script.read_text())
+    assert any(
+        isinstance(node, ast.ImportFrom)
+        and node.module == "hermes_trader.agents.config_store"
+        and any(alias.name == "resolve_atr_mult" for alias in node.names)
+        for node in tree.body
+    ), f"{script} must import resolve_atr_mult from the shared config store"
+
+
+def _chart_open_row_params(cfg, op):
+    load_params = _function_from_script(BAND_CHART, "load_band_params", {
+        "TP_ATR_MULT": 1.0,
+        "resolve_atr_mult": config_store.resolve_atr_mult,
+    })
+    helper = _function_from_script(BAND_CHART, "load_band_params_for_open_row", {
+        "load_band_params": load_params,
+        "resolve_atr_mult": config_store.resolve_atr_mult,
+        "TP_ATR_MULT": 1.0,
+    })
+    return helper(cfg, "BTC", op)
+
+
+def test_chart_uses_open_row_snapshot_multipliers():
+    params = _chart_open_row_params(
+        {"sl_atr_mult": 1.0, "tp_atr_mult": 1.0},
+        {"config_snapshot": {"sl_atr_mult": 2.0, "tp_atr_mult": 3.0}},
+    )
+    assert params["sl_atr_mult"] == 2.0
+    assert params["tp_atr_mult"] == 3.0
+    assert 100.0 + 2.0 * params["tp_atr_mult"] == 106.0
+
+
+def test_chart_legacy_open_row_uses_old_tp_default():
+    params = _chart_open_row_params(
+        {"sl_atr_mult": 2.0, "tp_atr_mult": 4.0},
+        {"config_snapshot": {"sl_atr_mult": 2.0}},
+    )
+    assert params["sl_atr_mult"] == 2.0
+    assert params["tp_atr_mult"] == 1.0
