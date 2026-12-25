@@ -11,6 +11,7 @@ def _no_side_effects(monkeypatch):
     monkeypatch.setattr(executor, "deregister_position", lambda *a: calls["deregistered"].append(a))
     monkeypatch.setattr(executor, "cancel_open_orders_for_coin", lambda c: calls["cancelled"].append(c))
     monkeypatch.setattr(executor, "record_close", lambda **kw: calls["closed"].append(kw))
+    monkeypatch.setattr(executor.memory, "record_close", lambda c: calls["closed"].append(c))
     monkeypatch.setattr(executor.time, "sleep", lambda _seconds: None)
     return calls
 
@@ -135,7 +136,7 @@ def test_close_zero_szi_requires_trusted_equity(monkeypatch, bad_equity):
     assert calls["cancelled"] == []
 
 
-@pytest.mark.parametrize("bad_entry_px", ["nan", "inf", 10 ** 400, "bad"])
+@pytest.mark.parametrize("bad_entry_px", ["nan", "inf", 10 ** 400, "bad", 0, -100, True, False])
 def test_close_rejects_bad_initial_entry_px_before_side_effects(monkeypatch, bad_entry_px):
     monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
     monkeypatch.setattr(
@@ -171,6 +172,74 @@ def test_close_malformed_postread_szi_is_not_flat(monkeypatch, bad_post_szi):
     calls = _no_side_effects(monkeypatch)
     result = executor.close_position_market("BTC")
     assert result["noop"] == "no_fill_position_still_open"
+    assert len(calls["orders"]) == 1
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+    assert calls["closed"] == []
+
+
+@pytest.mark.parametrize("bad_szi", [False, True])
+def test_flatten_and_close_reject_boolean_position_sizes(monkeypatch, bad_szi):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": bad_szi, "entryPx": "100"}}],
+        })
+    calls = _no_side_effects(monkeypatch)
+    flattened = executor.flatten_exchange_position("BTC")
+    closed = executor.close_position_market("BTC")
+    assert flattened["ok"] is False
+    assert closed["ok"] is False
+    assert calls["orders"] == []
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+
+
+@pytest.mark.parametrize("bad_fill_px", [-100, True, float("nan")])
+def test_close_invalid_fill_price_is_not_booked_or_cleaned_up(monkeypatch, bad_fill_px):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}],
+        })
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    calls = _no_side_effects(monkeypatch)
+
+    def invalid_fill(**kwargs):
+        calls["orders"].append(kwargs)
+        return {"ok": True, "avg_px": bad_fill_px, "total_sz": 1}
+
+    monkeypatch.setattr(executor, "place_hl_order", invalid_fill)
+    result = executor.close_position_market("BTC")
+    assert result["noop"] == "invalid_fill_price"
+    assert len(calls["orders"]) == 1
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+    assert calls["closed"] == []
+
+
+def test_close_overfilled_fill_is_not_confirmed_or_booked(monkeypatch):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}],
+        })
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    calls = _no_side_effects(monkeypatch)
+
+    def overfilled(**kwargs):
+        calls["orders"].append(kwargs)
+        return {"ok": True, "avg_px": 100, "total_sz": 2}
+
+    monkeypatch.setattr(executor, "place_hl_order", overfilled)
+    result = executor.close_position_market("BTC")
+    assert result["noop"] == "fill_size_unconfirmed"
     assert len(calls["orders"]) == 1
     assert calls["deregistered"] == []
     assert calls["cancelled"] == []

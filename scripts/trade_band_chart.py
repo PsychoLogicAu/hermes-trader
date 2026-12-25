@@ -50,7 +50,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hermes_trader.models.types import Candle, TriggerHit  # noqa: E402
 from hermes_trader.indicators.triggers import band_snapback, _band_ma, atr  # noqa: E402
-from hermes_trader.agents.config_store import resolve_atr_mult  # noqa: E402
+from hermes_trader.agents.config_store import resolve_atr_mult, strict_finite_float  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEDGER = os.path.join(ROOT, "trader-logs", "trades.jsonl")
@@ -154,24 +154,17 @@ def load_band_params_for_open_row(cfg: dict, coin: str, op: dict) -> dict:
     snapshot = op.get("config_snapshot") or {}
     if isinstance(snapshot, dict):
         params["sl_basis"] = snapshot.get("sl_basis")
-        try:
-            stop_pct = float(snapshot.get("sl_stop_pct"))
-        except (TypeError, ValueError, OverflowError):
-            stop_pct = None
-        params["sl_stop_pct"] = (
-            stop_pct if stop_pct is not None and math.isfinite(stop_pct) and stop_pct > 0
-            else None
-        )
+        stop_pct = strict_finite_float(snapshot.get("sl_stop_pct"))
+        params["sl_stop_pct"] = stop_pct if stop_pct is not None and stop_pct > 0 else None
         params["sl_atr_mult"] = resolve_atr_mult(
             snapshot, "sl_atr_mult", params["sl_atr_mult"])
         params["tp_atr_mult"] = resolve_atr_mult(
             snapshot, "tp_atr_mult", TP_ATR_MULT)
-        try:
-            fraction = float(snapshot.get("tp_scale_fraction", TP_SCALE_FRACTION))
-        except (TypeError, ValueError, OverflowError):
-            fraction = TP_SCALE_FRACTION
-        if not math.isfinite(fraction) or not 0.0 <= fraction <= 1.0:
-            fraction = TP_SCALE_FRACTION
+        fraction = strict_finite_float(snapshot.get("tp_scale_fraction", TP_SCALE_FRACTION))
+        if fraction is None or not 0.0 <= fraction <= 1.0:
+            # An explicitly malformed snapshot must not silently enable TP with
+            # a different fraction; suppress it rather than redraw a guessed level.
+            fraction = TP_SCALE_FRACTION if "tp_scale_fraction" not in snapshot else 0.0
         params["tp_scale_fraction"] = fraction
         raw_placed = snapshot.get("tp_placed")
         params["tp_placed"] = (
@@ -377,9 +370,11 @@ def plot_trade(coin: str, side: str, op: dict, cl: dict | None,
     tp_va = "top" if side == "long" else "bottom"
     levels = [p for p in (sl_px, tp_px) if p]
     if sl_px:
+        sl_basis_label = ("DSL stop" if bp.get("sl_basis") == "dsl_stop"
+                          else f"{bp['sl_atr_mult']:g}×ATR4h")
         ax.axhline(sl_px, color=SL_COLOR, linewidth=0.9, linestyle="--",
                    xmin=e_x / max(len(xs) - 1, 1), zorder=4)
-        ax.text(_lbl_x, sl_px, f" SL {bp['sl_atr_mult']:g}×ATR4h @{sl_px:.6g} ",
+        ax.text(_lbl_x, sl_px, f" SL {sl_basis_label} @{sl_px:.6g} ",
                 color=SL_COLOR, fontsize=7, va=sl_va, ha="left",
                 bbox=dict(boxstyle="round,pad=0.15", facecolor="#1b2129",
                           edgecolor=SL_COLOR))
@@ -480,10 +475,11 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
         atr4 = 0.0
     sign = 1 if side == "long" else -1
     entry_px = float(op["entry_px"])
-    if bp.get("sl_basis") == "dsl_stop" and bp.get("sl_stop_pct") is not None:
-        # The executor's backup SL can be DSL-based; draw that percentage level,
-        # not an ATR multiplier that was never rested.
-        sl_px = entry_px - sign * entry_px * bp["sl_stop_pct"] / 100.0
+    if bp.get("sl_basis") == "dsl_stop":
+        # A malformed/missing DSL snapshot must not fall back to a different
+        # ATR stop; suppress the level instead of drawing a guessed bracket.
+        sl_px = (entry_px - sign * entry_px * bp["sl_stop_pct"] / 100.0
+                 if bp.get("sl_stop_pct") is not None else None)
     else:
         sl_px = (entry_px - sign * bp["sl_atr_mult"] * atr4) if atr4 > 0 else None
     tp_px = (
@@ -500,8 +496,9 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
     plot_trade(coin, side, op, cl, candles, interval, bp, state, sl_px, tp_px, atr4, path)
     print(f"[{coin}] band verdict @ entry: {state.get('reason')}")
     if atr4 > 0:
+        sl_text = f"{sl_px:.6g}" if sl_px is not None else "none"
         tp_text = f"{tp_px:.6g}" if tp_px is not None else "none"
-        print(f"[{coin}] ATR4h @{entry_dt(e_dt)} {atr4:.6g} — SL {sl_px:.6g}, TP {tp_text}")
+        print(f"[{coin}] ATR4h @{entry_dt(e_dt)} {atr4:.6g} — SL {sl_text}, TP {tp_text}")
     print(f"[{coin}] chart: {path}")
     return path
 

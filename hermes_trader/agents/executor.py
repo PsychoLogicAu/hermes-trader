@@ -25,6 +25,7 @@ from hermes_trader.agents.config_store import (
     read_model_profile_for_model,
     resolve_atr_mult,
     seat_gate_cfg,
+    strict_finite_float,
     validate_tp_scale_fraction,
 )
 from hermes_trader.agents.config_store import (
@@ -519,12 +520,14 @@ def _tp_scale_fraction_setting(config: Dict[str, Any]) -> float:
 
 
 def _finite_float(value: Any) -> float | None:
-    """Coerce a numeric value, returning None for malformed/non-finite input."""
-    try:
-        result = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return result if math.isfinite(result) else None
+    """Strict numeric coercion shared with the server execution paths."""
+    return strict_finite_float(value)
+
+
+def _same_fill_size(filled: float | None, requested: float | None) -> bool:
+    """Reconcile a fill to the requested size, allowing only float rounding."""
+    return (filled is not None and requested is not None
+            and math.isclose(filled, requested, rel_tol=1e-9, abs_tol=1e-12))
 
 
 def bracket_price(entry_px: float, atr: float, mult: float, is_buy: bool, kind: str) -> float:
@@ -1399,11 +1402,8 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
 
 def _confirmed_positive_equity(state: Dict[str, Any]) -> bool:
     """True only when the account read contains finite, positive equity."""
-    try:
-        equity = float(state.get("equity") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    return math.isfinite(equity) and equity > 0
+    equity = _finite_float(state.get("equity"))
+    return equity is not None and equity > 0
 
 
 def flatten_exchange_position(coin: str) -> Dict[str, Any]:
@@ -3137,9 +3137,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     is_buy = trade_side == "long"
 
     # Fetch live mid if legacy sizing did not already need it for ATR sizing.
-    if mid_price <= 0:
-        mid_price = get_hl_price(coin)
-        if mid_price <= 0:
+    mid_price = _finite_float(mid_price)
+    if mid_price is None or mid_price <= 0:
+        mid_price = _finite_float(get_hl_price(coin))
+        if mid_price is None or mid_price <= 0:
             return {"executed": False, "mode": mode, "analysis_id": analysis["id"],
                     "reason": f"invalid_price_for_{coin}"}
 
@@ -3194,6 +3195,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 "reason": f"invalid_bracket_geometry ({exc})",
             }
 
+    requested_size = size_in_coin
     set_leverage(coin, leverage)
     order_res = place_hl_order(is_buy, size_in_coin, mid_price, coin)
 
@@ -3207,13 +3209,16 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     arrival_mid = _finite_float(mid_price) or 0.0
     filled_px = _finite_float(order_res.get("avg_px"))
     filled_size = _finite_float(order_res.get("total_sz"))
+    size_mismatch = (filled_size is not None
+                     and not _same_fill_size(filled_size, requested_size))
     if (filled_px is None or filled_size is None
-            or filled_px <= 0 or filled_size <= 0):
+            or filled_px <= 0 or filled_size <= 0 or size_mismatch):
         # Every incomplete/zero fill shape is ambiguous: the exchange may have
         # filled, so reconcile through the confirmed reduce-only flatten helper.
         # A bare ok-without-details is never booked as a successful entry.
         no_detail = order_res.get("avg_px") is None and order_res.get("total_sz") is None
-        reason = "no_fill" if no_detail else "invalid_fill"
+        reason = ("fill_size_mismatch" if size_mismatch
+                  else "no_fill" if no_detail else "invalid_fill")
         try:
             flatten = flatten_exchange_position(coin)
         except Exception as exc:
@@ -5898,10 +5903,12 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         # A LIVE tracker here means the position left the exchange WITHOUT this
         # function. The settle helper keeps trackers on an untrusted read (including
         # inf/nan equity) instead of destroying the evidence.
+        if not _confirmed_positive_equity(state):
+            if _settle_exchange_side_flat(coin, state):
+                return {"ok": False, "coin": coin, "noop": "already_flat_settle_pending"}
+            return {"ok": False, "coin": coin, "error": "account_read_unconfirmed"}
         if _settle_exchange_side_flat(coin, state):
             return {"ok": True, "coin": coin, "noop": "already_flat_settle_pending"}
-        if not _confirmed_positive_equity(state):
-            return {"ok": False, "coin": coin, "error": "account_read_unconfirmed"}
         # Nothing to settle — drop any stale tracker so we don't keep retrying.
         deregister_position(coin, "long")
         deregister_position(coin, "short")
@@ -5909,7 +5916,7 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
 
     szi = _finite_float(pos["position"].get("szi"))
     entry_px = _finite_float(pos["position"].get("entryPx"))
-    if szi is None or entry_px is None:
+    if szi is None or entry_px is None or entry_px <= 0:
         return {"ok": False, "coin": coin, "error": "bad_szi"}
     if szi == 0:
         if not _confirmed_positive_equity(state):
@@ -5943,48 +5950,21 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                             "entry_px": entry_px, "leverage": leverage}
 
     if res.get("ok"):
-        fill_px = _finite_float(res.get("avg_px"))
-        if fill_px and entry_px > 0:
-            # A partial or unknown-size close is NOT proof that the book is
-            # flat. Keep the tracker/brackets and do not book a guessed CLOSE;
-            # rehydrate/exchange-side settlement reconciles the residual next cycle.
-            try:
-                _filled_sz = float(res.get("total_sz") or 0)
-            except (TypeError, ValueError, OverflowError):
-                _filled_sz = 0.0
-            _requested_sz = abs(szi)
-            if not math.isfinite(_filled_sz) or _filled_sz <= 0:
-                out["noop"] = "fill_size_unconfirmed"
-                logger.warning(f"[executor] {coin} close: unknown fill size "
-                               f"{res.get('total_sz')!r}; tracker + bracket KEPT, "
-                               "no CLOSE booked")
-                return out
-            if _filled_sz < _requested_sz:
-                # A real partial fill may book its realized slice below, but it is
-                # explicitly NOT a confirmed flat book: keep tracker + bracket.
-                out["noop"] = "partial_fill_position_still_open"
-                logger.warning(f"[executor] {coin} close: partial fill "
-                               f"{_filled_sz:g} of requested {_requested_sz:g}; "
-                               "booking slice only, tracker + bracket KEPT")
-        # A close with NO fill evidence (ok:True but no avgPx — the reduce-only
-        # order matched nothing because the position was already gone) must be
-        # verified against the exchange before it is treated as a close. Without
-        # this, a no-op close of a position that's already flat still drops the
-        # tracker, cancels the SL/TP bracket, and reports ok:True — and anything
-        # downstream that books a realized row on that result would record a
-        # close the exchange never saw (2026-08-23: the ARB-short rows with no
-        # OPEN and no matching fill).
-        if not (fill_px and entry_px > 0):
+        raw_fill_px = res.get("avg_px")
+        raw_fill_sz = res.get("total_sz")
+        fill_px = _finite_float(raw_fill_px)
+        filled_sz = _finite_float(raw_fill_sz)
+        requested_sz = abs(szi)
+
+        if raw_fill_px is None and raw_fill_sz is None:
+            # A close with NO fill evidence (ok:True but no avgPx/total_sz) is
+            # verified against the exchange before it is treated as a close.
             post = fetch_account_state(user, include_hip3=True) or {}
-            # A failed read looks exactly like a flat account (empty
-            # asset_positions). Require positive equity to trust the read:
-            # on a read failure the tracker + SL/TP bracket MUST stay —
-            # rehydrate_from_exchange reconciles next cycle.
             if not _confirmed_positive_equity(post):
                 logger.error(f"[executor] {coin} close: no fill evidence AND "
-                             f"post-close account read failed/empty — cannot "
-                             f"confirm flat; tracker + bracket KEPT (reconciles "
-                             f"next cycle)")
+                             "post-close account read failed/empty — cannot "
+                             "confirm flat; tracker + bracket KEPT")
+                out["ok"] = False
                 out["noop"] = "no_fill_postread_failed"
                 return out
             post_pos = next(
@@ -5996,17 +5976,10 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             if post_pos:
                 post_szi = _finite_float(post_pos["position"].get("szi"))
             if post_pos and (post_szi is None or post_szi != 0):
-                # Still open OR unparseable: never turn a malformed post-read
-                # size into a confirmed flat cleanup.
                 logger.warning(f"[executor] {coin} close: no fill evidence and "
                                f"post-read position size {post_szi!r} — no-op, tracker kept")
                 out["noop"] = "no_fill_position_still_open"
                 return out
-            # Confirmed flat (positive-equity read). If a tracker is still
-            # alive, the position left the exchange via a trigger fill —
-            # settle it before dropping the tracker (same UNI shape; the
-            # equity>0 guard above already satisfies the helper's trust
-            # rule, so the only pending case here is fill-propagation lag).
             if _settle_exchange_side_flat(coin, post):
                 out["noop"] = "already_flat_settle_pending"
                 return out
@@ -6015,19 +5988,41 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             out["noop"] = "no_fill_position_already_flat"
             return out
 
-        # Partial fills have already been marked still-open above; only a full
-        # close may deregister the tracker and cancel the bracket.
-        try:
-            _filled_sz = float(res.get("total_sz") or 0)
-        except (TypeError, ValueError, OverflowError):
-            _filled_sz = 0.0
-        _requested_sz = abs(szi)
-        _partial = 0 < _filled_sz < _requested_sz
-        _closed_sz = _filled_sz if _partial else _requested_sz
+        # Invalid fill details are not evidence of a flat book. In particular,
+        # negative/boolean/NaN prices and sizes must not be booked or cleaned up.
+        if fill_px is None or fill_px <= 0:
+            out["noop"] = "invalid_fill_price"
+            logger.warning(f"[executor] {coin} close: invalid fill price "
+                           f"{raw_fill_px!r}; tracker + bracket KEPT")
+            return out
+        if filled_sz is None or filled_sz <= 0:
+            out["noop"] = "fill_size_unconfirmed"
+            logger.warning(f"[executor] {coin} close: unknown fill size "
+                           f"{raw_fill_sz!r}; tracker + bracket KEPT, no CLOSE booked")
+            return out
+        if filled_sz > requested_sz and not math.isclose(
+                filled_sz, requested_sz, rel_tol=1e-9, abs_tol=1e-12):
+            out["noop"] = "fill_size_unconfirmed"
+            logger.warning(f"[executor] {coin} close: overfilled close "
+                           f"{filled_sz:g} of requested {requested_sz:g}; "
+                           "no confirmation or CLOSE booked")
+            return out
+
+        _partial = (filled_sz < requested_sz and not math.isclose(
+            filled_sz, requested_sz, rel_tol=1e-9, abs_tol=1e-12))
+        _closed_sz = filled_sz if _partial else requested_sz
+        if _partial:
+            # A real partial fill may book its realized slice below, but it is
+            # explicitly NOT a confirmed flat book: keep tracker + bracket.
+            out["noop"] = "partial_fill_position_still_open"
+            logger.warning(f"[executor] {coin} close: partial fill "
+                           f"{filled_sz:g} of requested {requested_sz:g}; "
+                           "booking slice only, tracker + bracket KEPT")
+
+        # Full close — drop the tracker and clear the stranded reduce-only
+        # SL/TP bracket so stale orders don't reject a future reduce-only
+        # order on this coin.
         if not _partial:
-            # Full close — drop the tracker and clear the stranded reduce-only
-            # SL/TP bracket so stale orders don't reject a future reduce-only
-            # order on this coin.
             deregister_position(coin, side)
             cancel_open_orders_for_coin(coin)
             # BOOKING dedupe (B.36): a second booked full close of the SAME

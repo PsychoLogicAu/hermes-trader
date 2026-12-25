@@ -231,6 +231,37 @@ def parse_scalar_float(lexeme: str) -> Any:
     return value
 
 
+def strict_finite_float(raw: Any) -> float | None:
+    """Strict numeric coercion for execution paths.
+
+    Reject booleans, non-ASCII numerals, malformed/non-finite values, overflow,
+    and nonzero JSON numbers that underflow to zero. The last rule prevents a
+    malformed tiny value from being silently mistaken for an explicit zero.
+    """
+    if isinstance(raw, bool) or isinstance(raw, JsonUnderflowFloat):
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or not text.isascii():
+            return None
+        try:
+            value = float(text)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if value == 0.0:
+            significand = text.lower().split("e", 1)[0]
+            if any(char in "123456789" for char in significand):
+                return None
+    elif isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    return value if math.isfinite(value) else None
+
+
 ATR_MULT_MAX = 10.0
 
 
@@ -242,20 +273,10 @@ def validate_atr_mult(key: str, raw: Any) -> float:
     ``OverflowError``; booleans are rejected explicitly because ``float(True)``
     would otherwise turn a malformed knob into 1.0.
     """
-    if isinstance(raw, bool):
+    value = strict_finite_float(raw)
+    if value is None or value <= 0 or value > ATR_MULT_MAX:
         raise ValueError(
-            f"{key}={raw!r} is boolean; expected a finite number in (0, {ATR_MULT_MAX}]"
-        )
-    try:
-        value = float(raw)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(
-            f"{key}={raw!r} is not numeric; expected a finite number in (0, {ATR_MULT_MAX}]"
-        ) from exc
-    if not math.isfinite(value) or value <= 0 or value > ATR_MULT_MAX:
-        raise ValueError(
-            f"{key}={raw!r} is non-finite, non-positive or above the "
-            f"{ATR_MULT_MAX}x ceiling"
+            f"{key}={raw!r} is not a finite number in (0, {ATR_MULT_MAX}]"
         )
     return value
 
@@ -266,14 +287,9 @@ def validate_tp_scale_fraction(raw: Any) -> float:
     Shared by executor and every config writer: booleans, null, malformed
     strings, NaN/infinity and out-of-range values are rejected before persistence.
     """
-    if isinstance(raw, bool):
-        raise ValueError("tp_scale_fraction must be a finite number in [0, 1]")
-    try:
-        value = float(raw)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"invalid tp_scale_fraction: {raw!r}") from exc
-    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-        raise ValueError(f"tp_scale_fraction out of range: {raw!r}")
+    value = strict_finite_float(raw)
+    if value is None or not 0.0 <= value <= 1.0:
+        raise ValueError(f"invalid tp_scale_fraction: {raw!r}")
     return value
 
 
@@ -640,7 +656,15 @@ def write_agent_config(cfg: Dict[str, Any]) -> None:
     if "tp_scale_fraction" in cfg:
         cfg["tp_scale_fraction"] = validate_tp_scale_fraction(cfg["tp_scale_fraction"])
     tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(config_jsonable(cfg), f, indent=2, allow_nan=False)
-    os.replace(tmp, CONFIG_PATH)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(config_jsonable(cfg), f, indent=2, allow_nan=False)
+        os.replace(tmp, CONFIG_PATH)
+    except Exception:
+        # Do not leave a root-owned/partial temp file after a failed write.
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     logger.info(f"[config] written {len(cfg)} keys to {CONFIG_PATH}")

@@ -50,7 +50,8 @@ from hermes_trader.agents.config_store import (  # noqa: E402
     validate_atr_mult, write_agent_config,
 )
 from hermes_trader.agents.executor import (  # noqa: E402
-    _finite_float, flatten_exchange_position, maybe_execute, validate_bracket_geometry,
+    _finite_float, _same_fill_size, close_position_market, flatten_exchange_position,
+    maybe_execute, validate_bracket_geometry,
 )
 from hermes_trader.agents.memory import memory                        # noqa: E402
 from hermes_trader.agents.perception import scan_once                 # noqa: E402
@@ -573,6 +574,7 @@ async def place_order(request: Request):
         if size_in_coin is None or size_in_coin <= 0:
             raise HTTPException(400, "invalid order size")
 
+        requested_size = size_in_coin
         set_leverage(coin, leverage)
         result = place_hl_order(is_buy, size_in_coin, mid_price, coin)
 
@@ -581,7 +583,10 @@ async def place_order(request: Request):
 
         fill_px = _finite_float(result.get("avg_px"))
         fill_sz = _finite_float(result.get("total_sz"))
-        if fill_px is None or fill_sz is None or fill_px <= 0 or fill_sz <= 0:
+        fill_size_mismatch = (fill_sz is not None
+                              and not _same_fill_size(fill_sz, requested_size))
+        if (fill_px is None or fill_sz is None or fill_px <= 0 or fill_sz <= 0
+                or fill_size_mismatch):
             try:
                 flatten = flatten_exchange_position(coin)
             except Exception as exc:
@@ -691,49 +696,22 @@ async def close_position(request: Request):
         raise HTTPException(400, "invalid JSON")
 
     coin = (body.get("coin") or "BTC").upper()
-    user = resolve_user_address()
 
     try:
-        from hermes_trader.client.exchange import get_hl_price, place_hl_order
-
-        # include_hip3=True so a manual close request for xyz:MU/vntl:* can
-        # locate the position on the right dex; main-only would 404 every
-        # HIP-3 close.
-        state = fetch_account_state(user, include_hip3=True)
-        pos = None
-        for p in (state.get("asset_positions") or []):
-            p_coin = p.get("position", {}).get("coin", "")
-            if p_coin == coin:
-                pos = p
-                break
-
-        if not pos:
-            raise HTTPException(400, f"no open position for {coin}")
-
-        szi = float(pos.get("position", {}).get("szi", "0"))
-        if szi == 0:
-            raise HTTPException(400, f"no open position for {coin}")
-
-        is_long = szi > 0
-        mid_price = get_hl_price(coin)
-        if mid_price <= 0:
-            raise HTTPException(400, f"invalid price for {coin}")
-
-        # Close: trade in the opposite direction.
-        result = place_hl_order(
-            is_buy=not is_long,
-            size=abs(szi),
-            mid_price=mid_price,
-            coin=coin,
-        )
-
+        # Use the same confirmed-state and fill guards as automatic closes. The
+        # old handler parsed raw floats itself and could place NaN/boolean sizes.
+        result = close_position_market(coin, "operator")
         await _append_session_log({
             "event": "close_position",
             "coin": coin,
             "ok": result.get("ok"),
         })
-
-        return JSONResponse(content={**result, "coin": coin, "side": "long" if is_long else "short"})
+        if not result.get("ok"):
+            raise HTTPException(
+                400, result.get("error") or result.get("noop") or "close failed")
+        if result.get("noop") in {"already_flat", "zero_szi", "zero_szi_settle_pending"}:
+            raise HTTPException(400, f"no open position for {coin}")
+        return JSONResponse(content={**result, "coin": coin})
     except HTTPException:
         raise
     except Exception as e:

@@ -402,6 +402,24 @@ def test_snapshot_records_disabled_tp(monkeypatch):
     assert [t for t in captured.get("triggers", []) if t["kind"] == "tp"] == []
 
 
+@pytest.mark.parametrize("fill_size", [5.0, 20.0, True, -5.0, float("nan")])
+def test_entry_fill_size_mismatch_flattens_without_brackets(monkeypatch, fill_size):
+    ex, captured, _ = _exec_baseline(monkeypatch)
+    triggers = []
+
+    def mismatched_fill(is_buy, size, mid, coin):
+        captured["size"] = size
+        return {"ok": True, "avg_px": mid, "total_sz": fill_size}
+
+    monkeypatch.setattr(ex, "place_hl_order", mismatched_fill)
+    monkeypatch.setattr(
+        ex, "place_hl_trigger_order",
+        lambda *a, **k: triggers.append((a, k)) or {"ok": True})
+    res = ex.maybe_execute(_analysis())
+    assert res.get("executed") is False, res
+    assert triggers == []
+
+
 def test_post_fill_tp_geometry_marks_snapshot_not_placed(monkeypatch):
     snaps = []
     monkeypatch.setattr(

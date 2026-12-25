@@ -226,6 +226,10 @@ def test_place_order_rejects_unsafe_atr_before_entry(config_file, monkeypatch, k
 @pytest.mark.parametrize("fill", [
     {"avg_px": 100.0},
     {"avg_px": 100.0, "total_sz": 0.0},
+    {"avg_px": 100.0, "total_sz": 0.5},
+    {"avg_px": 100.0, "total_sz": 2.0},
+    {"avg_px": 100.0, "total_sz": True},
+    {"avg_px": True, "total_sz": 1.0},
     {"avg_px": 0.0, "total_sz": 1.0},
     {},
 ])
@@ -249,6 +253,27 @@ def test_place_order_reconciles_incomplete_fill(config_file, monkeypatch, fill):
     assert exc.value.status_code == 409
     assert len(calls["orders"]) == 2
     assert calls["triggers"] == []
+
+
+def test_manual_close_uses_shared_state_validation(monkeypatch):
+    from hermes_trader import server
+    from hermes_trader.agents import executor
+
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": float("nan"),
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "nan", "entryPx": "bad"}}],
+        })
+    orders = []
+    monkeypatch.setattr(
+        executor, "place_hl_order", lambda *a, **k: orders.append((a, k)) or {"ok": True})
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.close_position(_Request({"coin": "BTC"})))
+    assert exc.value.status_code == 400
+    assert orders == []
 
 
 @pytest.mark.parametrize("bad_leverage", [1.5, "1.5", 0, -1, True, "bad", float("nan"), 10 ** 400])
@@ -280,7 +305,7 @@ def test_place_order_rejects_malformed_risk_before_leverage(config_file, monkeyp
     assert calls["triggers"] == []
 
 
-@pytest.mark.parametrize("bad_atr", [None, "bad"])
+@pytest.mark.parametrize("bad_atr", [None, "bad", True, float("nan"), 10 ** 400, "1e-999"])
 def test_place_order_rejects_nonnumeric_atr_cleanly(config_file, monkeypatch, bad_atr):
     from hermes_trader import server
     from hermes_trader.client import exchange
@@ -439,25 +464,44 @@ def _assert_shared_atr_resolver(script):
         )
         for node in ast.walk(tree)
     ), f"{script} must not import a different resolve_atr_mult binding"
-    assert not any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and (
-            node.name == "resolve_atr_mult"
-            or any(arg.arg == "resolve_atr_mult"
-                   for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
-            or (node.args.vararg is not None and node.args.vararg.arg == "resolve_atr_mult")
-            or (node.args.kwarg is not None and node.args.kwarg.arg == "resolve_atr_mult")
-        )
-        for node in ast.walk(tree)
-    ), f"{script} must not define or parameterize a local resolve_atr_mult override"
-    assert not any(
-        isinstance(node, (ast.Assign, ast.AnnAssign))
-        and any(isinstance(target, ast.Name) and target.id == "resolve_atr_mult"
-                for target in (
-                    node.targets if isinstance(node, ast.Assign) else [node.target]
-                ))
-        for node in ast.walk(tree)
-    ), f"{script} must not assign over the shared resolve_atr_mult import"
+    def binds_resolver(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = getattr(node, "args", None)
+            if getattr(node, "name", None) == "resolve_atr_mult":
+                return True
+            if args is not None and (
+                any(arg.arg == "resolve_atr_mult"
+                    for arg in args.posonlyargs + args.args + args.kwonlyargs)
+                or (args.vararg is not None and args.vararg.arg == "resolve_atr_mult")
+                or (args.kwarg is not None and args.kwarg.arg == "resolve_atr_mult")
+            ):
+                return True
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(part, ast.Name) and part.id == "resolve_atr_mult"
+                   for target in targets for part in ast.walk(target)):
+                return True
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            if any(isinstance(part, ast.Name) and part.id == "resolve_atr_mult"
+                   for part in ast.walk(node.target)):
+                return True
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            if any(item.optional_vars is not None and any(
+                    isinstance(part, ast.Name) and part.id == "resolve_atr_mult"
+                    for part in ast.walk(item.optional_vars)) for item in node.items):
+                return True
+        if isinstance(node, ast.ExceptHandler) and node.name == "resolve_atr_mult":
+            return True
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            return "resolve_atr_mult" in node.names
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+            return getattr(node, "name", None) == "resolve_atr_mult"
+        return False
+
+    assert not any(binds_resolver(node) for node in ast.walk(tree)), (
+        f"{script} must not define, parameterize, or assign a local "
+        "resolve_atr_mult override"
+    )
 
 
 @pytest.mark.parametrize("script", [
@@ -478,6 +522,13 @@ def test_analysis_scripts_import_shared_atr_resolver(script):
     "from hermes_trader.agents.config_store import resolve_atr_mult\n"
     "def f(resolve_atr_mult):\n"
     "    return resolve_atr_mult\n",
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "f = lambda resolve_atr_mult: resolve_atr_mult\n",
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "resolve_atr_mult += 1\n",
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "for resolve_atr_mult in []:\n"
+    "    pass\n",
 ])
 def test_resolver_ast_pin_rejects_nested_import_and_parameter_overrides(tmp_path, source):
     script = tmp_path / "mutated.py"
@@ -494,6 +545,7 @@ def _chart_open_row_params(cfg, op):
     helper = _function_from_script(BAND_CHART, "load_band_params_for_open_row", {
         "load_band_params": load_params,
         "resolve_atr_mult": config_store.resolve_atr_mult,
+        "strict_finite_float": config_store.strict_finite_float,
         "TP_ATR_MULT": 1.0,
         "TP_SCALE_FRACTION": 0.5,
         "math": math,
@@ -527,6 +579,12 @@ def test_chart_legacy_open_row_uses_old_tp_default():
       "sl_basis": "dsl_stop", "sl_stop_pct": 5.0,
       "tp_scale_fraction": 0.25, "tp_placed": True}, 95.0, 104.0, 0.25),
     ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
+      "sl_basis": "dsl_stop", "sl_stop_pct": None,
+      "tp_scale_fraction": 0.25, "tp_placed": True}, None, 106.0, 0.25),
+    ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
+      "sl_basis": "dsl_stop", "sl_stop_pct": True,
+      "tp_scale_fraction": 0.25, "tp_placed": True}, None, 106.0, 0.25),
+    ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
       "tp_scale_fraction": 0.0, "tp_placed": False}, 96.0, None, 0.0),
     ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
       "tp_scale_fraction": 0.25, "tp_placed": False}, 96.0, None, 0.25),
@@ -541,6 +599,7 @@ def test_render_one_uses_open_row_tp_presence(
     open_params = _function_from_script(BAND_CHART, "load_band_params_for_open_row", {
         "load_band_params": load_params,
         "resolve_atr_mult": config_store.resolve_atr_mult,
+        "strict_finite_float": config_store.strict_finite_float,
         "TP_ATR_MULT": 1.0,
         "TP_SCALE_FRACTION": 0.5,
         "math": math,
@@ -587,11 +646,13 @@ def test_render_one_uses_open_row_tp_presence(
 
 @pytest.mark.parametrize("bad", [
     None, "false", True, float("nan"), float("inf"), -0.1, 1.1, 10 ** 400,
+    "1e-999", config_store.parse_json_float("1e-999"),
 ])
 def test_write_agent_config_rejects_invalid_tp_scale_fraction(config_file, bad):
     with pytest.raises(ValueError):
         config_store.write_agent_config({"tp_scale_fraction": bad})
     assert json.loads(config_file.read_text()) == {"sl_atr_mult": 1.5}
+    assert not pathlib.Path(f"{config_file}.tmp").exists()
 
 
 @pytest.mark.parametrize("good", [0.0, 0.25, 1.0, "0.5"])
@@ -606,3 +667,4 @@ def test_write_agent_config_rejects_unrelated_nonfinite(config_file, bad_value):
     with pytest.raises(ValueError):
         config_store.write_agent_config({"other": bad_value})
     assert json.loads(config_file.read_text()) == {"sl_atr_mult": 1.5}
+    assert not pathlib.Path(f"{config_file}.tmp").exists()
