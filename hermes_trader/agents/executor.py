@@ -468,6 +468,9 @@ def select_exit_params(dsl_config: Dict[str, Any], regime: str,
     76%→61%). An unrecognised scope value fails SAFE to scalp. `enabled`
     remains the master switch: off ⇒ scalp for everyone, scope irrelevant.
     Returns (protect_pct, retrace_threshold, phase2_tiers_raw, label)."""
+    # Keep direct callers fail-closed too; maybe_execute has already normalized
+    # the same block, and this second pass is idempotent.
+    dsl_config = normalize_dsl_config(dsl_config)
     base_protect = dsl_config.get("protect_pct", 1.5)
     base_retrace = dsl_config.get("retrace_threshold", 0.30)
     base_tiers = dsl_config.get("phase2_tiers")
@@ -1274,8 +1277,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # open the order and then crash in select_exit_params before the backup SL
     # or the DSL tracker was registered.
     try:
-        normalize_dsl_config(config.get("dsl_exit"))
-    except DslConfigError as _dsl_cfg_e:
+        config = dict(config)
+        config["dsl_exit"] = normalize_dsl_config(config.get("dsl_exit"))
+    except (DslConfigError, OverflowError) as _dsl_cfg_e:
         logger.warning(
             f"[executor] {analysis.get('coin')}: refusing entry — invalid "
             f"dsl_exit config: {_dsl_cfg_e}")
