@@ -329,6 +329,14 @@ def test_flatten_noop_still_open_is_not_reported_cleared(monkeypatch):
     assert out["sl_missing"] is True
 
 
+def test_flatten_partial_or_unknown_noop_is_not_reported_cleared(monkeypatch):
+    for noop in ("partial_fill_position_still_open", "fill_size_unconfirmed"):
+        out, _, _, cancels = _place(monkeypatch, trigger_ok=False, close_noop=noop)
+        assert out["auto_closed"] is False, noop
+        assert out["position_still_open"] is True, noop
+        assert cancels == [], noop
+
+
 def test_flatten_already_flat_noop_counts_as_cleared(monkeypatch):
     """The OTHER noop family means the book is flat (already_flat / zero_szi /
     duplicate_close_recent) — nothing left to protect, so the caller may skip DSL
@@ -514,6 +522,34 @@ def test_call_site_snapshot_matches_the_rested_trigger(monkeypatch):
         assert snap["sl_basis"] == res["sl_basis"], (basis, snap, res)
         assert abs(snap["sl_stop_pct"] - res["sl_stop_pct"]) < 1e-9, (basis, snap)
         assert abs(snap["sl_stop_pct"] - want_pct) < 1e-9, (basis, snap["sl_stop_pct"])
+
+
+def test_unconfirmed_backup_sl_skips_tp_and_keeps_false_snapshot(monkeypatch):
+    ex_mod, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex_mod, "get_hl_atr", lambda *a, **k: 2.0)
+    triggers = []
+
+    def _trig(is_buy, size, px, kind, coin):
+        triggers.append(kind)
+        return {"ok": kind != "sl", "error": "rejected" if kind == "sl" else None}
+
+    monkeypatch.setattr(ex_mod, "place_hl_trigger_order", _trig)
+    monkeypatch.setattr(
+        ex_mod, "close_position_market",
+        lambda coin, exit_reason="": {"ok": True, "noop": "no_fill_position_still_open"})
+    registered = []
+    monkeypatch.setattr(
+        ex_mod, "register_position", lambda coin, side, px, **k: registered.append(coin))
+    rows = []
+    monkeypatch.setattr(ex_mod, "record_open", lambda **kw: rows.append(kw))
+    cancels = []
+    monkeypatch.setattr(ex_mod, "cancel_open_orders_for_coin", lambda c: cancels.append(c))
+    res = ex_mod.maybe_execute(_analysis())
+    assert res["executed"] is True, res
+    assert triggers == ["sl", "sl"], triggers
+    assert rows and rows[0]["config_snapshot"]["tp_placed"] is False
+    assert registered == ["BTC"]
+    assert cancels == []
 
 
 def test_tracker_uses_shared_helper_for_string_roe_cap():

@@ -220,6 +220,50 @@ def test_snapshot_and_placement_agree_on_the_sl_width(monkeypatch):
     assert snaps and snaps[0]["sl_atr_mult"] == pytest.approx(2.5), snaps[0]
 
 
+@pytest.mark.parametrize("fill", [
+    {"avg_px": 100.0},
+    {"avg_px": 100.0, "total_sz": 0.0},
+    {"avg_px": 0.0, "total_sz": 1.0},
+    {},
+])
+def test_incomplete_entry_fill_is_reconciled(monkeypatch, fill):
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(
+        ex, "place_hl_order", lambda *a, **k: {"ok": True, **fill})
+    flatten_calls = []
+    monkeypatch.setattr(
+        ex, "flatten_exchange_position",
+        lambda coin: flatten_calls.append(coin) or {"ok": True})
+    rows = []
+    monkeypatch.setattr(ex, "record_open", lambda **kw: rows.append(kw))
+    res = ex.maybe_execute(_analysis())
+    assert res["executed"] is False
+    assert flatten_calls == ["BTC"]
+    assert rows == []
+    assert "flatten ok=True" in res["reason"]
+
+
+@pytest.mark.parametrize("bad_atr", [None, "bad"])
+def test_nonnumeric_atr_refuses_before_order(monkeypatch, bad_atr):
+    ex, captured, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "get_hl_atr", lambda *a, **k: bad_atr)
+    orders = []
+    monkeypatch.setattr(
+        ex, "place_hl_order",
+        lambda *a, **k: orders.append(a) or {"ok": True, "avg_px": 100, "total_sz": 1})
+    res = ex.maybe_execute(_analysis())
+    assert res["executed"] is False
+    assert "no_atr_no_stop" in res["reason"]
+    assert orders == []
+
+
+def test_numeric_string_atr_is_coerced(monkeypatch):
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "get_hl_atr", lambda *a, **k: "2")
+    res = ex.maybe_execute(_analysis())
+    assert res["executed"] is True, res
+
+
 def test_bracket_knobs_resolve_before_the_entry_is_spent(monkeypatch):
     """Instrument the real pre-spend assignments; a resolver moved after the
     entry order must make this pin fail rather than being called inside the mock."""
@@ -248,7 +292,7 @@ def test_bracket_knobs_resolve_before_the_entry_is_spent(monkeypatch):
         captured["is_buy"] = is_buy
         captured["size"] = size
         captured["coin"] = coin
-        return {"ok": True, "order_id": "OID1", "avg_px": mid}
+        return {"ok": True, "order_id": "OID1", "avg_px": mid, "total_sz": size}
 
     monkeypatch.setattr(ex, "place_hl_order", _place)
     res = ex.maybe_execute(_analysis())

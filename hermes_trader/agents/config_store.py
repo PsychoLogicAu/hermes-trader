@@ -260,6 +260,23 @@ def validate_atr_mult(key: str, raw: Any) -> float:
     return value
 
 
+def validate_tp_scale_fraction(raw: Any) -> float:
+    """Return a finite TP scale-out fraction in [0, 1] or raise ``ValueError``.
+
+    Shared by executor and every config writer: booleans, null, malformed
+    strings, NaN/infinity and out-of-range values are rejected before persistence.
+    """
+    if isinstance(raw, bool):
+        raise ValueError("tp_scale_fraction must be a finite number in [0, 1]")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid tp_scale_fraction: {raw!r}") from exc
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"tp_scale_fraction out of range: {raw!r}")
+    return value
+
+
 def resolve_atr_mult(config: Dict[str, Any], key: str, default: float, *,
                      source: str = "config") -> float:
     """Fail-safe config read: absent defaults silently, malformed falls back loudly."""
@@ -620,8 +637,10 @@ def write_agent_config(cfg: Dict[str, Any]) -> None:
     for key in ("sl_atr_mult", "tp_atr_mult"):
         if key in cfg:
             validate_atr_mult(key, cfg[key])
+    if "tp_scale_fraction" in cfg:
+        cfg["tp_scale_fraction"] = validate_tp_scale_fraction(cfg["tp_scale_fraction"])
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(config_jsonable(cfg), f, indent=2)
+        json.dump(config_jsonable(cfg), f, indent=2, allow_nan=False)
     os.replace(tmp, CONFIG_PATH)
     logger.info(f"[config] written {len(cfg)} keys to {CONFIG_PATH}")

@@ -207,6 +207,16 @@ def test_parse_order_result_extracts_avg_px_and_total_sz():
     assert g["ok"] is True and "avg_px" not in g
 
 
+def test_parse_order_result_huge_avg_px_does_not_raise():
+    from hermes_trader.client.exchange import _parse_order_result
+    filled = {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 1, "avgPx": 10 ** 400, "totalSz": "100"}}
+    ]}}}
+    out = _parse_order_result(filled)
+    assert out["ok"] is True
+    assert "avg_px" not in out and "total_sz" not in out
+
+
 # ── research verdict parsing (camelCase fallback kept intentionally) ─────
 def test_parse_verdict_json_camelcase():
     from hermes_trader.agents.research import parse_verdict
@@ -2516,7 +2526,7 @@ def _exec_baseline(monkeypatch, cfg_overrides=None, state_overrides=None):
                         lambda: {"regime": "NEUTRAL", "regimes_by_class": {}})
     def _place(is_buy, size, mid, coin):
         captured["is_buy"] = is_buy; captured["size"] = size; captured["coin"] = coin
-        return {"ok": True, "order_id": "OID1", "avg_px": mid}
+        return {"ok": True, "order_id": "OID1", "avg_px": mid, "total_sz": size}
     monkeypatch.setattr(executor, "place_hl_order", _place)
     monkeypatch.setattr(executor, "register_position", lambda *a, **k: None)
     monkeypatch.setattr(executor.memory, "track_daily_pnl", lambda *a, **k: None)

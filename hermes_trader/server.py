@@ -50,7 +50,7 @@ from hermes_trader.agents.config_store import (  # noqa: E402
     validate_atr_mult, write_agent_config,
 )
 from hermes_trader.agents.executor import (  # noqa: E402
-    flatten_exchange_position, maybe_execute, validate_bracket_geometry,
+    _finite_float, flatten_exchange_position, maybe_execute, validate_bracket_geometry,
 )
 from hermes_trader.agents.memory import memory                        # noqa: E402
 from hermes_trader.agents.perception import scan_once                 # noqa: E402
@@ -498,7 +498,12 @@ async def place_order(request: Request):
 
     side = body.get("side", "long")
     coin = (body.get("coin") or "BTC").upper()
-    leverage = body.get("leverage", 5)
+    raw_leverage = body.get("leverage", 5)
+    if isinstance(raw_leverage, bool):
+        raise HTTPException(400, "leverage must be a finite positive number")
+    leverage = _finite_float(raw_leverage)
+    if leverage is None or leverage <= 0:
+        raise HTTPException(400, "leverage must be a finite positive number")
     is_buy = side.lower() in ("long", "buy")
 
     try:
@@ -522,67 +527,81 @@ async def place_order(request: Request):
         except ValueError as exc:
             raise HTTPException(400, str(exc))
 
-        mid_price = get_hl_price(coin)
-        if mid_price <= 0:
+        mid_price = _finite_float(get_hl_price(coin))
+        if mid_price is None or mid_price <= 0:
             raise HTTPException(400, f"invalid price for {coin}")
 
-        atr = get_hl_atr("4h", 14, coin)
-        if not math.isfinite(atr) or atr <= 0:
+        atr = _finite_float(get_hl_atr("4h", 14, coin))
+        if atr is None or atr <= 0:
             raise HTTPException(400, f"invalid ATR for {coin}")
         try:
             validate_bracket_geometry(mid_price, atr, sl_mult, tp_mult, is_buy)
         except ValueError as exc:
             raise HTTPException(400, f"invalid bracket geometry: {exc}")
 
-        set_leverage(coin, leverage)
-
-        # Sizing: use riskUSD if provided, else riskPct of live equity.
+        # Validate all sizing inputs before set_leverage or any order side effect.
         risk_usd = body.get("riskUSD")
         if risk_usd is None:
-            risk_pct = body.get("riskPct", 0.01)
-            equity = await _fetch_live_equity()
+            raw_risk_pct = body.get("riskPct", 0.01)
+            if isinstance(raw_risk_pct, bool):
+                raise HTTPException(400, "riskPct must be a finite positive number")
+            risk_pct = _finite_float(raw_risk_pct)
+            if risk_pct is None or risk_pct <= 0:
+                raise HTTPException(400, "riskPct must be a finite positive number")
+            equity = _finite_float(await _fetch_live_equity())
+            if equity is None or equity < 0:
+                raise HTTPException(400, "invalid live equity")
             risk_usd = max(2, equity * risk_pct)
+        else:
+            if isinstance(risk_usd, bool):
+                raise HTTPException(400, "riskUSD must be a finite positive number")
+            risk_usd = _finite_float(risk_usd)
+            if risk_usd is None or risk_usd <= 0:
+                raise HTTPException(400, "riskUSD must be a finite positive number")
 
         position_notional = risk_usd * leverage
-        min_notional = min_entry_notional_usd(coin, mid_price)
+        if not math.isfinite(position_notional) or position_notional <= 0:
+            raise HTTPException(400, "invalid order notional")
+        min_notional = _finite_float(min_entry_notional_usd(coin, mid_price)) or 0.0
         if min_notional > 0 and position_notional < min_notional:
             raise HTTPException(
                 400,
                 f"order notional ${position_notional:.2f} is below HL minimum ${min_notional:.2f}",
             )
-        size_in_coin = entry_size_for_notional(coin, position_notional, mid_price)
+        size_in_coin = _finite_float(entry_size_for_notional(coin, position_notional, mid_price))
+        if size_in_coin is None or size_in_coin <= 0:
+            raise HTTPException(400, "invalid order size")
 
+        set_leverage(coin, leverage)
         result = place_hl_order(is_buy, size_in_coin, mid_price, coin)
 
         if not result.get("ok"):
             raise HTTPException(400, f"order failed: {result.get('error')}")
 
-        fill_error = None
-        try:
-            fill_px = float(result.get("avg_px") or 0.0)
-            fill_sz = float(result.get("total_sz") or 0.0)
-        except (TypeError, ValueError, OverflowError) as exc:
-            fill_error = str(exc)
-            fill_px = fill_sz = 0.0
-        if (fill_error is not None or not math.isfinite(fill_px)
-                or not math.isfinite(fill_sz) or fill_px < 0 or fill_sz < 0):
-            flatten = flatten_exchange_position(coin)
+        fill_px = _finite_float(result.get("avg_px"))
+        fill_sz = _finite_float(result.get("total_sz"))
+        if fill_px is None or fill_sz is None or fill_px <= 0 or fill_sz <= 0:
+            try:
+                flatten = flatten_exchange_position(coin)
+            except Exception as exc:
+                flatten = {"ok": False, "error": str(exc)}
+            fill_error = (
+                f"avg_px={result.get('avg_px')!r}, total_sz={result.get('total_sz')!r}"
+            )
             await _append_session_log({
                 "event": "place_order_invalid_fill",
                 "coin": coin,
                 "ok": flatten.get("ok"),
-                "error": fill_error or "non-finite/negative fill detail",
+                "error": fill_error,
             })
-            logger.critical(f"[server] {coin}: malformed fill details; "
+            logger.critical(f"[server] {coin}: incomplete fill details; "
                             f"flatten ok={flatten.get('ok')}")
             raise HTTPException(
                 409 if flatten.get("ok") else 500,
-                f"invalid fill details: {fill_error or 'non-finite/negative fill'}; "
-                f"flatten ok={flatten.get('ok')}",
+                f"invalid fill details ({fill_error}); flatten ok={flatten.get('ok')}",
             )
-        entry_px = fill_px if fill_px > 0 else mid_price
-        if fill_sz > 0:
-            size_in_coin = fill_sz
+        entry_px = fill_px
+        size_in_coin = fill_sz
 
         brackets = []
         if atr > 0 and size_in_coin > 0:
@@ -609,8 +628,32 @@ async def place_order(request: Request):
                     f"flatten ok={flatten.get('ok')}",
                 )
 
-            sl = place_hl_trigger_order(is_buy, size_in_coin, sl_px, "sl", coin)
-            tp = place_hl_trigger_order(is_buy, size_in_coin, tp_px, "tp", coin)
+            try:
+                sl = place_hl_trigger_order(is_buy, size_in_coin, sl_px, "sl", coin)
+            except Exception as exc:
+                sl = {"ok": False, "error": str(exc)}
+            if not sl.get("ok"):
+                try:
+                    flatten = flatten_exchange_position(coin)
+                except Exception as exc:
+                    flatten = {"ok": False, "error": str(exc)}
+                await _append_session_log({
+                    "event": "place_order_flattened_missing_sl",
+                    "coin": coin,
+                    "ok": flatten.get("ok"),
+                    "error": sl.get("error"),
+                })
+                logger.critical(f"[server] {coin}: server-side SL placement failed; "
+                                f"flatten ok={flatten.get('ok')}")
+                raise HTTPException(
+                    409 if flatten.get("ok") else 500,
+                    f"server-side SL placement failed: {sl.get('error')}; "
+                    f"flatten ok={flatten.get('ok')}",
+                )
+            try:
+                tp = place_hl_trigger_order(is_buy, size_in_coin, tp_px, "tp", coin)
+            except Exception as exc:
+                tp = {"ok": False, "error": str(exc)}
             brackets = [
                 {"type": "SL", "price": sl_px, "ok": sl.get("ok")},
                 {"type": "TP", "price": tp_px, "ok": tp.get("ok")},

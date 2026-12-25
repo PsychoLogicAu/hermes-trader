@@ -484,7 +484,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
                     out["avg_px"] = float(f["avgPx"])
                 if "totalSz" in f:
                     out["total_sz"] = float(f["totalSz"])
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
             return out
         if st.get("error"):

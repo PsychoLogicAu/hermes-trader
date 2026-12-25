@@ -149,8 +149,19 @@ def load_band_params_for_open_row(cfg: dict, coin: str, op: dict) -> dict:
     params = load_band_params(cfg, coin)
     params["tp_scale_fraction"] = TP_SCALE_FRACTION
     params["tp_placed"] = True
+    params["sl_basis"] = None
+    params["sl_stop_pct"] = None
     snapshot = op.get("config_snapshot") or {}
     if isinstance(snapshot, dict):
+        params["sl_basis"] = snapshot.get("sl_basis")
+        try:
+            stop_pct = float(snapshot.get("sl_stop_pct"))
+        except (TypeError, ValueError, OverflowError):
+            stop_pct = None
+        params["sl_stop_pct"] = (
+            stop_pct if stop_pct is not None and math.isfinite(stop_pct) and stop_pct > 0
+            else None
+        )
         params["sl_atr_mult"] = resolve_atr_mult(
             snapshot, "sl_atr_mult", params["sl_atr_mult"])
         params["tp_atr_mult"] = resolve_atr_mult(
@@ -468,9 +479,15 @@ def render_one(rows: list[dict], cfg: dict, coin: str, at: datetime,
     else:
         atr4 = 0.0
     sign = 1 if side == "long" else -1
-    sl_px = (float(op["entry_px"]) - sign * bp["sl_atr_mult"] * atr4) if atr4 > 0 else None
+    entry_px = float(op["entry_px"])
+    if bp.get("sl_basis") == "dsl_stop" and bp.get("sl_stop_pct") is not None:
+        # The executor's backup SL can be DSL-based; draw that percentage level,
+        # not an ATR multiplier that was never rested.
+        sl_px = entry_px - sign * entry_px * bp["sl_stop_pct"] / 100.0
+    else:
+        sl_px = (entry_px - sign * bp["sl_atr_mult"] * atr4) if atr4 > 0 else None
     tp_px = (
-        float(op["entry_px"]) + sign * bp["tp_atr_mult"] * atr4
+        entry_px + sign * bp["tp_atr_mult"] * atr4
         if atr4 > 0 and bp.get("tp_placed", True)
         and bp.get("tp_scale_fraction", TP_SCALE_FRACTION) > 0
         else None

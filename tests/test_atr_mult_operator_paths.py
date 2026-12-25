@@ -223,6 +223,100 @@ def test_place_order_rejects_unsafe_atr_before_entry(config_file, monkeypatch, k
     assert calls["triggers"] == []
 
 
+@pytest.mark.parametrize("fill", [
+    {"avg_px": 100.0},
+    {"avg_px": 100.0, "total_sz": 0.0},
+    {"avg_px": 0.0, "total_sz": 1.0},
+    {},
+])
+def test_place_order_reconciles_incomplete_fill(config_file, monkeypatch, fill):
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    config_file.write_text(json.dumps({"sl_atr_mult": 1.5, "tp_atr_mult": 2.0}))
+    calls = _stub_exchange(monkeypatch)
+
+    def incomplete_place(is_buy, size, mid_price, coin, **kwargs):
+        calls["orders"].append((is_buy, size, mid_price, coin))
+        calls["order_kwargs"].append(kwargs)
+        return {"ok": True, **fill}
+
+    monkeypatch.setattr(exchange, "place_hl_order", incomplete_place)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 409
+    assert len(calls["orders"]) == 2
+    assert calls["triggers"] == []
+
+
+@pytest.mark.parametrize("bad_risk", ["bad", True, float("nan"), -1.0, 10 ** 400])
+def test_place_order_rejects_malformed_risk_before_leverage(config_file, monkeypatch, bad_risk):
+    from hermes_trader import server
+
+    calls = _stub_exchange(monkeypatch)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": bad_risk}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 400
+    assert calls["leverage"] == []
+    assert calls["orders"] == []
+    assert calls["triggers"] == []
+
+
+@pytest.mark.parametrize("bad_atr", [None, "bad"])
+def test_place_order_rejects_nonnumeric_atr_cleanly(config_file, monkeypatch, bad_atr):
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    calls = _stub_exchange(monkeypatch)
+    monkeypatch.setattr(exchange, "get_hl_atr", lambda *args: bad_atr)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 400
+    assert calls["leverage"] == []
+    assert calls["orders"] == []
+
+
+def test_place_order_accepts_numeric_string_atr(config_file, monkeypatch):
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    config_file.write_text(json.dumps({"sl_atr_mult": 1.5, "tp_atr_mult": 2.0}))
+    calls = _stub_exchange(monkeypatch)
+    monkeypatch.setattr(exchange, "get_hl_atr", lambda *args: "2")
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    response = asyncio.run(server.place_order(_Request(body)))
+    assert json.loads(response.body)["brackets"][0]["ok"] is True
+    assert len(calls["triggers"]) == 2
+
+
+def test_place_order_flattens_when_server_sl_fails(config_file, monkeypatch):
+    from hermes_trader import server
+    from hermes_trader.client import exchange
+
+    config_file.write_text(json.dumps({"sl_atr_mult": 1.5, "tp_atr_mult": 2.0}))
+    calls = _stub_exchange(monkeypatch)
+
+    def sl_fails(is_buy, size, px, kind, coin):
+        calls["triggers"].append((is_buy, size, px, kind, coin))
+        return {"ok": kind != "sl", "error": "sl rejected" if kind == "sl" else None}
+
+    monkeypatch.setattr(exchange, "place_hl_trigger_order", sl_fails)
+    monkeypatch.setattr(server, "_append_session_log", _noop_session_log)
+    body = {"coin": "BTC", "side": "long", "leverage": 5, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 409
+    assert [t[3] for t in calls["triggers"]] == ["sl"]
+    assert len(calls["orders"]) == 2
+
+
 def test_place_order_places_validated_brackets(config_file, monkeypatch):
     from hermes_trader import server
 
@@ -327,6 +421,19 @@ def test_analysis_scripts_import_shared_atr_resolver(script):
         and any(alias.name == "resolve_atr_mult" for alias in node.names)
         for node in tree.body
     ), f"{script} must import resolve_atr_mult from the shared config store"
+    assert not any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name == "resolve_atr_mult"
+        for node in tree.body
+    ), f"{script} must not define a local resolve_atr_mult override"
+    assert not any(
+        isinstance(node, (ast.Assign, ast.AnnAssign))
+        and any(isinstance(target, ast.Name) and target.id == "resolve_atr_mult"
+                for target in (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                ))
+        for node in tree.body
+    ), f"{script} must not assign over the shared resolve_atr_mult import"
 
 
 def _chart_open_row_params(cfg, op):
@@ -366,6 +473,9 @@ def test_chart_legacy_open_row_uses_old_tp_default():
 @pytest.mark.parametrize("snapshot,expected_sl,expected_tp,expected_fraction", [
     ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
       "tp_scale_fraction": 0.25, "tp_placed": True}, 96.0, 106.0, 0.25),
+    ({"sl_atr_mult": 1.5, "tp_atr_mult": 2.0,
+      "sl_basis": "dsl_stop", "sl_stop_pct": 5.0,
+      "tp_scale_fraction": 0.25, "tp_placed": True}, 95.0, 104.0, 0.25),
     ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
       "tp_scale_fraction": 0.0, "tp_placed": False}, 96.0, None, 0.0),
     (None, 98.0, 102.0, 0.5),
@@ -420,4 +530,19 @@ def test_render_one_uses_open_row_tp_presence(
     render([], cfg, "BTC", at, str(tmp_path))
     assert captured["sl_px"] == expected_sl
     assert captured["tp_px"] == expected_tp
-    assert captured["bp"]["tp_scale_fraction"] == expected_fraction
+    assert captured["bp"].get("tp_scale_fraction") == expected_fraction
+
+
+@pytest.mark.parametrize("bad", [
+    None, "false", True, float("nan"), float("inf"), -0.1, 1.1, 10 ** 400,
+])
+def test_write_agent_config_rejects_invalid_tp_scale_fraction(config_file, bad):
+    with pytest.raises(ValueError):
+        config_store.write_agent_config({"tp_scale_fraction": bad})
+    assert json.loads(config_file.read_text()) == {"sl_atr_mult": 1.5}
+
+
+@pytest.mark.parametrize("good", [0.0, 0.25, 1.0, "0.5"])
+def test_write_agent_config_normalizes_valid_tp_scale_fraction(config_file, good):
+    config_store.write_agent_config({"tp_scale_fraction": good})
+    assert json.loads(config_file.read_text())["tp_scale_fraction"] == float(good)

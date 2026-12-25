@@ -225,10 +225,15 @@ def test_dedupe_window_expiry_allows_booking(monkeypatch):
         executor._recently_closed_full.clear()
 
 
-def test_partial_fill_slice_does_not_set_or_consume_dedupe(monkeypatch):
-    """A partial-fill slice books normally and does NOT stamp the dedupe key;
-    the DSL's follow-up close of the residual (same coin/side/entry, seconds
-    later) must still book its slice."""
+@pytest.mark.parametrize("total_sz,expected_noop,expect_booking", [
+    (400.0, "partial_fill_position_still_open", True),
+    (0.0, "fill_size_unconfirmed", False),
+    (None, "fill_size_unconfirmed", False),
+    ("bad", "fill_size_unconfirmed", False),
+])
+def test_partial_or_unknown_fill_classification(
+        monkeypatch, total_sz, expected_noop, expect_booking):
+    """A partial close must not be mistaken for a confirmed flat book."""
     from hermes_trader.agents import executor
     executor._recently_closed_full.clear()
     monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
@@ -240,17 +245,26 @@ def test_partial_fill_slice_does_not_set_or_consume_dedupe(monkeypatch):
     monkeypatch.setattr(executor, "place_hl_order",
                         lambda is_buy, size, mid_price, coin, **kw: {
                             "ok": True, "order_id": "999",
-                            "avg_px": 0.10522, "total_sz": 400.0})
+                            "avg_px": 0.10522, "total_sz": total_sz})
     monkeypatch.setattr(executor.memory, "record_close", lambda c: None)
-    monkeypatch.setattr(executor.memory, "pop_entry_context", lambda coin, side: {})
+    monkeypatch.setattr(executor.memory, "pop_entry_context",
+                        lambda coin, side: {})
     ledger_rows = []
     monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw))
-    monkeypatch.setattr(executor, "cancel_open_orders_for_coin", lambda c: 0)
+    deregistered = []
+    monkeypatch.setattr(executor, "deregister_position",
+                        lambda coin, side: deregistered.append((coin, side)))
+    cancelled = []
+    monkeypatch.setattr(executor, "cancel_open_orders_for_coin", lambda c: cancelled.append(c))
     try:
         r1 = executor.close_position_market("ARB")
-        assert r1.get("noop") is None and len(ledger_rows) == 1
-        assert executor._recently_closed_full == {}, \
-            "partial slice must not stamp the full-close dedupe"
+        assert r1.get("noop") == expected_noop
+        assert len(ledger_rows) == (1 if expect_booking else 0)
+        if expect_booking:
+            assert ledger_rows[0]["notional_usd"] == round(400.0 * 0.11684, 4)
+        assert deregistered == []
+        assert cancelled == []
+        assert executor._recently_closed_full == {}
     finally:
         executor._recently_closed_full.clear()
 

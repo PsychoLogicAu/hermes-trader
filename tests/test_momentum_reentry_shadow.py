@@ -157,7 +157,7 @@ def _exec_baseline(monkeypatch, cfg_overrides=None, state_overrides=None):
         captured["is_buy"] = is_buy
         captured["size"] = size
         captured["coin"] = coin
-        return {"ok": True, "order_id": "OID1", "avg_px": mid}
+        return {"ok": True, "order_id": "OID1", "avg_px": mid, "total_sz": size}
     monkeypatch.setattr(executor, "place_hl_order", _place)
     monkeypatch.setattr(executor, "register_position", lambda *a, **k: None)
     monkeypatch.setattr(executor.memory, "track_daily_pnl", lambda *a, **k: None)
