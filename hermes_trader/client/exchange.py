@@ -529,7 +529,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     # A fill is only confirmed when every returned status is a fill. A
     # resting, scalar, or otherwise ambiguous sibling must not be ignored.
     if any(not isinstance(status, dict) or not status.get("filled")
-           or status.get("resting") for status in statuses):
+           or "resting" in status for status in statuses):
         return {"ok": True, "error": "invalid_order_statuses"}
 
     order_ids = []
@@ -580,8 +580,13 @@ def _trigger_order_confirmed(result: Any, requested_size: Any = None) -> bool:
     """
     if not isinstance(result, dict) or result.get("ok") is not True or result.get("error"):
         return False
-    if result.get("resting") is True:
-        return bool(result.get("order_id"))
+    if "resting" in result:
+        if result.get("resting") is not True:
+            return False
+        order_id = result.get("order_id")
+        return isinstance(order_id, str) and _normalize_order_id(order_id) is not None
+    if "order_id" in result and _normalize_order_id(result.get("order_id")) is None:
+        return False
     avg_px = strict_finite_float(result.get("avg_px"))
     total_sz = strict_finite_float(result.get("total_sz"))
     if avg_px is None or total_sz is None or avg_px <= 0 or total_sz <= 0:

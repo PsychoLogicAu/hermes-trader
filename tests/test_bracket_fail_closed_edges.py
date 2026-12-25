@@ -376,11 +376,13 @@ def test_real_trigger_order_rejects_invalid_resting_status(monkeypatch, status):
     assert result["ok"] is False
 
 
-@pytest.mark.parametrize("case", ["fill_resting", "fill_scalar", "later_null", "later_bool", "later_missing"])
+@pytest.mark.parametrize("case", ["fill_resting", "fill_resting_key", "fill_scalar", "later_null", "later_bool", "later_missing"])
 def test_real_trigger_order_rejects_mixed_or_malformed_fill_statuses(monkeypatch, case):
     first = {"filled": {"oid": "OID1", "avgPx": 100, "totalSz": 1}}
     if case == "fill_resting":
         statuses, size = [first, {"resting": {"oid": "OID2"}}], 1
+    elif case == "fill_resting_key":
+        statuses, size = [{"filled": first["filled"], "resting": {}}], 1
     elif case == "fill_scalar":
         statuses, size = [first, "scalar"], 1
     else:
@@ -409,6 +411,12 @@ def test_trigger_confirmation_requires_explicit_outcome_and_matching_size():
         {"ok": True, "resting": True, "order_id": "7", "error": "invalid_fill"}) is False
     assert _trigger_order_confirmed(
         {"ok": True, "avg_px": 100, "total_sz": 1, "error": "invalid_fill"}, 1) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": True, "order_id": False}) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "avg_px": 100, "total_sz": 1, "order_id": False}, 1) is False
+    assert _trigger_order_confirmed(
+        {"ok": True, "resting": "yes", "avg_px": 100, "total_sz": 1}, 1) is False
     assert _trigger_order_confirmed(
         {"ok": True, "resting": True, "order_id": "7"}) is True
     assert _trigger_order_confirmed(
