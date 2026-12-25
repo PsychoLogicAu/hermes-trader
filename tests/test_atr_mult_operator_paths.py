@@ -251,6 +251,20 @@ def test_place_order_reconciles_incomplete_fill(config_file, monkeypatch, fill):
     assert calls["triggers"] == []
 
 
+@pytest.mark.parametrize("bad_leverage", [1.5, "1.5", 0, -1, True, "bad", float("nan"), 10 ** 400])
+def test_place_order_rejects_invalid_leverage_before_side_effects(config_file, monkeypatch, bad_leverage):
+    from hermes_trader import server
+
+    calls = _stub_exchange(monkeypatch)
+    body = {"coin": "BTC", "side": "long", "leverage": bad_leverage, "riskUSD": 100}
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(server.place_order(_Request(body)))
+    assert exc.value.status_code == 400
+    assert calls["leverage"] == []
+    assert calls["orders"] == []
+    assert calls["triggers"] == []
+
+
 @pytest.mark.parametrize("bad_risk", ["bad", True, float("nan"), -1.0, 10 ** 400])
 def test_place_order_rejects_malformed_risk_before_leverage(config_file, monkeypatch, bad_risk):
     from hermes_trader import server
@@ -419,12 +433,12 @@ def test_analysis_scripts_import_shared_atr_resolver(script):
         isinstance(node, ast.ImportFrom)
         and node.module == "hermes_trader.agents.config_store"
         and any(alias.name == "resolve_atr_mult" for alias in node.names)
-        for node in tree.body
+        for node in ast.walk(tree)
     ), f"{script} must import resolve_atr_mult from the shared config store"
     assert not any(
         isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and node.name == "resolve_atr_mult"
-        for node in tree.body
+        for node in ast.walk(tree)
     ), f"{script} must not define a local resolve_atr_mult override"
     assert not any(
         isinstance(node, (ast.Assign, ast.AnnAssign))
@@ -432,7 +446,7 @@ def test_analysis_scripts_import_shared_atr_resolver(script):
                 for target in (
                     node.targets if isinstance(node, ast.Assign) else [node.target]
                 ))
-        for node in tree.body
+        for node in ast.walk(tree)
     ), f"{script} must not assign over the shared resolve_atr_mult import"
 
 
@@ -478,6 +492,8 @@ def test_chart_legacy_open_row_uses_old_tp_default():
       "tp_scale_fraction": 0.25, "tp_placed": True}, 95.0, 104.0, 0.25),
     ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
       "tp_scale_fraction": 0.0, "tp_placed": False}, 96.0, None, 0.0),
+    ({"sl_atr_mult": 2.0, "tp_atr_mult": 3.0,
+      "tp_scale_fraction": 0.25, "tp_placed": False}, 96.0, None, 0.25),
     (None, 98.0, 102.0, 0.5),
 ])
 def test_render_one_uses_open_row_tp_presence(
@@ -546,3 +562,11 @@ def test_write_agent_config_rejects_invalid_tp_scale_fraction(config_file, bad):
 def test_write_agent_config_normalizes_valid_tp_scale_fraction(config_file, good):
     config_store.write_agent_config({"tp_scale_fraction": good})
     assert json.loads(config_file.read_text())["tp_scale_fraction"] == float(good)
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf")])
+def test_write_agent_config_rejects_unrelated_nonfinite(config_file, bad_value):
+    config_file.write_text(json.dumps({"sl_atr_mult": 1.5}))
+    with pytest.raises(ValueError):
+        config_store.write_agent_config({"other": bad_value})
+    assert json.loads(config_file.read_text()) == {"sl_atr_mult": 1.5}

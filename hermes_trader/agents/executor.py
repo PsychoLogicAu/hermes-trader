@@ -1397,6 +1397,15 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
     return _fail_closed(out["error"])
 
 
+def _confirmed_positive_equity(state: Dict[str, Any]) -> bool:
+    """True only when the account read contains finite, positive equity."""
+    try:
+        equity = float(state.get("equity") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(equity) and equity > 0
+
+
 def flatten_exchange_position(coin: str) -> Dict[str, Any]:
     """Best-effort reduce-only flatten with exchange confirmation.
 
@@ -1419,11 +1428,7 @@ def flatten_exchange_position(coin: str) -> Dict[str, Any]:
                 None,
             )
             if not pos:
-                try:
-                    equity = float(state.get("equity") or 0)
-                except (TypeError, ValueError, OverflowError):
-                    equity = 0.0
-                if equity > 0:
+                if _confirmed_positive_equity(state):
                     cancel_open_orders_for_coin(coin)
                     return {"ok": True, "coin": coin, "noop": "already_flat"}
                 last_error = "account_read_unconfirmed"
@@ -1456,11 +1461,7 @@ def flatten_exchange_position(coin: str) -> Dict[str, Any]:
                 None,
             )
             if not post_pos:
-                try:
-                    post_equity = float(post.get("equity") or 0)
-                except (TypeError, ValueError, OverflowError):
-                    post_equity = 0.0
-                if post_equity > 0:
+                if _confirmed_positive_equity(post):
                     cancel_open_orders_for_coin(coin)
                     return {"ok": True, "coin": coin, "noop": "confirmed_flat"}
                 last_error = "post_close_account_read_unconfirmed"
@@ -5831,11 +5832,7 @@ def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
             })
     if not recs:
         return False
-    try:
-        equity = float(state.get("equity") or 0)
-    except (TypeError, ValueError, AttributeError):
-        equity = 0.0
-    if equity <= 0:
+    if not _confirmed_positive_equity(state):
         logger.warning(
             f"[executor] {coin}: exchange read flat but {len(recs)} live "
             f"tracker(s) and equity read untrusted — trackers KEPT "
@@ -5896,11 +5893,13 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         None,
     )
     if not pos:
-        # Already flat. A LIVE tracker here means the position left the
-        # exchange WITHOUT this function (exchange-side SL/TP fill) —
-        # settle it before touching the tracker (UNI 2026-10-15 ghost OPEN).
+        # A LIVE tracker here means the position left the exchange WITHOUT this
+        # function. The settle helper keeps trackers on an untrusted read (including
+        # inf/nan equity) instead of destroying the evidence.
         if _settle_exchange_side_flat(coin, state):
             return {"ok": True, "coin": coin, "noop": "already_flat_settle_pending"}
+        if not _confirmed_positive_equity(state):
+            return {"ok": False, "coin": coin, "error": "account_read_unconfirmed"}
         # Nothing to settle — drop any stale tracker so we don't keep retrying.
         deregister_position(coin, "long")
         deregister_position(coin, "short")
@@ -5909,8 +5908,10 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
     try:
         szi = float(pos["position"].get("szi", "0") or 0)
         entry_px = float(pos["position"].get("entryPx") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {"ok": False, "coin": coin, "error": "bad_szi"}
+    if not math.isfinite(szi) or not math.isfinite(entry_px):
+        return {"ok": False, "coin": coin, "error": "non_finite_position"}
     if szi == 0:
         # Same shape as `not pos` above: flat read + live tracker = an
         # exchange-side close that never went through this function.
@@ -5922,8 +5923,8 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
 
     is_long = szi > 0
     side = "long" if is_long else "short"
-    mid_price = get_hl_price(coin)
-    if mid_price <= 0:
+    mid_price = _finite_float(get_hl_price(coin))
+    if mid_price is None or mid_price <= 0:
         return {"ok": False, "coin": coin, "error": f"invalid_price_for_{coin}"}
 
     # Look up tracker leverage before close so the realized PnL can be computed
@@ -5941,7 +5942,7 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                             "entry_px": entry_px, "leverage": leverage}
 
     if res.get("ok"):
-        fill_px = res.get("avg_px")
+        fill_px = _finite_float(res.get("avg_px"))
         if fill_px and entry_px > 0:
             # A partial or unknown-size close is NOT proof that the book is
             # flat. Keep the tracker/brackets and do not book a guessed CLOSE;
@@ -5978,12 +5979,7 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             # asset_positions). Require positive equity to trust the read:
             # on a read failure the tracker + SL/TP bracket MUST stay —
             # rehydrate_from_exchange reconciles next cycle.
-            post_equity = 0.0
-            try:
-                post_equity = float(post.get("equity") or 0)
-            except (TypeError, ValueError):
-                post_equity = 0.0
-            if post_equity <= 0:
+            if not _confirmed_positive_equity(post):
                 logger.error(f"[executor] {coin} close: no fill evidence AND "
                              f"post-close account read failed/empty — cannot "
                              f"confirm flat; tracker + bracket KEPT (reconciles "
@@ -5999,9 +5995,9 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             if post_pos:
                 try:
                     post_szi = float(post_pos["position"].get("szi", "0") or 0)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     post_szi = 0.0
-            if post_szi != 0:
+            if not math.isfinite(post_szi) or post_szi != 0:
                 # Still open — the order simply didn't match. Keep the tracker
                 # and its SL/TP; monitor_exits re-evaluates next tick.
                 logger.warning(f"[executor] {coin} close: no fill evidence and "

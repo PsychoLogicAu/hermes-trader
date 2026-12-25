@@ -500,10 +500,11 @@ async def place_order(request: Request):
     coin = (body.get("coin") or "BTC").upper()
     raw_leverage = body.get("leverage", 5)
     if isinstance(raw_leverage, bool):
-        raise HTTPException(400, "leverage must be a finite positive number")
+        raise HTTPException(400, "leverage must be a positive integer")
     leverage = _finite_float(raw_leverage)
-    if leverage is None or leverage <= 0:
-        raise HTTPException(400, "leverage must be a finite positive number")
+    if leverage is None or leverage <= 0 or not leverage.is_integer():
+        raise HTTPException(400, "leverage must be a positive integer")
+    leverage = int(leverage)
     is_buy = side.lower() in ("long", "buy")
 
     try:
