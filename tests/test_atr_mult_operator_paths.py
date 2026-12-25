@@ -420,26 +420,36 @@ def test_strategy_grid_uses_guarded_sl_atr_mult(caplog):
     assert "sl_atr_mult" in caplog.text
 
 
-@pytest.mark.parametrize("script", [
-    BAND_CHART,
-    STRATEGY_GRID,
-    ROOT / "scripts" / "band_snapback_backtest.py",
-    ROOT / "scripts" / "band_snapback_grid.py",
-    ROOT / "scripts" / "backtest_logged.py",
-])
-def test_analysis_scripts_import_shared_atr_resolver(script):
+def _assert_shared_atr_resolver(script):
     tree = ast.parse(script.read_text())
     assert any(
         isinstance(node, ast.ImportFrom)
         and node.module == "hermes_trader.agents.config_store"
-        and any(alias.name == "resolve_atr_mult" for alias in node.names)
+        and any(alias.name == "resolve_atr_mult"
+                and alias.asname in (None, "resolve_atr_mult") for alias in node.names)
         for node in ast.walk(tree)
     ), f"{script} must import resolve_atr_mult from the shared config store"
     assert not any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name == "resolve_atr_mult"
+        isinstance(node, (ast.Import, ast.ImportFrom))
+        and any(
+            (alias.asname == "resolve_atr_mult" and alias.name != "resolve_atr_mult")
+            or (alias.name == "resolve_atr_mult"
+                and getattr(node, "module", None) != "hermes_trader.agents.config_store")
+            for alias in node.names
+        )
         for node in ast.walk(tree)
-    ), f"{script} must not define a local resolve_atr_mult override"
+    ), f"{script} must not import a different resolve_atr_mult binding"
+    assert not any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and (
+            node.name == "resolve_atr_mult"
+            or any(arg.arg == "resolve_atr_mult"
+                   for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs)
+            or (node.args.vararg is not None and node.args.vararg.arg == "resolve_atr_mult")
+            or (node.args.kwarg is not None and node.args.kwarg.arg == "resolve_atr_mult")
+        )
+        for node in ast.walk(tree)
+    ), f"{script} must not define or parameterize a local resolve_atr_mult override"
     assert not any(
         isinstance(node, (ast.Assign, ast.AnnAssign))
         and any(isinstance(target, ast.Name) and target.id == "resolve_atr_mult"
@@ -448,6 +458,32 @@ def test_analysis_scripts_import_shared_atr_resolver(script):
                 ))
         for node in ast.walk(tree)
     ), f"{script} must not assign over the shared resolve_atr_mult import"
+
+
+@pytest.mark.parametrize("script", [
+    BAND_CHART,
+    STRATEGY_GRID,
+    ROOT / "scripts" / "band_snapback_backtest.py",
+    ROOT / "scripts" / "band_snapback_grid.py",
+    ROOT / "scripts" / "backtest_logged.py",
+])
+def test_analysis_scripts_import_shared_atr_resolver(script):
+    _assert_shared_atr_resolver(script)
+
+
+@pytest.mark.parametrize("source", [
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "def f():\n"
+    "    from hermes_trader.client.exchange import _finite_float as resolve_atr_mult\n",
+    "from hermes_trader.agents.config_store import resolve_atr_mult\n"
+    "def f(resolve_atr_mult):\n"
+    "    return resolve_atr_mult\n",
+])
+def test_resolver_ast_pin_rejects_nested_import_and_parameter_overrides(tmp_path, source):
+    script = tmp_path / "mutated.py"
+    script.write_text(source)
+    with pytest.raises(AssertionError):
+        _assert_shared_atr_resolver(script)
 
 
 def _chart_open_row_params(cfg, op):

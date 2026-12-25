@@ -77,3 +77,101 @@ def test_close_does_not_confirm_flat_on_untrusted_postread(monkeypatch, bad_equi
     assert calls["deregistered"] == []
     assert calls["cancelled"] == []
     assert calls["closed"] == []
+
+
+@pytest.mark.parametrize("bad_equity", [float("inf"), float("nan")])
+def test_flatten_zero_szi_requires_trusted_equity(monkeypatch, bad_equity):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": bad_equity,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "0"}}],
+        })
+    calls = _no_side_effects(monkeypatch)
+    result = executor.flatten_exchange_position("BTC")
+    assert result["ok"] is False
+    assert result["position_still_open"] is True
+    assert calls["cancelled"] == []
+    assert calls["orders"] == []
+
+
+@pytest.mark.parametrize("bad_equity", [float("inf"), float("nan")])
+def test_flatten_postread_zero_szi_requires_trusted_equity(monkeypatch, bad_equity):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    initial = {
+        "equity": 1000.0,
+        "asset_positions": [{"position": {"coin": "BTC", "szi": "1"}}],
+    }
+    post = {
+        "equity": bad_equity,
+        "asset_positions": [{"position": {"coin": "BTC", "szi": "0"}}],
+    }
+    states = iter([initial, post, initial, post])
+    monkeypatch.setattr(executor, "fetch_account_state", lambda *a, **k: next(states))
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    calls = _no_side_effects(monkeypatch)
+    result = executor.flatten_exchange_position("BTC")
+    assert result["ok"] is False
+    assert result["position_still_open"] is True
+    assert len(calls["orders"]) == 2
+    assert calls["cancelled"] == []
+
+
+@pytest.mark.parametrize("bad_equity", [float("inf"), float("nan")])
+def test_close_zero_szi_requires_trusted_equity(monkeypatch, bad_equity):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": bad_equity,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "0", "entryPx": "100"}}],
+        })
+    calls = _no_side_effects(monkeypatch)
+    result = executor.close_position_market("BTC")
+    assert result["ok"] is False
+    assert result["error"] == "account_read_unconfirmed"
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+
+
+@pytest.mark.parametrize("bad_entry_px", ["nan", "inf", 10 ** 400, "bad"])
+def test_close_rejects_bad_initial_entry_px_before_side_effects(monkeypatch, bad_entry_px):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    monkeypatch.setattr(
+        executor, "fetch_account_state",
+        lambda *a, **k: {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "1", "entryPx": bad_entry_px}}],
+        })
+    calls = _no_side_effects(monkeypatch)
+    result = executor.close_position_market("BTC")
+    assert result["ok"] is False
+    assert result["error"] == "bad_szi"
+    assert calls["orders"] == []
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+
+
+@pytest.mark.parametrize("bad_post_szi", ["bad", "nan", "inf", 10 ** 400, None])
+def test_close_malformed_postread_szi_is_not_flat(monkeypatch, bad_post_szi):
+    monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
+    states = iter([
+        {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100"}}],
+        },
+        {
+            "equity": 1000.0,
+            "asset_positions": [{"position": {"coin": "BTC", "szi": bad_post_szi, "entryPx": "100"}}],
+        },
+    ])
+    monkeypatch.setattr(executor, "fetch_account_state", lambda *a, **k: next(states))
+    monkeypatch.setattr(executor, "get_hl_price", lambda coin: 100.0)
+    calls = _no_side_effects(monkeypatch)
+    result = executor.close_position_market("BTC")
+    assert result["noop"] == "no_fill_position_still_open"
+    assert len(calls["orders"]) == 1
+    assert calls["deregistered"] == []
+    assert calls["cancelled"] == []
+    assert calls["closed"] == []
