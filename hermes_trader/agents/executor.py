@@ -18,10 +18,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_trader.agents.config_store import (
+    ATR_MULT_MAX,
     apply_seat_gate_bars,
     effective_conf_floor,
     read_agent_config,
     read_model_profile_for_model,
+    resolve_atr_mult,
     seat_gate_cfg,
 )
 from hermes_trader.agents.config_store import (
@@ -330,10 +332,12 @@ _DEFAULT_SL_ATR_MULT = 1.5
 # `_atr_mult_setting` and the value is resolved at the TOP of maybe_execute.)
 # ONE caveat now that these are single knobs: BOTH bracket knobs drive TWO bracket
 # shapes — here a 50% PARTIAL scale-out plus the exchange backup SL, and the operator
-# endpoint POST /place_order (server.py:545-546) reads the SAME `tp_atr_mult` and
-# `sl_atr_mult` keys to rest a FULL-size TP and its own SL, with its own unguarded
-# `or 1.5` / `or 1.0` read. Same meaning (ATR multiple), different size, so raising a
-# key moves both; any config commit must say so, and stay inside (0, _MAX_ATR_MULT].
+# endpoint POST /place_order reads the SAME `tp_atr_mult` and `sl_atr_mult` keys to
+# rest a FULL-size TP and its own SL. Both paths now share config_store's ATR
+# validator: the executor falls back with a WARNING, while config writes and the
+# operator endpoint reject unsafe values BEFORE spending an entry. Same meaning
+# (ATR multiple), different size, so raising a key moves both; any config commit
+# must say so, and stay inside (0, _MAX_ATR_MULT].
 TP_ATR_MULT = 1.0
 # Headroom on the maintenance-aware liquidation distance for the server-side
 # backup SL. A stop placed OUTSIDE liq can never fire — the position liquidates
@@ -473,7 +477,7 @@ def _conviction_multiplier(confidence: float, tiers: List[tuple]) -> float:
 # far outside any bracket anyone would arm. Without a ceiling an absurd-but-finite typo
 # (1e18) binds SILENTLY and effectively deletes the protective level — the audit of
 # t_c7f30f96 (deleg_0f8031a2, 2026-12-09) measured exactly that.
-_MAX_ATR_MULT = 10.0
+_MAX_ATR_MULT = ATR_MULT_MAX
 
 
 def _atr_mult_setting(config: Dict[str, Any], key: str, default: float) -> float:
@@ -487,27 +491,15 @@ def _atr_mult_setting(config: Dict[str, Any], key: str, default: float) -> float
     price (instant fill) and an absurd one removes the protection entirely — never
     honoured silently (same posture as the `liq_safety_frac` guard).
 
-    The catch list must cover float()'s whole raise family. JSON accepts an
-    arbitrary-precision integer literal, so `tp_atr_mult: 10**400` reaches us as an int
-    and float() raises **OverflowError**, which TypeError/ValueError do not catch. An
-    uncaught raise here used to land between the entry fill and the stop/ledger writes
-    (measured: `order placed: True, opens: 0, triggers: []` — a live position with no
-    ledger row and no bracket), which is why the resolution also moved BEFORE the entry
-    order in maybe_execute. `build_open_config_snapshot` already catches OverflowError
-    for the same reason.
+    The shared `config_store.validate_atr_mult` covers float()'s whole raise family:
+    JSON accepts an arbitrary-precision integer literal, so `tp_atr_mult: 10**400`
+    raises **OverflowError**, and booleans are rejected instead of becoming 1.0.
+    An uncaught raise here used to land between the entry fill and the stop/ledger
+    writes (measured: `order placed: True, opens: 0, triggers: []` — a live position
+    with no ledger row and no bracket), which is why the resolution also moved BEFORE
+    the entry order in maybe_execute.
     """
-    raw = config.get(key, default)
-    try:
-        val = float(raw)
-    except (TypeError, ValueError, OverflowError):
-        logger.warning(f"[executor] {key}={raw!r} is not numeric — "
-                       f"using default {default}x ATR")
-        return float(default)
-    if not math.isfinite(val) or val <= 0 or val > _MAX_ATR_MULT:
-        logger.warning(f"[executor] {key}={val} is non-finite, non-positive or above "
-                       f"the {_MAX_ATR_MULT}x ceiling — using default {default}x ATR")
-        return float(default)
-    return val
+    return resolve_atr_mult(config, key, default, source="executor")
 
 
 def _tp_atr_mult(config: Dict[str, Any]) -> float:

@@ -49,6 +49,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from hermes_trader.models.types import Candle, TriggerHit  # noqa: E402
 from hermes_trader.indicators.triggers import band_snapback, _band_ma, atr  # noqa: E402
+from hermes_trader.agents.config_store import resolve_atr_mult  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LEDGER = os.path.join(ROOT, "trader-logs", "trades.jsonl")
@@ -129,10 +130,10 @@ def load_band_params(cfg: dict, coin: str) -> dict:
         "band_span": span,
         "max_drift_pct": float(bs.get("max_drift_pct", 1.5)),
         "min_poke_atr": float(bs.get("min_poke_atr", 0.75)),
-        "sl_atr_mult": float(cfg.get("sl_atr_mult", 1.5)),
+        "sl_atr_mult": resolve_atr_mult(cfg, "sl_atr_mult", 1.5),
         # TP distance is config-driven since t_c7f30f96 (executor `tp_atr_mult`); the
         # chart must draw the level the executor ACTUALLY rested, not the module default.
-        "tp_atr_mult": float(cfg.get("tp_atr_mult", TP_ATR_MULT)),
+        "tp_atr_mult": resolve_atr_mult(cfg, "tp_atr_mult", TP_ATR_MULT),
     }
 
 

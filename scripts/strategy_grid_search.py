@@ -25,7 +25,7 @@ sys.path.insert(0, str(_REPO / "scripts"))
 
 import backtest_logged as btlog
 from _memory_io import load_memory
-from hermes_trader.agents.config_store import read_agent_config
+from hermes_trader.agents.config_store import read_agent_config, resolve_atr_mult
 from hermes_trader.agents.executor import _runner_entry_block_reason
 from hermes_trader.agents.sizing import atr_equal_risk_notional
 from hermes_trader.indicators.math import atr as calc_atr
@@ -416,7 +416,7 @@ def _current_option(cfg: dict[str, Any]) -> dict[str, Any]:
         "roe_cap": float(dsl.get("max_loss_roe_pct", 6.0)),
         "protect": float(dsl.get("protect_pct", 1.5)),
         "retrace": float(dsl.get("retrace_threshold", 0.30)),
-        "sl_atr_mult": float(cfg.get("sl_atr_mult", 1.5)),
+        "sl_atr_mult": resolve_atr_mult(cfg, "sl_atr_mult", 1.5),
         "cooldown": int(cfg.get("cooldown_min", 60)),
         "min_conf": float(cfg.get("min_ai_confidence", 0.70)),
         "counter_conf": float(cfg.get("counter_regime_min_conf", 0.80)),

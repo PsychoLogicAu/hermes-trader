@@ -46,7 +46,7 @@ from hermes_trader import __version__, dashboard, session_log         # noqa: E4
 from hermes_trader.dashboard import _require_operator                 # noqa: E402
 from hermes_trader.agents.config_store import (  # noqa: E402
     canonicalize_neutral_keys, config_jsonable, read_agent_config,
-    write_agent_config,
+    validate_atr_mult, write_agent_config,
 )
 from hermes_trader.agents.executor import maybe_execute               # noqa: E402
 from hermes_trader.agents.memory import memory                        # noqa: E402
@@ -346,7 +346,10 @@ async def update_config(request: Request):
         raise HTTPException(400, "invalid JSON")
 
     merged = {**existing, **body}
-    write_agent_config(merged)
+    try:
+        write_agent_config(merged)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     return JSONResponse(content=config_jsonable({"ok": True, "config": merged}))
 
 
@@ -506,6 +509,16 @@ async def place_order(request: Request):
             set_leverage,
         )
 
+        # Validate both bracket knobs BEFORE any exchange side effect. The
+        # operator endpoint must never spend an entry and then fail while
+        # reconstructing a bracket from malformed config.
+        cfg = read_agent_config()
+        try:
+            sl_mult = validate_atr_mult("sl_atr_mult", cfg.get("sl_atr_mult", 1.5))
+            tp_mult = validate_atr_mult("tp_atr_mult", cfg.get("tp_atr_mult", 1.0))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
         mid_price = get_hl_price(coin)
         if mid_price <= 0:
             raise HTTPException(400, f"invalid price for {coin}")
@@ -520,7 +533,6 @@ async def place_order(request: Request):
             equity = await _fetch_live_equity()
             risk_usd = max(2, equity * risk_pct)
 
-        cfg = read_agent_config()
         position_notional = risk_usd * leverage
         min_notional = min_entry_notional_usd(coin, mid_price)
         if min_notional > 0 and position_notional < min_notional:
@@ -549,8 +561,7 @@ async def place_order(request: Request):
 
         brackets = []
         if atr > 0 and size_in_coin > 0:
-            sl_mult = float(cfg.get("sl_atr_mult", 1.5) or 1.5)
-            tp_mult = float(cfg.get("tp_atr_mult", 1.0) or 1.0)
+            # Reuse the multipliers validated before the entry order.
             sl_px = entry_px - atr * sl_mult if is_buy else entry_px + atr * sl_mult
             tp_px = entry_px + atr * tp_mult if is_buy else entry_px - atr * tp_mult
 

@@ -31,7 +31,7 @@ if _env.exists():
             k, _, v = line.partition("=")
             os.environ.setdefault(k.strip(), v.strip())
 
-from hermes_trader.agents.config_store import read_agent_config
+from hermes_trader.agents.config_store import read_agent_config, resolve_atr_mult
 from hermes_trader.agents.sizing import atr_equal_risk_notional
 from hermes_trader.client.exchange import get_max_leverage
 from hermes_trader.indicators.math import atr as calc_atr
@@ -198,7 +198,7 @@ def live_sized_notional(
             risk_per_trade_pct=risk_pct,
             atr_abs=atr4h,
             entry_px=entry_px,
-            sl_atr_mult=float(cfg.get("sl_atr_mult", 1.5) or 1.5),
+            sl_atr_mult=resolve_atr_mult(cfg, "sl_atr_mult", 1.5),
             max_trade_notional_usd=cap,
             coin_max_leverage=coin_lev,
             config_max_leverage=leverage,

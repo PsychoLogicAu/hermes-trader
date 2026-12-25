@@ -64,6 +64,7 @@ from band_snapback_backtest import (  # noqa: E402
 )
 from hermes_trader.indicators.triggers import _band_ma, _project_band_edge  # noqa: E402
 from hermes_trader.models.types import Candle  # noqa: E402
+from hermes_trader.agents.config_store import resolve_atr_mult  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_DIR = os.path.join(ROOT, "scratch", "grid_cache")
@@ -209,9 +210,9 @@ def main():
     cfg = _load_agent_config()
     pol = build_live_policy(cfg, time_scale=args.scale_timeouts)
     leverage = int(cfg.get("leverage", 1) or 1)
-    sl_mult = float(cfg.get("sl_atr_mult", 1.5))
+    sl_mult = resolve_atr_mult(cfg, "sl_atr_mult", 1.5)
     tp_frac = float(cfg.get("tp_scale_fraction", 0.5))
-    tp_mult = float(cfg.get("tp_atr_mult", 1.0))  # executor reads this key since t_c7f30f96
+    tp_mult = resolve_atr_mult(cfg, "tp_atr_mult", 1.0)  # executor reads this key since t_c7f30f96
 
     # Split geometry is computed AFTER the fetch (needs the actual candle
     # counts). Placeholder here, filled in below.

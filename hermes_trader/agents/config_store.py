@@ -231,6 +231,46 @@ def parse_scalar_float(lexeme: str) -> Any:
     return value
 
 
+ATR_MULT_MAX = 10.0
+
+
+def validate_atr_mult(key: str, raw: Any) -> float:
+    """Return a safe ATR-multiple bracket knob or raise ``ValueError``.
+
+    Both executor bracket knobs and every config-writing path share this
+    validator. JSON can carry arbitrary-precision ints, so ``float()`` may raise
+    ``OverflowError``; booleans are rejected explicitly because ``float(True)``
+    would otherwise turn a malformed knob into 1.0.
+    """
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"{key}={raw!r} is boolean; expected a finite number in (0, {ATR_MULT_MAX}]"
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"{key}={raw!r} is not numeric; expected a finite number in (0, {ATR_MULT_MAX}]"
+        ) from exc
+    if not math.isfinite(value) or value <= 0 or value > ATR_MULT_MAX:
+        raise ValueError(
+            f"{key}={raw!r} is non-finite, non-positive or above the "
+            f"{ATR_MULT_MAX}x ceiling"
+        )
+    return value
+
+
+def resolve_atr_mult(config: Dict[str, Any], key: str, default: float, *,
+                     source: str = "config") -> float:
+    """Fail-safe config read: absent defaults silently, malformed falls back loudly."""
+    raw = config.get(key, default)
+    try:
+        return validate_atr_mult(key, raw)
+    except ValueError as exc:
+        logger.warning(f"[{source}] {exc} — using default {default}x ATR")
+        return float(default)
+
+
 # Use absolute path based on this file's location (hermes-trader project root)
 # __file__ = .../hermes-trader/hermes_trader/agents/config_store.py
 # Go up 3 levels: agents/ → hermes_trader/ → hermes-trader/
@@ -571,7 +611,15 @@ def read_agent_config() -> Dict[str, Any]:
 
 
 def write_agent_config(cfg: Dict[str, Any]) -> None:
-    """Write the agent config atomically without losing underflow lexemes."""
+    """Write the agent config atomically without losing underflow lexemes.
+
+    ATR bracket knobs are validated before the atomic replace so every writer
+    (MCP, HTTP config update, or another caller) rejects an unsafe value instead
+    of persisting it for a later order path.
+    """
+    for key in ("sl_atr_mult", "tp_atr_mult"):
+        if key in cfg:
+            validate_atr_mult(key, cfg[key])
     tmp = CONFIG_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump(config_jsonable(cfg), f, indent=2)

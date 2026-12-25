@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hermes_trader.client.hl_client import fetch_hl_candles  # noqa: E402
 from hermes_trader.indicators.triggers import band_snapback, _band_ma, _project_band_edge  # noqa: E402
 from hermes_trader.models.types import Candle  # noqa: E402
+from hermes_trader.agents.config_store import resolve_atr_mult  # noqa: E402
 
 UP_COLOR = "#26a69a"
 DOWN_COLOR = "#ef5350"
@@ -378,9 +379,9 @@ def apply_dsl_exits(coin: str, candles: list[Candle], events: list[dict],
     """
     policy = build_live_policy(cfg, time_scale=time_scale)
     leverage = int(cfg.get("leverage", 1) or 1)
-    sl_mult = float(cfg.get("sl_atr_mult", 1.5))
+    sl_mult = resolve_atr_mult(cfg, "sl_atr_mult", 1.5)
     tp_frac = float(cfg.get("tp_scale_fraction", 0.5))
-    tp_mult = float(cfg.get("tp_atr_mult", TP_ATR_MULT))
+    tp_mult = resolve_atr_mult(cfg, "tp_atr_mult", TP_ATR_MULT)
     for ev in events:
         res = simulate_dsl_exit(coin, ev["side"], ev["entry_i"], ev["entry_px"],
                                 candles, policy, leverage,
@@ -701,11 +702,13 @@ def main():
     cfg = _load_agent_config() if dsl_mode else {}
     if dsl_mode:
         pol = build_live_policy(cfg, time_scale=time_scale)
+        sl_mult = resolve_atr_mult(cfg, "sl_atr_mult", 1.5)
+        tp_mult = resolve_atr_mult(cfg, "tp_atr_mult", TP_ATR_MULT)
         _scale_note = (f" (×{time_scale:g} → {pol.stale_flat_timeout_minutes:g}min stale / "
                        f"{pol.hard_timeout_minutes:g}min hard)" if time_scale != 1.0 else "")
         print(f"exit: DSL (production stack) — leverage={cfg.get('leverage', 1)}x, "
-              f"sl={cfg.get('sl_atr_mult', 1.5):g}×ATR(4h), "
-              f"tp={cfg.get('tp_scale_fraction', 0.5):.0%}@{cfg.get('tp_atr_mult', TP_ATR_MULT):g}×ATR(4h), "
+              f"sl={sl_mult:g}×ATR(4h), "
+              f"tp={cfg.get('tp_scale_fraction', 0.5):.0%}@{tp_mult:g}×ATR(4h), "
               f"fees {ROUND_TRIP_FEE_BPS:g}bps rt, "
               f"dsl max_loss={pol.max_loss_pct:g}% protect={pol.protect_pct:g}% "
               f"retrace={pol.retrace_threshold:g} "
