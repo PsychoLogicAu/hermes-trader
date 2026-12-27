@@ -605,7 +605,7 @@ def fetch_hl_candles(
 
 
 def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]]:
-    """Return finite numeric fields for a HIP-3 dex state, or None if malformed."""
+    """Return finite dex margin fields, or None for a malformed state/position."""
     if not isinstance(state_resp, dict):
         return None
     ms = state_resp.get("marginSummary")
@@ -618,11 +618,37 @@ def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]
             return None
         try:
             value = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(value):
             return None
         values[key] = value
+    positions = state_resp.get("assetPositions")
+    if positions is None:
+        positions = []
+    if not isinstance(positions, list):
+        return None
+    for position in positions:
+        if not isinstance(position, dict):
+            return None
+        pos = position.get("position", {})
+        if pos is None:
+            pos = {}
+        if not isinstance(pos, dict):
+            return None
+        raw_size = pos.get("szi", 0)
+        if raw_size is None or isinstance(raw_size, bool) or isinstance(
+                raw_size, (dict, list, tuple, set)):
+            return None
+        try:
+            size = float(raw_size)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(size):
+            return None
+        coin = pos.get("coin", "") or ""
+        if not isinstance(coin, str):
+            return None
     return values
 
 

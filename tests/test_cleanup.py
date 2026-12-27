@@ -2684,7 +2684,7 @@ def test_real_producer_malformed_target_dex_is_not_fetched_again(monkeypatch):
     assert result["executed"] is False and "equity_unavailable" in result["reason"]
 
 
-@pytest.mark.parametrize("value", ["junk", "NaN", "inf", True, {}, []])
+@pytest.mark.parametrize("value", ["junk", "NaN", "inf", True, {}, [], 10 ** 400])
 def test_real_producer_malformed_target_numeric_is_not_executed(monkeypatch, value):
     import time
     from hermes_trader.client import hl_client as hl
@@ -2700,6 +2700,43 @@ def test_real_producer_malformed_target_numeric_is_not_executed(monkeypatch, val
         if payload.get("dex") == "xyz":
             return {"marginSummary": {"accountValue": value, "totalNtlPos": "0",
                                      "totalMarginUsed": "0"}, "assetPositions": []}
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        if payload.get("type") == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = ex.maybe_execute(_analysis(coin="xyz:MU"))
+    assert len([p for p in calls if p.get("dex") == "xyz"]) == 1
+    assert result["executed"] is False
+    assert "equity_unavailable" in result["reason"]
+
+
+@pytest.mark.parametrize("positions", [
+    [{"position": {"coin": "MU", "szi": "junk"}}],
+    [{"position": {"coin": "MU", "szi": "NaN"}}],
+    [{"position": {"coin": "MU", "szi": 10 ** 400}}],
+    {},
+    [None],
+])
+def test_real_producer_malformed_target_positions_are_not_executed(monkeypatch, positions):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz"])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("dex") == "xyz":
+            return {"marginSummary": {"accountValue": "500", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": positions}
         if payload.get("type") == "spotClearinghouseState":
             return {"balances": []}
         if payload.get("type") == "clearinghouseState":
