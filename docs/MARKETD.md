@@ -169,6 +169,14 @@ before 503 — direct mode's chronic 30s waits at 0 data-gaps WAS the
 tolerance being reproduced; fast-refusal silently converted chronic skip
 into scan data-gaps (P2 incident, 2026-11-30).
 
+`clearinghouseState` (t_a25c1123) has a bounded marketd-side retry ladder:
+three attempts total, 0.3s then 0.6s backoff, and `budget_wait=0` after the
+first refill preflight. A failed initial preflight is retried too. A valid
+empty account response is not retried. Each real POST reserves its own weight;
+dry retries are not reserved, while a failed POST may have reached HL and holds
+it. Other `/info` types retain the
+single-attempt path, and a final 503 keeps the consumer seam semantics above.
+
 ## 4. Consumer seam (implemented W2; default-off)
 
 In `hl_client._http_post` — the SINGLE choke point every /info call already

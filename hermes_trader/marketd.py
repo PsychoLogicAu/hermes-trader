@@ -486,12 +486,83 @@ def _wait_for_tokens(weight: int) -> bool:
         _WAITERS["n"] -= 1
 
 
+_CLEARINGHOUSE_STATE_MAX_ATTEMPTS = 3
+_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S = 0.3
+
+
+def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
+                                  cfg: Dict[str, Any], weight: int) -> Any:
+    """Bounded marketd-side retry ladder for clearinghouseState (t_a25c1123).
+
+    The first attempt keeps the normal refill preflight; a failed preflight is
+    retried rather than immediately becoming a 503. Later attempts use short
+    backoff and ``budget_wait=0`` so they cannot stack another env-sized wait
+    inside ``hl_client._http_post``. Each real POST reserves its own weight: a
+    dry retry bucket is not reserved, while a failed POST may have reached HL
+    and therefore holds its reservation. A valid empty response is still a real
+    account response, not a retryable upstream failure.
+    """
+    ptype = "clearinghouseState"
+    max_attempts = _CLEARINGHOUSE_STATE_MAX_ATTEMPTS
+    for attempt in range(max_attempts):
+        if attempt:
+            time.sleep(_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S * attempt)
+        reservation = None
+        zero_egress = False
+        if attempt == 0:
+            # Keep the normal reserve-before-preflight ordering.
+            reservation = _cap_reserve(consumer, ptype, weight, cfg)
+            if HL_LIMITER.available() < weight and not _wait_for_tokens(weight):
+                # No bytes went to HL; refund and let the ladder try again.
+                _cap_refund(reservation)
+                zero_egress = True
+        else:
+            # A dry retry sends no bytes, so do not even reserve against the cap.
+            zero_egress = HL_LIMITER.available() < weight
+            if not zero_egress:
+                reservation = _cap_reserve(consumer, ptype, weight, cfg)
+
+        if zero_egress:
+            result = None
+        else:
+            try:
+                with _UPSTREAM_SEM:
+                    result = hl_client._http_post(
+                        "/info", payload, budget_wait=0.0)
+            except Exception:
+                # The real client normally returns None on HTTP errors; keep
+                # the same retry/503 contract if a transport fake raises.
+                result = None
+
+        if result is not None:
+            STATS.record(consumer, ptype, weight, "fetch")
+            return result
+
+        if attempt + 1 < max_attempts:
+            # Intermediate failures are demand, not a final upstream error.
+            STATS.record(consumer, ptype, weight, "retry")
+            continue
+
+        outcome = "exhausted" if zero_egress else "upstream_error"
+        reason = "preflight" if zero_egress else "upstream"
+        STATS.record(consumer, ptype, weight, outcome)
+        _log_503(consumer, ptype, reason)
+        if zero_egress:
+            detail = f"marketd rate budget preflight failed for {ptype}"
+        else:
+            detail = (f"HL upstream failed for {ptype} (or bucket drained "
+                      "between preflight and post)")
+        raise HTTPException(status_code=503, detail=detail)
+    raise AssertionError("clearinghouseState retry ladder exhausted without return")
+
+
 def _cached_info_post(payload: Dict[str, Any], consumer: str,
                       ttl_s: float) -> Any:
-    """One upstream call per TTL window no matter how many consumers ask.
-    Preflights the bucket so a dry bucket answers 503 WITHOUT burning
-    _http_post's inner retry budget (which is what produced the chronic
-    'rate budget exhausted ... waited 30s' skips downstream)."""
+    """One logical fetch per TTL window no matter how many consumers ask.
+    clearinghouseState uses the bounded retry ladder below; other types make
+    one upstream attempt. Preflights the bucket so a dry bucket answers 503
+    WITHOUT burning _http_post's inner retry budget (which is what produced
+    the chronic 'rate budget exhausted ... waited 30s' skips downstream)."""
     ptype = str(payload.get("type") or "")
     key = _cache_key(payload)
     cache = _SNAP_CACHE if ptype in _SNAPSHOT_TYPES else _ACCT_CACHE
@@ -529,7 +600,13 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             if val is not None:
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
-        reservation = _cap_reserve(consumer, ptype, weight, marketd_config())
+        cfg = marketd_config()
+        if ptype == "clearinghouseState":
+            result = _clearinghouse_state_upstream(payload, consumer, cfg, weight)
+            with _CACHE_LOCK:
+                _cache_put(cache, key, result)
+            return result
+        reservation = _cap_reserve(consumer, ptype, weight, cfg)
         if HL_LIMITER.available() < weight:
             # DIRECT PARITY (2026-11-30, P2 finding): the original preflight
             # refused INSTANTLY when the bucket looked dry — but on
