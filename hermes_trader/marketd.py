@@ -406,6 +406,15 @@ _CACHE_LOCK = threading.Lock()
 _FLIGHT: Dict[str, threading.Lock] = {}
 _FLIGHT_MAX = 1024  # audit-3: payload-keyed flights (fundingHistory endTime=now)
                     # are unique per call — evict unlocked locks past the cap
+# Waiters are keyed by lock identity so replacing/clearing _FLIGHT cannot leave
+# a stale waiter count on a new lock. Protected by _FLIGHT_LOCK.
+_FLIGHT_WAITERS: Dict[Any, int] = {}
+# Failure outcome tied to the lock/flight, not just the bounded key map. A
+# waiter must retain its leader's outcome even if _FAILED_FLIGHT evicts the key.
+_FLIGHT_FAILURE: Dict[Any, Tuple[float, str]] = {}
+# A waiting follower shares the leader's upstream failure, rather than running
+# another full ladder. This is flight-local: a later sequential request may retry.
+_FAILED_FLIGHT: Dict[str, Tuple[float, str]] = {}
 _FLIGHT_LOCK = threading.Lock()
 
 
@@ -422,15 +431,68 @@ def _cache_put(cache: Dict[str, Tuple[float, Any]], key: str,
 
 @contextmanager
 def _flight(key: str):
+    # Claim leadership atomically before releasing _FLIGHT_LOCK. Sampling
+    # lock.locked() and then acquiring later lets two callers both become
+    # leaders. Waiters also prevent a new caller from barging ahead of an
+    # existing follower batch and clearing its failure marker.
+    leader = False
+    waited = True
     with _FLIGHT_LOCK:
-        lock = _FLIGHT.setdefault(key, threading.Lock())
+        lock = _FLIGHT.get(key)
+        if lock is None:
+            # Reclaim idle entries before admitting a new key. If every entry
+            # is active/waiting, fail fast instead of growing registry state.
+            if len(_FLIGHT) >= _FLIGHT_MAX:
+                for k, v in [(k, v) for k, v in _FLIGHT.items()
+                             if not v.locked() and not _FLIGHT_WAITERS.get(v, 0)]:
+                    _FLIGHT_WAITERS.pop(v, None)
+                    _FLIGHT_FAILURE.pop(v, None)
+                    _FLIGHT.pop(k, None)
+                    if len(_FLIGHT) < _FLIGHT_MAX:
+                        break
+            if len(_FLIGHT) >= _FLIGHT_MAX:
+                raise HTTPException(status_code=503,
+                                    detail="marketd flight capacity exhausted")
+            lock = threading.Lock()
+            _FLIGHT[key] = lock
+        waiting = _FLIGHT_WAITERS.get(lock, 0)
+        if waiting == 0 and not lock.locked():
+            if lock.acquire(blocking=False):
+                leader = True
+                waited = False
+        if waited:
+            _FLIGHT_WAITERS[lock] = waiting + 1
         if len(_FLIGHT) > _FLIGHT_MAX:
             over = len(_FLIGHT) - _FLIGHT_MAX
-            for k in [k for k, v in _FLIGHT.items()
-                      if k != key and not v.locked()][:over]:
+            for k, v in [(k, v) for k, v in _FLIGHT.items()
+                         if k != key and not v.locked()
+                         and not _FLIGHT_WAITERS.get(v, 0)][:over]:
+                _FLIGHT_WAITERS.pop(v, None)
+                _FLIGHT_FAILURE.pop(v, None)
                 _FLIGHT.pop(k, None)
-    with lock:
-        yield
+    if leader:
+        try:
+            yield waited
+        finally:
+            lock.release()
+            with _FLIGHT_LOCK:
+                if not _FLIGHT_WAITERS.get(lock, 0):
+                    _FLIGHT_FAILURE.pop(lock, None)
+    else:
+        try:
+            with lock:
+                # Existing callers ignore the value; a follower uses it to share
+                # the leader's upstream failure without caching failures for
+                # later requests.
+                yield waited
+        finally:
+            with _FLIGHT_LOCK:
+                remaining = _FLIGHT_WAITERS.get(lock, 0) - 1
+                if remaining > 0:
+                    _FLIGHT_WAITERS[lock] = remaining
+                else:
+                    _FLIGHT_WAITERS.pop(lock, None)
+                    _FLIGHT_FAILURE.pop(lock, None)
 
 
 def _cache_key(payload: Dict[str, Any]) -> str:
@@ -486,12 +548,99 @@ def _wait_for_tokens(weight: int) -> bool:
         _WAITERS["n"] -= 1
 
 
+_CLEARINGHOUSE_STATE_MAX_ATTEMPTS = 3
+_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S = 0.3
+
+
+class _ClearinghouseUpstreamUnavailable(HTTPException):
+    """Upstream/preflight failure that a waiting same-key follower may share."""
+
+
+def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
+                                  cfg: Dict[str, Any], weight: int) -> Any:
+    """Bounded marketd-side retry ladder for clearinghouseState (t_a25c1123).
+
+    The first attempt keeps the normal refill preflight; a failed preflight is
+    retried rather than immediately becoming a 503. Later attempts use short
+    backoff and ``budget_wait=0`` so they cannot stack another env-sized wait
+    inside ``hl_client._http_post``. Each real POST reserves its own weight and
+    disables hidden urllib3 retries, so the reservation matches wire demand. A
+    dry retry or a post-preflight acquire refusal is zero-egress and refunds its
+    reservation; a real HTTP failure may have reached HL and holds it. Valid
+    empty responses are real account responses, not retryable upstream failures.
+    """
+    ptype = "clearinghouseState"
+    max_attempts = _CLEARINGHOUSE_STATE_MAX_ATTEMPTS
+    for attempt in range(max_attempts):
+        if attempt:
+            time.sleep(_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S * attempt)
+        reservation = None
+        zero_egress = False
+        if attempt == 0:
+            # Keep the normal reserve-before-preflight ordering.
+            reservation = _cap_reserve(consumer, ptype, weight, cfg)
+            if HL_LIMITER.available() < weight and not _wait_for_tokens(weight):
+                # No bytes went to HL; refund and let the ladder try again.
+                _cap_refund(reservation)
+                zero_egress = True
+        else:
+            # A dry retry sends no bytes, so do not even reserve against the cap.
+            zero_egress = HL_LIMITER.available() < weight
+            if not zero_egress:
+                reservation = _cap_reserve(consumer, ptype, weight, cfg)
+
+        if zero_egress:
+            result = None
+        else:
+            try:
+                with _UPSTREAM_SEM:
+                    result = hl_client._http_post(
+                        "/info", payload, budget_wait=0.0,
+                        retry_transport=False, raise_on_budget=True)
+            except hl_client.RateBudgetExhausted:
+                # The bucket drained after preflight: no HTTP request was sent.
+                _cap_refund(reservation)
+                zero_egress = True
+                result = None
+            except Exception:
+                # The real client normally returns None on HTTP errors; keep
+                # the same retry/503 contract if a transport fake raises.
+                result = None
+
+        if result is not None:
+            STATS.record(consumer, ptype, weight, "fetch")
+            return result
+
+        if zero_egress:
+            if attempt + 1 < max_attempts:
+                # Do not inflate upstream call/weight telemetry for a dry retry.
+                continue
+            STATS.record(consumer, ptype, 0, "exhausted")
+            _log_503(consumer, ptype, "preflight")
+            raise _ClearinghouseUpstreamUnavailable(
+                status_code=503,
+                detail=f"marketd rate budget preflight failed for {ptype}")
+
+        # A real HTTP failure may have reached HL. Count every failed attempt,
+        # not just the final one, while conservatively holding its reservation.
+        STATS.record(consumer, ptype, weight, "upstream_error")
+        if attempt + 1 < max_attempts:
+            continue
+        _log_503(consumer, ptype, "upstream")
+        raise _ClearinghouseUpstreamUnavailable(
+            status_code=503,
+            detail=(f"HL upstream failed for {ptype} (or bucket drained "
+                    "between preflight and post)"))
+    raise AssertionError("clearinghouseState retry ladder exhausted without return")
+
+
 def _cached_info_post(payload: Dict[str, Any], consumer: str,
                       ttl_s: float) -> Any:
-    """One upstream call per TTL window no matter how many consumers ask.
-    Preflights the bucket so a dry bucket answers 503 WITHOUT burning
-    _http_post's inner retry budget (which is what produced the chronic
-    'rate budget exhausted ... waited 30s' skips downstream)."""
+    """One logical fetch per TTL window no matter how many consumers ask.
+    clearinghouseState uses the bounded retry ladder below; other types make
+    one upstream attempt. Preflights the bucket so a dry bucket answers 503
+    WITHOUT burning _http_post's inner retry budget (which is what produced
+    the chronic 'rate budget exhausted ... waited 30s' skips downstream)."""
     ptype = str(payload.get("type") or "")
     key = _cache_key(payload)
     cache = _SNAP_CACHE if ptype in _SNAPSHOT_TYPES else _ACCT_CACHE
@@ -522,14 +671,49 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             status_code=503,
             detail=f"marketd posture fetch:false — {ptype} would spend "
                    "upstream weight")
-    with _flight(key):
+    with _flight(key) as waited:
         if ttl_s > 0:
             with _CACHE_LOCK:
                 val = _hit()
             if val is not None:
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
-        reservation = _cap_reserve(consumer, ptype, weight, marketd_config())
+        with _FLIGHT_LOCK:
+            lock = _FLIGHT.get(key)
+            failed = _FLIGHT_FAILURE.get(lock) if lock is not None else None
+            if failed is None:
+                # Compatibility for callers that populate the legacy map directly.
+                failed = _FAILED_FLIGHT.get(key)
+            if waited:
+                if failed is not None and time.time() - failed[0] < 60:
+                    raise HTTPException(status_code=503, detail=failed[1])
+            else:
+                # A new sequential flight is allowed to retry after a failure.
+                _FAILED_FLIGHT.pop(key, None)
+                if lock is not None:
+                    _FLIGHT_FAILURE.pop(lock, None)
+        cfg = marketd_config()
+        if ptype == "clearinghouseState":
+            try:
+                result = _clearinghouse_state_upstream(payload, consumer, cfg, weight)
+            except _ClearinghouseUpstreamUnavailable as e:
+                with _FLIGHT_LOCK:
+                    now = time.time()
+                    lock = _FLIGHT.get(key)
+                    if lock is not None:
+                        _FLIGHT_FAILURE[lock] = (now, e.detail)
+                    _FAILED_FLIGHT[key] = (now, e.detail)
+                    if len(_FAILED_FLIGHT) > _FLIGHT_MAX:
+                        over = len(_FAILED_FLIGHT) - _FLIGHT_MAX
+                        oldest = sorted(_FAILED_FLIGHT.items(),
+                                        key=lambda kv: kv[1][0])[:over]
+                        for k, _ in oldest:
+                            _FAILED_FLIGHT.pop(k, None)
+                raise
+            with _CACHE_LOCK:
+                _cache_put(cache, key, result)
+            return result
+        reservation = _cap_reserve(consumer, ptype, weight, cfg)
         if HL_LIMITER.available() < weight:
             # DIRECT PARITY (2026-11-30, P2 finding): the original preflight
             # refused INSTANTLY when the bucket looked dry — but on

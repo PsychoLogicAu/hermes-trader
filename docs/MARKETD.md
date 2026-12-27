@@ -169,6 +169,37 @@ before 503 — direct mode's chronic 30s waits at 0 data-gaps WAS the
 tolerance being reproduced; fast-refusal silently converted chronic skip
 into scan data-gaps (P2 incident, 2026-11-30).
 
+`clearinghouseState` (t_a25c1123) has a bounded marketd-side retry ladder:
+three attempts total, 0.3s then 0.6s backoff, and `budget_wait=0` after the
+first refill preflight. A failed initial preflight is retried too. A valid
+empty account response is not retried. Each real POST reserves its own weight
+and uses the no-retry HTTP/HTTPS adapters, so urllib3 cannot add hidden wire
+POSTs beyond the ladder. Dry retries and post-preflight bucket-acquire refusals
+send no bytes, refund their reservation, and do not inflate upstream call/weight
+telemetry; a real HTTP failure may have reached HL and holds its reservation.
+Other `/info` types retain the single-attempt path, and a final 503 keeps the
+consumer seam semantics above. Waiting same-key followers share the leader's
+upstream failure; flight leadership is claimed atomically, and existing waiters
+drain before a later sequential request may retry. The flight registry admits at
+most `_FLIGHT_MAX` entries: idle locks are evicted first, and a new key gets a
+bounded 503 if every entry is active or waiting. Failure outcomes are tied to
+the flight lock as well as the bounded key map, so evicting a key cannot make a
+registered waiter run another ladder. The executor skips its extra main/target-dex
+retries for failed reads, while genuine zero-equity responses retain the legacy
+retries even when an unrelated dex failed. Main perp/spot numeric fields are
+also checked for finite values; malformed main data is marked `main_fetch_failed`.
+HIP-3 dex margin fields are required, finite, and non-negative; positions require a
+non-empty `coin` and finite `szi`, and present `entryPx`/`unrealizedPnl` values must
+also be finite. A failed target preflight refuses entry without substituting spot
+or another account's equity. Any failed dex makes the aggregate book incomplete,
+so entry refuses after the legacy zero-equity retries; malformed later aggregation
+responses do not trigger another target-dex ladder. Non-finite aggregate arithmetic
+is marked `aggregate_invalid` and is rechecked after every retry. Post-close reads
+with failed/partial data keep the tracker and bracket instead of declaring flat.
+The proxy transport-error direct fallback described below is unchanged, and the legacy HIP-3 fan-out
+retains its normal budget waits; this is
+a marketd-side bound, not an end-to-end wall-clock bound across either path.
+
 ## 4. Consumer seam (implemented W2; default-off)
 
 In `hl_client._http_post` — the SINGLE choke point every /info call already

@@ -104,6 +104,7 @@ def init_info() -> None:
 # tax dominated. requests.Session is thread-safe for concurrent .post()
 # when the adapter pool is sized for our fan-out (8 dex queries + headroom).
 _session: "requests.Session | None" = None
+_session_no_retry: "requests.Session | None" = None
 _session_lock = threading.Lock()
 
 
@@ -139,13 +140,37 @@ def _get_session() -> "requests.Session":
     return _session
 
 
+def _get_session_no_retry() -> "requests.Session":
+    """Keep-alive pool for callers that own the complete retry ladder."""
+    global _session_no_retry
+    if _session_no_retry is None:
+        with _session_lock:
+            if _session_no_retry is None:
+                s = requests.Session()
+                s.mount("https://", requests.adapters.HTTPAdapter(
+                    pool_connections=16, pool_maxsize=32, max_retries=0))
+                s.mount("http://", requests.adapters.HTTPAdapter(
+                    pool_connections=16, pool_maxsize=32, max_retries=0))
+                _session_no_retry = s
+    return _session_no_retry
+
+
+class RateBudgetExhausted(Exception):
+    """Local bucket refusal, distinct from an HTTP upstream failure."""
+
+
 def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
-               budget_wait: float | None = None) -> Any:
+               budget_wait: float | None = None,
+               retry_transport: bool = True,
+               raise_on_budget: bool = False) -> Any:
     """Direct HTTP POST over the shared keep-alive connection pool.
 
     Acquires a rate-limit token first (HL: ~1200 weight/min). On budget
     exhaustion, returns None so the caller's existing retry/backoff handles it
-    rather than firing into a 429.
+    rather than firing into a 429. ``raise_on_budget=True`` instead raises
+    ``RateBudgetExhausted`` so a caller can refund a zero-egress reservation;
+    ``retry_transport=False`` disables hidden urllib3 retries for a caller-owned
+    ladder. Both options default to the legacy behavior.
 
     W2 consumer seam (docs/MARKETD.md §4): with HERMES_HL_SOURCE=proxy,
     /info calls route through marketd — the fleet's single HL relationship.
@@ -162,13 +187,17 @@ def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
     else:
         max_wait = float(budget_wait)
     if not _HL_LIMITER.acquire(weight, max_wait=max_wait):
+        if raise_on_budget:
+            raise RateBudgetExhausted(
+                f"rate budget exhausted for {payload.get('type') or 'unknown'}")
         logger.warning(
             f"[hl] rate budget exhausted for {payload.get('type') or 'unknown'} "
             f"(weight={weight}, waited {max_wait:g}s) — skipping request this retry"
         )
         return None
     try:
-        resp = _get_session().post(f"{HL_API}{path}", json=payload, timeout=timeout)
+        session = _get_session() if retry_transport else _get_session_no_retry()
+        resp = session.post(f"{HL_API}{path}", json=payload, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
     except Exception as e:
@@ -575,7 +604,64 @@ def fetch_hl_candles(
     return candles[-count:] if len(candles) > count else candles
 
 
-def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]:
+def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]]:
+    """Return validated dex margin fields, or None for malformed state data."""
+    if not isinstance(state_resp, dict):
+        return None
+    ms = state_resp.get("marginSummary")
+    if not isinstance(ms, dict) or not ms:
+        return None
+
+    def _number(raw: Any, *, nonnegative: bool = False) -> Optional[float]:
+        if raw is None or isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(value) or (nonnegative and value < 0):
+            return None
+        return value
+
+    values: Dict[str, float] = {}
+    for key in ("accountValue", "totalNtlPos", "totalMarginUsed"):
+        if key not in ms:
+            return None
+        value = _number(ms[key], nonnegative=True)
+        if value is None:
+            return None
+        values[key] = value
+
+    positions = state_resp.get("assetPositions")
+    if positions is None:
+        positions = []
+    if not isinstance(positions, list):
+        return None
+    for position in positions:
+        if not isinstance(position, dict):
+            return None
+        pos = position.get("position")
+        if not isinstance(pos, dict) or "szi" not in pos:
+            return None
+        if _number(pos["szi"]) is None:
+            return None
+        coin = pos.get("coin")
+        if not isinstance(coin, str) or not coin:
+            return None
+        # These fields are consumed by position/close accounting. Missing
+        # optional values retain the legacy zero default; present values must
+        # be finite and entryPx cannot be negative.
+        for key in ("entryPx", "unrealizedPnl"):
+            if key not in pos or pos[key] is None:
+                continue
+            value = _number(pos[key], nonnegative=(key == "entryPx"))
+            if value is None:
+                return None
+    return values
+
+
+def fetch_account_state(user: str, include_hip3: bool = False,
+                        prefailed_dexes: Optional[set[str]] = None) -> Dict[str, Any]:
     """Fetch perp + spot account state, optionally aggregating HIP-3 dexes.
 
     When `include_hip3=True`, queries each HIP-3 perpDex's clearinghouse
@@ -583,37 +669,90 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
     (HIP-3 coins normalized to `<dex>:<coin>`), and returns `dex_equity` +
     `queried_dexes` (the dexes that actually responded — used by the DSL
     rehydrator to avoid dropping trackers when a dex query times out).
+    `prefailed_dexes` are already-known failures: skip their requests and keep
+    them in `failed_dexes` instead of starting another marketd retry ladder.
 
     `available` stays main-dex only because HIP-3 free margin only backs
     trades on its own dex; the executor sizes against this for main trades.
+    `main_fetch_failed` describes perp/spot failure; `fetch_failed` also
+    includes any failed HIP-3 dex, while `failed_dexes` identifies the dexes.
     """
     perp = _http_post("/info", {"type": "clearinghouseState", "user": user})
     spot = _http_post("/info", {"type": "spotClearinghouseState", "user": user})
+    # Distinguish a failed read from a valid empty/zero response. The executor
+    # uses this to avoid stacking its zero-equity retries on marketd's ladder.
+    main_fetch_failed = perp is None or spot is None
+    fetch_failed = main_fetch_failed
+    main_invalid = False
+
+    def _main_number(raw: Any, default: float = 0.0) -> float:
+        nonlocal main_invalid
+        if raw is None:
+            return default
+        if isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
+            main_invalid = True
+            return default
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            main_invalid = True
+            return default
+        if not math.isfinite(value):
+            main_invalid = True
+            return default
+        return value
 
     if not perp:
         perp = {}
     if not spot:
         spot = {}
+    if not isinstance(perp, dict):
+        main_invalid = True
+        perp = {}
+    if not isinstance(spot, dict):
+        main_invalid = True
+        spot = {}
 
     margin_summary = perp.get("marginSummary", {})
-    perp_equity = float(margin_summary.get("accountValue", "0"))
-    total_ntl = float(margin_summary.get("totalNtlPos", "0"))
-    total_margin_used = float(margin_summary.get("totalMarginUsed", "0"))
+    if not isinstance(margin_summary, dict):
+        main_invalid = True
+        margin_summary = {}
+    perp_equity = _main_number(margin_summary.get("accountValue", "0"))
+    total_ntl = _main_number(margin_summary.get("totalNtlPos", "0"))
+    total_margin_used = _main_number(margin_summary.get("totalMarginUsed", "0"))
 
     raw_balances = spot.get("balances", []) or []
-    spot_balances = [b for b in raw_balances if b.get("coin", "") in ("USDC", "USDT", "USDT0", "USDE", "USDH", "USD")]
-    spot_usdc = sum(float(b.get("total", "0") or 0) for b in spot_balances)
+    if not isinstance(raw_balances, list):
+        main_invalid = True
+        raw_balances = []
+    spot_balances = []
+    for balance in raw_balances:
+        if not isinstance(balance, dict):
+            main_invalid = True
+            continue
+        if balance.get("coin", "") in ("USDC", "USDT", "USDT0", "USDE", "USDH", "USD"):
+            spot_balances.append(balance)
+    spot_usdc = sum(_main_number(b.get("total", "0") or 0) for b in spot_balances)
 
     raw_positions = perp.get("assetPositions", []) or []
-    asset_positions = [
-        p for p in raw_positions
-        if float(p.get("position", {}).get("szi", "0")) != 0
-    ]
-    spot_held = sum(float(b.get("hold", "0") or 0) for b in spot_balances)
-    perp_uPnL = sum(
-        float(p.get("position", {}).get("unrealizedPnl", "0") or 0)
-        for p in raw_positions
-    )
+    if not isinstance(raw_positions, list):
+        main_invalid = True
+        raw_positions = []
+    asset_positions = []
+    perp_upnl_values = []
+    for p in raw_positions:
+        if not isinstance(p, dict):
+            main_invalid = True
+            continue
+        pos = p.get("position", {})
+        if not isinstance(pos, dict):
+            main_invalid = True
+            continue
+        if _main_number(pos.get("szi", "0") or 0) != 0:
+            asset_positions.append(p)
+        perp_upnl_values.append(_main_number(pos.get("unrealizedPnl", "0") or 0))
+    spot_held = sum(_main_number(b.get("hold", "0") or 0) for b in spot_balances)
+    perp_uPnL = sum(perp_upnl_values)
 
     # Unified and portfolio-margin responses carry
     # `tokenToAvailableAfterMaintenance` and expose all spot/perp balances and
@@ -646,8 +785,17 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
     dex_equity: Dict[str, float] = {"": perp_equity}
     dex_available: Dict[str, float] = {"": available}
     queried_dexes: set = {""}
-    failed_dexes: set = set()  # HIP-3 dexes whose query failed (degraded aggregate)
+    failed_dexes: set = set(prefailed_dexes or set())  # known/current failures
     available_aggregated = available  # starts as main; HIP-3 adds in
+    aggregate_invalid = False
+    main_values_finite = all(math.isfinite(v) for v in (
+        perp_equity, total_ntl, total_margin_used, spot_usdc, spot_held,
+        perp_uPnL, equity, main_equity, available, available_aggregated))
+    if main_invalid or not main_values_finite:
+        main_fetch_failed = True
+        fetch_failed = True
+    if not main_values_finite:
+        aggregate_invalid = True
 
     if include_hip3:
         from hermes_trader.client.universe import list_hip3_dexes
@@ -657,6 +805,9 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
         except Exception as e:
             logger.warning(f"[hl] list_hip3_dexes failed during account aggregation: {e}")
             dexes = []
+        if prefailed_dexes:
+            # The executor already exhausted this dex's marketd ladder.
+            dexes = [d for d in dexes if d not in prefailed_dexes]
 
         # Fan out the per-dex clearinghouse queries in parallel — serial loop
         # was 8 sequential POSTs × ~150ms each = 1.2s. Parallel finishes in
@@ -674,27 +825,33 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
             with ThreadPoolExecutor(max_workers=min(8, len(dexes)),
                                     thread_name_prefix="hl-dex") as pool:
                 for dex, dex_state in pool.map(_fetch_dex, dexes):
-                    if dex_state is None:
-                        # Query FAILED — its equity is missing from the aggregate.
-                        # Report it: the heartbeat partial-dex guard needs this to
-                        # catch degraded reads on dexes holding only IDLE funds
-                        # (no open position => invisible to the held-dex check).
-                        # 2026-10-03: a 429'd dex query dropped ~$948 from the
-                        # aggregate; the phantom -$948 daily PnL fired the hard
-                        # killswitch and flattened the book on fiction.
+                    dex_values = _parse_dex_clearinghouse_state(dex_state)
+                    if dex_values is None:
+                        # Query failed or returned a malformed/non-finite state;
+                        # omit its equity and report the degraded aggregate.
                         failed_dexes.add(dex)
                         continue
-                    queried_dexes.add(dex)
-                    dex_ms = dex_state.get("marginSummary", {}) or {}
-                    dex_value = float(dex_ms.get("accountValue", 0) or 0)
-                    dex_ntl = float(dex_ms.get("totalNtlPos", 0) or 0)
-                    dex_margin_used = float(dex_ms.get("totalMarginUsed", 0) or 0)
+                    dex_value = dex_values["accountValue"]
+                    dex_ntl = dex_values["totalNtlPos"]
+                    dex_margin_used = dex_values["totalMarginUsed"]
                     dex_free = max(0.0, dex_value - dex_margin_used)
+                    next_equity = equity + dex_value
+                    next_total_ntl = total_ntl + dex_ntl
+                    next_available = available_aggregated + dex_free
+                    if not all(math.isfinite(v) for v in (
+                            dex_free, next_equity, next_total_ntl, next_available)):
+                        # Do not expose an infinite aggregate or trust a dex
+                        # whose addition overflowed. The executor refuses this
+                        # state instead of placing an order from bad arithmetic.
+                        failed_dexes.add(dex)
+                        aggregate_invalid = True
+                        continue
+                    queried_dexes.add(dex)
                     dex_equity[dex] = dex_value
                     dex_available[dex] = dex_free
-                    equity += dex_value
-                    total_ntl += dex_ntl
-                    available_aggregated += dex_free
+                    equity = next_equity
+                    total_ntl = next_total_ntl
+                    available_aggregated = next_available
                     for p in (dex_state.get("assetPositions") or []):
                         pos = p.get("position", {}) or {}
                         if float(pos.get("szi", "0") or 0) == 0:
@@ -705,6 +862,7 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
                             pos["coin"] = f"{dex}:{coin}"
                         asset_positions.append(p)
 
+    fetch_failed = main_fetch_failed or bool(failed_dexes) or aggregate_invalid
     return {
         "equity": equity,
         "main_equity": main_equity,                   # main-dex funding equity (unified-safe)
@@ -719,6 +877,9 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
         "dex_available": dex_available,
         "queried_dexes": queried_dexes,
         "failed_dexes": failed_dexes,
+        "main_fetch_failed": main_fetch_failed,
+        "fetch_failed": fetch_failed,
+        "aggregate_invalid": aggregate_invalid,
     }
 
 

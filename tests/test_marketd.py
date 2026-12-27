@@ -60,6 +60,9 @@ def env(tmp_path, monkeypatch):
     md._SNAP_CACHE.clear()
     md._ACCT_CACHE.clear()
     md._FLIGHT.clear()
+    md._FLIGHT_WAITERS.clear()
+    md._FLIGHT_FAILURE.clear()
+    md._FAILED_FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
     md._LOG503_STATE.clear()
     md._RESERVE.clear()
@@ -628,6 +631,563 @@ def test_wait_env_malformed_warns_not_500(client, env, monkeypatch, caplog):
     assert r.status_code == 200, r.text  # not 500
     assert any("HERMES_HL_RATE_MAX_WAIT_S" in m.getMessage()
                for m in caplog.records)
+
+
+def test_clearinghouse_state_retries_transient_upstream_failure(client, env, monkeypatch):
+    """C (t_a25c1123): a transient clearinghouseState failure is retried at
+    marketd, with no second env-sized bucket wait and no direct egress."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw.get("budget_wait"))
+        if len(calls) == 1:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xretry"})
+    assert r.status_code == 200, r.text
+    assert len(calls) == 2
+    assert calls == [0.0, 0.0]
+    snap = md.STATS.snapshot()
+    assert snap["weight_per_consumer"]["main"] == 4.0
+    assert snap["upstream_errors"] == 1
+    assert snap["total_calls"] == 2
+
+
+def test_clearinghouse_state_persistent_failure_is_bounded(client, env, monkeypatch):
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw.get("budget_wait"))
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xpersistent"})
+    assert r.status_code == 503
+    assert len(calls) == 3
+    assert calls == [0.0, 0.0, 0.0]
+    snap = md.STATS.snapshot()
+    assert snap["upstream_errors"] == 3
+    assert snap["weight_per_consumer"]["main"] == 6.0
+    assert snap["total_calls"] == 3
+
+
+def test_clearinghouse_state_valid_empty_response_is_not_retried(client, env, monkeypatch):
+    """A real empty/zero account response is not an upstream failure; C must
+    not turn a genuine flat account into repeated successful reads."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload)
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", json={
+        "type": "clearinghouseState", "user": "0xempty"})
+    assert r.status_code == 200
+    assert len(calls) == 1
+
+
+def test_clearinghouse_state_dry_retry_refunds_reservation(client, env, monkeypatch):
+    """A dry retry sends no bytes; it must not block the next attempt or
+    remain in the consumer's 60s cap window."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0,
+                  "consumer_caps": {"main": 4}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    available = iter([600.0, 0.0, 600.0])
+    monkeypatch.setattr(md.HL_LIMITER, "available",
+                        lambda: next(available, 600.0))
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload)
+        if len(calls) == 1:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xdry"})
+    assert r.status_code == 200, r.text
+    assert len(calls) == 2       # dry middle attempt made no HTTP call
+    # The real failed POST and the successful retry each hold w2; the dry
+    # attempt reserved nothing and made no HTTP call.
+    assert md._cap_used("main") == 4.0
+    snap = md.STATS.snapshot()
+    assert snap["upstream_errors"] == 1
+    assert snap["total_calls"] == 2
+    assert snap["weight_per_consumer"]["main"] == 4.0
+
+
+def test_clearinghouse_state_failed_preflight_is_retried(client, env, monkeypatch):
+    """A transient initial refill failure must not bypass the C retry ladder."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0,
+                  "consumer_caps": {"main": 2}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    available = iter([0.0, 600.0])
+    monkeypatch.setattr(md.HL_LIMITER, "available",
+                        lambda: next(available, 600.0))
+    monkeypatch.setattr(md, "_wait_for_tokens", lambda weight: False)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw.get("budget_wait"))
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xpreflight"})
+    assert r.status_code == 200, r.text
+    assert calls == [0.0]  # only the recovered attempt reaches HL
+    assert md._cap_used("main") == 2.0  # failed preflight refunded
+    snap = md.STATS.snapshot()
+    assert snap["exhausted_503"] == 0
+    assert snap["upstream_errors"] == 0
+    assert snap["total_calls"] == 1
+    assert snap["weight_per_consumer"]["main"] == 2.0
+
+
+def test_clearinghouse_state_persistent_preflight_failure_is_bounded(
+        client, env, monkeypatch):
+    """Persistent dry preflights stay bounded and never send direct egress."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0,
+                  "consumer_caps": {"main": 2}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 0.0)
+    monkeypatch.setattr(md, "_wait_for_tokens", lambda weight: False)
+    calls = []
+    monkeypatch.setattr(hl, "_http_post",
+                        lambda *a, **k: calls.append((a, k)))
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xpreflightfail"})
+    assert r.status_code == 503
+    assert "preflight" in r.text
+    assert calls == []
+    assert md._cap_used("main") == 0.0
+    snap = md.STATS.snapshot()
+    assert snap["exhausted_503"] == 1
+    assert snap["upstream_errors"] == 0
+    assert snap["total_calls"] == 1
+    assert snap["weight_per_consumer"].get("main", 0.0) == 0.0
+
+
+def test_clearinghouse_state_retry_respects_consumer_cap(client, env, monkeypatch):
+    """Each real retry is demand against the consumer cap, not a free retry."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0,
+                  "consumer_caps": {"main": 4}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xcapped"})
+    assert r.status_code == 503
+    assert "consumer cap" in r.text
+    assert len(calls) == 2       # two w2 attempts fill the cap; third is refused
+    assert md._cap_used("main") == 4.0
+    assert md.STATS.snapshot()["capped"] >= 1
+
+
+def test_clearinghouse_state_budget_race_refunds_and_disables_transport_retries(
+        client, env, monkeypatch):
+    """A post-preflight acquire failure is zero-egress, not an upstream 503.
+    The first reservation must be refunded before the recovered attempt; the
+    marketd call must also disable urllib3's hidden wire retries."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0,
+                  "consumer_caps": {"main": 4}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw)
+        if len(calls) == 1 and kw.get("raise_on_budget"):
+            raise hl.RateBudgetExhausted("bucket drained after preflight")
+        if len(calls) == 1:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xacquire-race"})
+    assert r.status_code == 200, r.text
+    assert md._cap_used("main") == 2.0
+    assert calls[0]["retry_transport"] is False
+    assert calls[0]["raise_on_budget"] is True
+    assert [c["budget_wait"] for c in calls] == [0.0, 0.0]
+
+
+def test_clearinghouse_state_backoff_values_are_pinned(client, env, monkeypatch):
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    sleeps = []
+    monkeypatch.setattr(md.time, "sleep", sleeps.append)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw)
+        if len(calls) <= 2:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xbackoff"})
+    assert r.status_code == 200, r.text
+    assert sleeps == [0.3, 0.6]
+    assert all(c["retry_transport"] is False for c in calls)
+
+
+def test_clearinghouse_state_dex_payload_uses_retry_ladder(client, env, monkeypatch):
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    payloads = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        payloads.append(payload.copy())
+        if len(payloads) == 1:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xdex",
+        "dex": "hyperliquid"})
+    assert r.status_code == 200, r.text
+    assert len(payloads) == 2
+    assert all(p["dex"] == "hyperliquid" for p in payloads)
+
+
+def test_clearinghouse_state_concurrent_followers_share_persistent_failure(
+        env, monkeypatch):
+    """A follower that waited on the same key must not run another full ladder."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi import HTTPException
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 12}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+    calls_lock = threading.Lock()
+    entered = 0
+    entered_lock = threading.Lock()
+    both_entered = threading.Event()
+    start = threading.Barrier(2)
+
+    def fake_post(path, payload, timeout=5, **kw):
+        with calls_lock:
+            calls.append(payload)
+            first = len(calls) == 1
+        if first:
+            assert both_entered.wait(2)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    payload = {"type": "clearinghouseState", "user": "0xflight-failure"}
+
+    def call(_):
+        nonlocal entered
+        start.wait()
+        with entered_lock:
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+        try:
+            md._cached_info_post(payload, "main", 60)
+        except HTTPException as e:
+            return e.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(call, range(2)))
+    assert statuses == [503, 503]
+    assert len(calls) == 3
+    assert md._cap_used("main") == 6.0
+
+
+def test_clearinghouse_state_atomic_flight_claim_prevents_double_ladder(
+        env, monkeypatch):
+    """Two callers cannot both claim leadership before either acquires."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi import HTTPException
+
+    class CoordinatedLock:
+        # The old implementation used __enter__ after sampling locked(); the
+        # new one uses acquire() to claim leadership. This fixture makes the
+        # old interleaving deterministic while remaining compatible with both.
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._state_lock = threading.Lock()
+            self._barrier = threading.Barrier(2)
+            self._entered = 0
+            self._claimed = False
+            self.follower_waiting = threading.Event()
+
+        def locked(self):
+            return self._lock.locked()
+
+        def acquire(self, blocking=True):
+            with self._state_lock:
+                self._claimed = True
+            return self._lock.acquire(blocking)
+
+        def release(self):
+            self._lock.release()
+
+        def __enter__(self):
+            with self._state_lock:
+                self._entered += 1
+                n = self._entered
+                claimed = self._claimed
+            if claimed:
+                self.follower_waiting.set()
+            elif n <= 2:
+                self._barrier.wait(timeout=2)
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self._lock.release()
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 12}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    payload = {"type": "clearinghouseState", "user": "0xatomic-flight"}
+    key = md._cache_key(payload)
+    coordinated = CoordinatedLock()
+    monkeypatch.setattr(md, "_FLIGHT", {key: coordinated})
+    monkeypatch.setattr(md, "_FLIGHT_WAITERS", {})
+    calls = []
+    calls_lock = threading.Lock()
+    start = threading.Barrier(2)
+
+    def fake_post(path, body, timeout=5, **kw):
+        with calls_lock:
+            calls.append(body.copy())
+            first = len(calls) == 1
+        if first and coordinated.claimed:
+            assert coordinated.follower_waiting.wait(2)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+
+    def call(_):
+        start.wait()
+        try:
+            md._cached_info_post(payload, "main", 60)
+            return 200
+        except HTTPException as e:
+            return e.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(call, range(2)))
+    assert statuses == [503, 503]
+    assert len(calls) == 3
+    assert md._cap_used("main") == 6.0
+    assert not md._FLIGHT_WAITERS
+
+
+def test_clearinghouse_state_sequential_request_can_retry_after_failure(
+        env, monkeypatch):
+    from fastapi import HTTPException
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 12}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload)
+        if len(calls) <= 3:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    payload = {"type": "clearinghouseState", "user": "0xsequential"}
+    with pytest.raises(HTTPException) as first:
+        md._cached_info_post(payload, "main", 60)
+    assert first.value.status_code == 503
+    # Failure sharing is flight-local; a later sequential request may recover.
+    result = md._cached_info_post(payload, "main", 60)
+    assert result["marginSummary"]["accountValue"] == "42"
+    assert len(calls) == 4
+    assert md._cache_key(payload) not in md._FAILED_FLIGHT
+    assert not md._FLIGHT_WAITERS
+
+
+def test_clearinghouse_state_flight_maps_stay_bounded(env, monkeypatch):
+    from fastapi import HTTPException
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 1000}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md, "_FLIGHT_MAX", 2)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    for i in range(4):
+        payload = {"type": "clearinghouseState", "user": f"0xbound-{i}"}
+        with pytest.raises(HTTPException) as exc:
+            md._cached_info_post(payload, "main", 60)
+        assert exc.value.status_code == 503
+    assert len(md._FLIGHT) <= 2
+    assert len(md._FAILED_FLIGHT) <= 2
+    assert not md._FLIGHT_WAITERS
+    assert len(calls) == 12
+
+
+def test_flight_cap_fails_new_key_when_all_entries_active(env, monkeypatch):
+    from fastapi import HTTPException
+    _set_md(env, {"fetch": True, "account_ttl_s": 60})
+    monkeypatch.setattr(md, "_FLIGHT_MAX", 2)
+    with md._flight("A"):
+        with md._flight("B"):
+            with pytest.raises(HTTPException) as exc:
+                with md._flight("C"):
+                    pass
+            assert exc.value.status_code == 503
+            assert exc.value.detail == "marketd flight capacity exhausted"
+    assert len(md._FLIGHT) == 2
+
+
+def test_clearinghouse_state_waiter_failure_survives_failed_map_eviction(
+        env, monkeypatch):
+    from fastapi import HTTPException
+
+    class GateLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._state_lock = threading.Lock()
+            self._enters = 0
+            self._block_once = True
+            self.blocked = threading.Event()
+            self.release_event = threading.Event()
+
+        def locked(self):
+            return self._lock.locked()
+
+        def acquire(self, blocking=True):
+            return self._lock.acquire(blocking)
+
+        def release(self):
+            self._lock.release()
+
+        def __enter__(self):
+            with self._state_lock:
+                self._enters += 1
+                block = self._block_once
+                self._block_once = False
+            if block:
+                self.blocked.set()
+                self.release_event.wait(timeout=2)
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self._lock.release()
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 1000}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md, "_FLIGHT_MAX", 2)
+    monkeypatch.setattr(md, "_UPSTREAM_SEM", threading.Semaphore(8))
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    k_payload = {"type": "clearinghouseState", "user": "K"}
+    k_key = md._cache_key(k_payload)
+    lock = GateLock()
+    monkeypatch.setattr(md, "_FLIGHT", {k_key: lock})
+    monkeypatch.setattr(md, "_FLIGHT_WAITERS", {})
+    monkeypatch.setattr(md, "_FLIGHT_FAILURE", {}, raising=False)
+    calls = []
+    calls_lock = threading.Lock()
+    k_calls = 0
+    a_entered = threading.Event()
+
+    def fake_post(path, payload, timeout=5, **kw):
+        nonlocal k_calls
+        with calls_lock:
+            calls.append(payload.copy())
+            if payload.get("user") == "K":
+                k_calls += 1
+                n = k_calls
+            else:
+                n = 0
+        if payload.get("user") == "K" and n == 1:
+            a_entered.set()
+            assert lock.blocked.wait(2)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+
+    def call(user):
+        try:
+            md._cached_info_post({"type": "clearinghouseState", "user": user},
+                                 "main", 60)
+            return 200
+        except HTTPException as e:
+            return e.status_code
+
+    results = []
+    ta = threading.Thread(target=lambda: results.append(call("K")))
+    ta.start()
+    assert a_entered.wait(2)
+    tb = threading.Thread(target=lambda: results.append(call("K")))
+    tb.start()
+    assert lock.blocked.wait(2)
+    ta.join(2)
+    assert not ta.is_alive()
+    # Other failures evict K's key-map marker while B is still registered.
+    assert call("L") == 503
+    assert call("M") == 503
+    lock.release_event.set()
+    tb.join(2)
+    assert not tb.is_alive()
+    assert results == [503, 503]
+    assert k_calls == 3
+    assert len(calls) == 9
+    assert md._cap_used("main") == 18.0
+    assert not md._FLIGHT_WAITERS
+
+
+def test_non_clearinghouse_upstream_failure_is_not_retried(client, env, monkeypatch):
+    _set_md(env, {"fetch": True})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", json={"type": "allMids"})
+    assert r.status_code == 503
+    assert len(calls) == 1
 
 
 def test_upstream_failure_503(client, env):
