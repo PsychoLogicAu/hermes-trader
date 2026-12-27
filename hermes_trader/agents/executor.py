@@ -1638,12 +1638,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     user = resolve_user_address()
 
     # HIP-3 dex-balance preflight: dexes are separate clearinghouses, so
-    # refuse cleanly when the target dex truly has no funds. Distinguishes
-    # "API returned $0" from "API call failed / returned no marginSummary" —
-    # the latter is a transient lookup failure (the per-dex endpoint flakes
-    # intermittently) and shouldn't be reported as "underfunded" when funds
-    # are sitting on the dex. One retry, then back off rather than block
-    # falsely with a wire-USDC-to-dex error.
+    # refuse cleanly when the target dex truly has no funds. Distinguish a
+    # valid $0 response from a failed/malformed read. Failed reads are marked
+    # so account aggregation does not start another marketd ladder; a valid
+    # zero-equity response retains the legacy retries instead.
     coin_for_dex_check = analysis["coin"]
     dex_preflight_failed = False
     if ":" in coin_for_dex_check:
@@ -1658,19 +1656,18 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             except Exception as e:
                 logger.warning(f"[executor] HIP-3 dex query raised for {dex_name}: {e}")
                 return (False, 0.0, True)  # failed read; do not stack retries
-            if state_resp is None:
-                return (False, 0.0, True)  # upstream failure, not a valid empty state
-            ms = (state_resp or {}).get("marginSummary")
-            if not ms:
-                return (False, 0.0, False)  # valid response, missing/malformed
-            return (True, float(ms.get("accountValue", 0) or 0), False)
+            if not isinstance(state_resp, dict):
+                return (False, 0.0, True)  # upstream failure or malformed read
+            ms = state_resp.get("marginSummary")
+            if not isinstance(ms, dict) or not ms:
+                return (False, 0.0, True)  # no usable account state
+            try:
+                value = float(ms.get("accountValue", 0) or 0)
+            except (TypeError, ValueError):
+                return (False, 0.0, True)
+            return (True, value, False)
 
         ok, dex_value, failed_read = _read_dex_value()
-        if not ok and not failed_read:
-            import time as _time
-            _time.sleep(0.3)
-            ok, dex_value, failed_read = _read_dex_value()
-
         if not ok:
             dex_preflight_failed = failed_read
             logger.warning(f"[executor] HIP-3 dex-balance lookup failed for {dex_name}; letting HL adjudicate")

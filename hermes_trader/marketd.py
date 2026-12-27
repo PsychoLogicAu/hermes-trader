@@ -406,6 +406,9 @@ _CACHE_LOCK = threading.Lock()
 _FLIGHT: Dict[str, threading.Lock] = {}
 _FLIGHT_MAX = 1024  # audit-3: payload-keyed flights (fundingHistory endTime=now)
                     # are unique per call — evict unlocked locks past the cap
+# Waiters are keyed by lock identity so replacing/clearing _FLIGHT cannot leave
+# a stale waiter count on a new lock. Protected by _FLIGHT_LOCK.
+_FLIGHT_WAITERS: Dict[Any, int] = {}
 # A waiting follower shares the leader's upstream failure, rather than running
 # another full ladder. This is flight-local: a later sequential request may retry.
 _FAILED_FLIGHT: Dict[str, Tuple[float, str]] = {}
@@ -425,18 +428,47 @@ def _cache_put(cache: Dict[str, Tuple[float, Any]], key: str,
 
 @contextmanager
 def _flight(key: str):
+    # Claim leadership atomically before releasing _FLIGHT_LOCK. Sampling
+    # lock.locked() and then acquiring later lets two callers both become
+    # leaders. Waiters also prevent a new caller from barging ahead of an
+    # existing follower batch and clearing its failure marker.
+    leader = False
+    waited = True
     with _FLIGHT_LOCK:
         lock = _FLIGHT.setdefault(key, threading.Lock())
-        waited = lock.locked()
+        waiting = _FLIGHT_WAITERS.get(lock, 0)
+        if waiting == 0 and not lock.locked():
+            if lock.acquire(blocking=False):
+                leader = True
+                waited = False
+        if waited:
+            _FLIGHT_WAITERS[lock] = waiting + 1
         if len(_FLIGHT) > _FLIGHT_MAX:
             over = len(_FLIGHT) - _FLIGHT_MAX
-            for k in [k for k, v in _FLIGHT.items()
-                      if k != key and not v.locked()][:over]:
+            for k, v in [(k, v) for k, v in _FLIGHT.items()
+                         if k != key and not v.locked()
+                         and not _FLIGHT_WAITERS.get(v, 0)][:over]:
+                _FLIGHT_WAITERS.pop(v, None)
                 _FLIGHT.pop(k, None)
-    with lock:
-        # Existing callers ignore the value; a follower uses it to share the
-        # leader's upstream failure without caching failures for later requests.
-        yield waited
+    if leader:
+        try:
+            yield waited
+        finally:
+            lock.release()
+    else:
+        try:
+            with lock:
+                # Existing callers ignore the value; a follower uses it to share
+                # the leader's upstream failure without caching failures for
+                # later requests.
+                yield waited
+        finally:
+            with _FLIGHT_LOCK:
+                remaining = _FLIGHT_WAITERS.get(lock, 0) - 1
+                if remaining > 0:
+                    _FLIGHT_WAITERS[lock] = remaining
+                else:
+                    _FLIGHT_WAITERS.pop(lock, None)
 
 
 def _cache_key(payload: Dict[str, Any]) -> str:

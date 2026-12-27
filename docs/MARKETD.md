@@ -179,11 +179,12 @@ send no bytes, refund their reservation, and do not inflate upstream call/weight
 telemetry; a real HTTP failure may have reached HL and holds its reservation.
 Other `/info` types retain the single-attempt path, and a final 503 keeps the
 consumer seam semantics above. Waiting same-key followers share the leader's
-upstream failure; a later sequential request may retry. The executor skips its
+upstream failure; flight leadership is claimed atomically, and existing waiters
+drain before a later sequential request may retry. The executor skips its
 extra main/target-dex retries for failed reads, while genuine zero-equity
 responses retain the legacy retries even when an unrelated dex failed. A failed
-immediate HIP-3 dex read is marked prefailed during aggregation so it is not
-fetched again. The proxy transport-error direct fallback described below is
+or malformed immediate HIP-3 dex read is marked prefailed during aggregation so
+it is not fetched again. The proxy transport-error direct fallback described below is
 unchanged, and the legacy HIP-3 fan-out retains its normal budget waits; this is
 a marketd-side bound, not an end-to-end wall-clock bound across either path.
 

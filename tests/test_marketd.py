@@ -60,6 +60,7 @@ def env(tmp_path, monkeypatch):
     md._SNAP_CACHE.clear()
     md._ACCT_CACHE.clear()
     md._FLIGHT.clear()
+    md._FLIGHT_WAITERS.clear()
     md._FAILED_FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
     md._LOG503_STATE.clear()
@@ -921,6 +922,89 @@ def test_clearinghouse_state_concurrent_followers_share_persistent_failure(
     assert md._cap_used("main") == 6.0
 
 
+def test_clearinghouse_state_atomic_flight_claim_prevents_double_ladder(
+        env, monkeypatch):
+    """Two callers cannot both claim leadership before either acquires."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi import HTTPException
+
+    class CoordinatedLock:
+        # The old implementation used __enter__ after sampling locked(); the
+        # new one uses acquire() to claim leadership. This fixture makes the
+        # old interleaving deterministic while remaining compatible with both.
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._state_lock = threading.Lock()
+            self._barrier = threading.Barrier(2)
+            self._entered = 0
+            self._claimed = False
+            self.follower_waiting = threading.Event()
+
+        def locked(self):
+            return self._lock.locked()
+
+        def acquire(self, blocking=True):
+            with self._state_lock:
+                self._claimed = True
+            return self._lock.acquire(blocking)
+
+        def release(self):
+            self._lock.release()
+
+        def __enter__(self):
+            with self._state_lock:
+                self._entered += 1
+                n = self._entered
+                claimed = self._claimed
+            if claimed:
+                self.follower_waiting.set()
+            elif n <= 2:
+                self._barrier.wait(timeout=2)
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self._lock.release()
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 12}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    payload = {"type": "clearinghouseState", "user": "0xatomic-flight"}
+    key = md._cache_key(payload)
+    coordinated = CoordinatedLock()
+    monkeypatch.setattr(md, "_FLIGHT", {key: coordinated})
+    monkeypatch.setattr(md, "_FLIGHT_WAITERS", {})
+    calls = []
+    calls_lock = threading.Lock()
+    start = threading.Barrier(2)
+
+    def fake_post(path, body, timeout=5, **kw):
+        with calls_lock:
+            calls.append(body.copy())
+            first = len(calls) == 1
+        if first and coordinated.claimed:
+            assert coordinated.follower_waiting.wait(2)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+
+    def call(_):
+        start.wait()
+        try:
+            md._cached_info_post(payload, "main", 60)
+            return 200
+        except HTTPException as e:
+            return e.status_code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(call, range(2)))
+    assert statuses == [503, 503]
+    assert len(calls) == 3
+    assert md._cap_used("main") == 6.0
+    assert not md._FLIGHT_WAITERS
+
+
 def test_clearinghouse_state_sequential_request_can_retry_after_failure(
         env, monkeypatch):
     from fastapi import HTTPException
@@ -946,6 +1030,34 @@ def test_clearinghouse_state_sequential_request_can_retry_after_failure(
     result = md._cached_info_post(payload, "main", 60)
     assert result["marginSummary"]["accountValue"] == "42"
     assert len(calls) == 4
+    assert md._cache_key(payload) not in md._FAILED_FLIGHT
+    assert not md._FLIGHT_WAITERS
+
+
+def test_clearinghouse_state_flight_maps_stay_bounded(env, monkeypatch):
+    from fastapi import HTTPException
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 1000}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md, "_FLIGHT_MAX", 2)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    for i in range(4):
+        payload = {"type": "clearinghouseState", "user": f"0xbound-{i}"}
+        with pytest.raises(HTTPException) as exc:
+            md._cached_info_post(payload, "main", 60)
+        assert exc.value.status_code == 503
+    assert len(md._FLIGHT) <= 2
+    assert len(md._FAILED_FLIGHT) <= 2
+    assert not md._FLIGHT_WAITERS
+    assert len(calls) == 12
 
 
 def test_non_clearinghouse_upstream_failure_is_not_retried(client, env, monkeypatch):
