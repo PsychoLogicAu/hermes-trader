@@ -49,3 +49,7 @@ include = ["hermes_trader"]
 # be collected (B.46: scratch/_ab_hoist_test.py broke collection after the
 # seat flip removed the inline model key it reads).
 testpaths = ["tests"]
+markers = [
+    "live: real-money end-to-end tests; run only with HERMES_E2E=1",
+    "online: read-only Hyperliquid public API tests",
+]
