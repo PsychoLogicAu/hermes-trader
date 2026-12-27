@@ -2041,7 +2041,8 @@ def test_maybe_execute_reentry_backstop_blocks_when_live_read_drops_position(mon
     })
     placed = {"n": 0}
     monkeypatch.setattr("hermes_trader.client.hl_client._http_post",
-                        lambda p, pl: {"marginSummary": {"accountValue": "1000"}})
+                        lambda p, pl: {"marginSummary": {"accountValue": "1000", "totalNtlPos": "0",
+                                         "totalMarginUsed": "0"}, "assetPositions": []})
     monkeypatch.setattr(executor, "get_hl_price", lambda c: 7500.0)
     monkeypatch.setattr(executor, "get_hl_atr", lambda *a, **k: 100.0)
     monkeypatch.setattr(executor, "get_max_leverage", lambda c: 10)
@@ -2515,7 +2516,8 @@ def _exec_baseline(monkeypatch, cfg_overrides=None, state_overrides=None):
     # _http_post is imported locally inside maybe_execute (hip3 preflight) —
     # patch at the source module, not on executor.
     monkeypatch.setattr("hermes_trader.client.hl_client._http_post",
-                        lambda p, pl: {"marginSummary": {"accountValue": "500"}})
+                        lambda p, pl: {"marginSummary": {"accountValue": "500", "totalNtlPos": "0",
+                                         "totalMarginUsed": "0"}, "assetPositions": []})
     monkeypatch.setattr("hermes_trader.agents.market_regime.detect_regime", lambda c: "neutral")
     monkeypatch.setattr("hermes_trader.agents.hyperfeed.market_get_funding_regime",
                         lambda: {"regime": "NEUTRAL", "regimes_by_class": {}})
