@@ -35,6 +35,8 @@ def test_no_retry_https_adapter_and_legacy_adapter_are_distinct():
     no_retry = hl._get_session_no_retry()
     adapter = no_retry.get_adapter("https://api.hyperliquid.xyz/info")
     assert getattr(adapter.max_retries, "total", 0) == 0
+    http_adapter = no_retry.get_adapter("http://marketd/info")
+    assert getattr(http_adapter.max_retries, "total", 0) == 0
     assert no_retry is hl._get_session_no_retry()
 
     legacy = hl._get_session()
@@ -98,3 +100,55 @@ def test_marketd_real_acquire_race_refunds_zero_egress(monkeypatch):
     assert len(session.calls) == 1  # only the successful acquire reached HTTP
     assert md._cap_used("main") == 2.0
     md._RESERVE.clear()
+
+
+def test_fetch_account_state_distinguishes_failure_from_empty(monkeypatch):
+    def failed_post(path, payload, timeout=5, **kw):
+        if payload["type"] == "clearinghouseState":
+            return None
+        return {"balances": []}
+
+    monkeypatch.setattr(hl, "_http_post", failed_post)
+    state = hl.fetch_account_state("0xUSER")
+    assert state["fetch_failed"] is True
+    assert state["main_fetch_failed"] is True
+
+    monkeypatch.setattr(hl, "_http_post", lambda *a, **k: {})
+    state = hl.fetch_account_state("0xUSER")
+    assert state["fetch_failed"] is False
+    assert state["main_fetch_failed"] is False
+
+
+def test_fetch_account_state_prefailed_dex_is_not_queried(monkeypatch):
+    from hermes_trader.client import universe
+
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload["type"] == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0"}}
+        return {"balances": []}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz", "flx"])
+    state = hl.fetch_account_state(
+        "0xUSER", include_hip3=True, prefailed_dexes={"xyz"})
+    dex_calls = [p["dex"] for p in calls if p.get("dex")]
+    assert dex_calls == ["flx"]
+    assert state["failed_dexes"] == {"xyz"}
+    assert state["queried_dexes"] == {"", "flx"}
+    assert state["main_fetch_failed"] is False
+    assert state["fetch_failed"] is True
+
+
+def test_fetch_account_state_spot_failure_is_main_failure(monkeypatch):
+    def fake_post(path, payload, timeout=5, **kw):
+        if payload["type"] == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0"}}
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    state = hl.fetch_account_state("0xUSER")
+    assert state["fetch_failed"] is True
+    assert state["main_fetch_failed"] is True

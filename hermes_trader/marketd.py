@@ -406,6 +406,9 @@ _CACHE_LOCK = threading.Lock()
 _FLIGHT: Dict[str, threading.Lock] = {}
 _FLIGHT_MAX = 1024  # audit-3: payload-keyed flights (fundingHistory endTime=now)
                     # are unique per call — evict unlocked locks past the cap
+# A waiting follower shares the leader's upstream failure, rather than running
+# another full ladder. This is flight-local: a later sequential request may retry.
+_FAILED_FLIGHT: Dict[str, Tuple[float, str]] = {}
 _FLIGHT_LOCK = threading.Lock()
 
 
@@ -424,13 +427,16 @@ def _cache_put(cache: Dict[str, Tuple[float, Any]], key: str,
 def _flight(key: str):
     with _FLIGHT_LOCK:
         lock = _FLIGHT.setdefault(key, threading.Lock())
+        waited = lock.locked()
         if len(_FLIGHT) > _FLIGHT_MAX:
             over = len(_FLIGHT) - _FLIGHT_MAX
             for k in [k for k, v in _FLIGHT.items()
                       if k != key and not v.locked()][:over]:
                 _FLIGHT.pop(k, None)
     with lock:
-        yield
+        # Existing callers ignore the value; a follower uses it to share the
+        # leader's upstream failure without caching failures for later requests.
+        yield waited
 
 
 def _cache_key(payload: Dict[str, Any]) -> str:
@@ -488,6 +494,10 @@ def _wait_for_tokens(weight: int) -> bool:
 
 _CLEARINGHOUSE_STATE_MAX_ATTEMPTS = 3
 _CLEARINGHOUSE_STATE_RETRY_BACKOFF_S = 0.3
+
+
+class _ClearinghouseUpstreamUnavailable(HTTPException):
+    """Upstream/preflight failure that a waiting same-key follower may share."""
 
 
 def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
@@ -551,7 +561,7 @@ def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
                 continue
             STATS.record(consumer, ptype, 0, "exhausted")
             _log_503(consumer, ptype, "preflight")
-            raise HTTPException(
+            raise _ClearinghouseUpstreamUnavailable(
                 status_code=503,
                 detail=f"marketd rate budget preflight failed for {ptype}")
 
@@ -561,7 +571,7 @@ def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
         if attempt + 1 < max_attempts:
             continue
         _log_503(consumer, ptype, "upstream")
-        raise HTTPException(
+        raise _ClearinghouseUpstreamUnavailable(
             status_code=503,
             detail=(f"HL upstream failed for {ptype} (or bucket drained "
                     "between preflight and post)"))
@@ -605,16 +615,35 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
             status_code=503,
             detail=f"marketd posture fetch:false — {ptype} would spend "
                    "upstream weight")
-    with _flight(key):
+    with _flight(key) as waited:
         if ttl_s > 0:
             with _CACHE_LOCK:
                 val = _hit()
             if val is not None:
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
+        with _FLIGHT_LOCK:
+            if waited:
+                failed = _FAILED_FLIGHT.get(key)
+                if failed is not None and time.time() - failed[0] < 60:
+                    raise HTTPException(status_code=503, detail=failed[1])
+            else:
+                # A new sequential flight is allowed to retry after a failure.
+                _FAILED_FLIGHT.pop(key, None)
         cfg = marketd_config()
         if ptype == "clearinghouseState":
-            result = _clearinghouse_state_upstream(payload, consumer, cfg, weight)
+            try:
+                result = _clearinghouse_state_upstream(payload, consumer, cfg, weight)
+            except _ClearinghouseUpstreamUnavailable as e:
+                with _FLIGHT_LOCK:
+                    _FAILED_FLIGHT[key] = (time.time(), e.detail)
+                    if len(_FAILED_FLIGHT) > _FLIGHT_MAX:
+                        over = len(_FAILED_FLIGHT) - _FLIGHT_MAX
+                        oldest = sorted(_FAILED_FLIGHT.items(),
+                                        key=lambda kv: kv[1][0])[:over]
+                        for k, _ in oldest:
+                            _FAILED_FLIGHT.pop(k, None)
+                raise
             with _CACHE_LOCK:
                 _cache_put(cache, key, result)
             return result

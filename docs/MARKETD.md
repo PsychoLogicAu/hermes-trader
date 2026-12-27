@@ -173,12 +173,19 @@ into scan data-gaps (P2 incident, 2026-11-30).
 three attempts total, 0.3s then 0.6s backoff, and `budget_wait=0` after the
 first refill preflight. A failed initial preflight is retried too. A valid
 empty account response is not retried. Each real POST reserves its own weight
-and uses the no-retry HTTPS adapter, so urllib3 cannot add hidden wire POSTs
-beyond the ladder. Dry retries and post-preflight bucket-acquire refusals send
-no bytes, refund their reservation, and do not inflate upstream call/weight
+and uses the no-retry HTTP/HTTPS adapters, so urllib3 cannot add hidden wire
+POSTs beyond the ladder. Dry retries and post-preflight bucket-acquire refusals
+send no bytes, refund their reservation, and do not inflate upstream call/weight
 telemetry; a real HTTP failure may have reached HL and holds its reservation.
 Other `/info` types retain the single-attempt path, and a final 503 keeps the
-consumer seam semantics above.
+consumer seam semantics above. Waiting same-key followers share the leader's
+upstream failure; a later sequential request may retry. The executor skips its
+extra main/target-dex retries for failed reads, while genuine zero-equity
+responses retain the legacy retries even when an unrelated dex failed. A failed
+immediate HIP-3 dex read is marked prefailed during aggregation so it is not
+fetched again. The proxy transport-error direct fallback described below is
+unchanged, and the legacy HIP-3 fan-out retains its normal budget waits; this is
+a marketd-side bound, not an end-to-end wall-clock bound across either path.
 
 ## 4. Consumer seam (implemented W2; default-off)
 

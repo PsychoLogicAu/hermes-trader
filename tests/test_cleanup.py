@@ -1341,6 +1341,8 @@ def test_fetch_account_state_reports_failed_dexes(monkeypatch):
 
     state = hl_client.fetch_account_state("0xUSER", include_hip3=True)
     assert state["failed_dexes"] == {"xyz"}
+    assert state["fetch_failed"] is True
+    assert state["main_fetch_failed"] is False
     # queried_dexes semantics unchanged (responders only) — DSL rehydrator back-compat
     assert state["queried_dexes"] == {"", "vntl"}
     # the failed dex's equity is NOT in the aggregate (that's the hazard)
@@ -1367,6 +1369,8 @@ def test_fetch_account_state_failed_dexes_empty_when_all_respond(monkeypatch):
 
     state = hl_client.fetch_account_state("0xUSER", include_hip3=True)
     assert state["failed_dexes"] == set()
+    assert state["fetch_failed"] is False
+    assert state["main_fetch_failed"] is False
 
 
 def test_fetch_account_state_main_only_default(monkeypatch):
@@ -2559,6 +2563,38 @@ def test_maybe_execute_equity_unavailable(monkeypatch):
     assert r["executed"] is False and "equity_unavailable" in r["reason"]
 
 
+def test_maybe_execute_failed_account_read_does_not_stack_retries(monkeypatch):
+    import time
+    ex, _, _ = _exec_baseline(monkeypatch)
+    calls = []
+
+    def failed_state(user, **kw):
+        calls.append(user)
+        return {"equity": 0.0, "available": 0.0, "fetch_failed": True}
+
+    monkeypatch.setattr(ex, "fetch_account_state", failed_state)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    r = ex.maybe_execute(_analysis())
+    assert r["executed"] is False and "equity_unavailable" in r["reason"]
+    assert len(calls) == 1  # a failed read is not another zero-equity retry
+
+
+def test_maybe_execute_valid_zero_equity_still_retries(monkeypatch):
+    import time
+    ex, _, _ = _exec_baseline(monkeypatch)
+    calls = []
+
+    def zero_state(user, **kw):
+        calls.append(user)
+        return {"equity": 0.0, "available": 0.0}
+
+    monkeypatch.setattr(ex, "fetch_account_state", zero_state)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    r = ex.maybe_execute(_analysis())
+    assert r["executed"] is False and "equity_unavailable" in r["reason"]
+    assert len(calls) == 3  # genuine zero equity retains the legacy two retries
+
+
 def test_maybe_execute_insufficient_free_margin(monkeypatch):
     ex, _, _ = _exec_baseline(monkeypatch, state_overrides={"equity": 1000.0, "available": 50.0})
     r = ex.maybe_execute(_analysis())
@@ -2572,6 +2608,108 @@ def test_maybe_execute_hip3_underfunded(monkeypatch):
                         lambda p, pl: {"marginSummary": {"accountValue": "0.0"}})
     r = ex.maybe_execute(_analysis(coin="xyz:MU"))
     assert r["executed"] is False and "hip3_dex_underfunded" in r["reason"]
+
+
+def test_maybe_execute_failed_dex_read_does_not_stack_retry(monkeypatch):
+    import time
+    ex, _, _ = _exec_baseline(monkeypatch)
+    dex_calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        if payload.get("dex") == "xyz":
+            dex_calls.append(payload)
+            return None
+        return {"marginSummary": {"accountValue": "500"}}
+
+    monkeypatch.setattr("hermes_trader.client.hl_client._http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    ex.maybe_execute(_analysis(coin="xyz:MU"))
+    assert len(dex_calls) == 1  # failed upstream read is not another dex retry
+
+
+def test_real_producer_failed_target_dex_is_not_fetched_again(monkeypatch):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz"])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("dex") == "xyz":
+            return None
+        if payload.get("type") == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "500"}}
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = ex.maybe_execute(_analysis(coin="xyz:MU"))
+    dex_calls = [p for p in calls if p.get("dex") == "xyz"]
+    assert len(dex_calls) == 1  # no second ladder in account aggregation
+    assert result["executed"] is False and "equity_unavailable" in result["reason"]
+
+
+def test_real_producer_unrelated_dex_failure_preserves_zero_retries(monkeypatch):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz", "flx"])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        if payload.get("type") == "clearinghouseState":
+            if payload.get("dex") == "flx":
+                return None
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = ex.maybe_execute(_analysis())
+    main_calls = [p for p in calls if p.get("type") == "clearinghouseState"
+                  and not p.get("dex")]
+    assert len(main_calls) == 3  # unrelated dex failure is not target failure
+    assert result["executed"] is False and "equity_unavailable" in result["reason"]
+
+
+def test_real_producer_spot_failure_does_not_stack_retries(monkeypatch):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: [])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("type") == "spotClearinghouseState":
+            return None
+        if payload.get("type") == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = ex.maybe_execute(_analysis())
+    main_calls = [p for p in calls if p.get("type") == "clearinghouseState"]
+    assert len(main_calls) == 1  # spot failure is a failed account read
+    assert result["executed"] is False and "equity_unavailable" in result["reason"]
 
 
 def test_maybe_execute_success_path(monkeypatch):

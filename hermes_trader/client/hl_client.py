@@ -604,7 +604,8 @@ def fetch_hl_candles(
     return candles[-count:] if len(candles) > count else candles
 
 
-def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]:
+def fetch_account_state(user: str, include_hip3: bool = False,
+                        prefailed_dexes: Optional[set[str]] = None) -> Dict[str, Any]:
     """Fetch perp + spot account state, optionally aggregating HIP-3 dexes.
 
     When `include_hip3=True`, queries each HIP-3 perpDex's clearinghouse
@@ -612,13 +613,20 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
     (HIP-3 coins normalized to `<dex>:<coin>`), and returns `dex_equity` +
     `queried_dexes` (the dexes that actually responded — used by the DSL
     rehydrator to avoid dropping trackers when a dex query times out).
+    `prefailed_dexes` are already-known failures: skip their requests and keep
+    them in `failed_dexes` instead of starting another marketd retry ladder.
 
     `available` stays main-dex only because HIP-3 free margin only backs
     trades on its own dex; the executor sizes against this for main trades.
+    `main_fetch_failed` describes perp/spot failure; `fetch_failed` also
+    includes any failed HIP-3 dex, while `failed_dexes` identifies the dexes.
     """
     perp = _http_post("/info", {"type": "clearinghouseState", "user": user})
     spot = _http_post("/info", {"type": "spotClearinghouseState", "user": user})
-
+    # Distinguish a failed read from a valid empty/zero response. The executor
+    # uses this to avoid stacking its zero-equity retries on marketd's ladder.
+    main_fetch_failed = perp is None or spot is None
+    fetch_failed = main_fetch_failed
     if not perp:
         perp = {}
     if not spot:
@@ -675,7 +683,7 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
     dex_equity: Dict[str, float] = {"": perp_equity}
     dex_available: Dict[str, float] = {"": available}
     queried_dexes: set = {""}
-    failed_dexes: set = set()  # HIP-3 dexes whose query failed (degraded aggregate)
+    failed_dexes: set = set(prefailed_dexes or set())  # known/current failures
     available_aggregated = available  # starts as main; HIP-3 adds in
 
     if include_hip3:
@@ -686,6 +694,9 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
         except Exception as e:
             logger.warning(f"[hl] list_hip3_dexes failed during account aggregation: {e}")
             dexes = []
+        if prefailed_dexes:
+            # The executor already exhausted this dex's marketd ladder.
+            dexes = [d for d in dexes if d not in prefailed_dexes]
 
         # Fan out the per-dex clearinghouse queries in parallel — serial loop
         # was 8 sequential POSTs × ~150ms each = 1.2s. Parallel finishes in
@@ -734,6 +745,7 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
                             pos["coin"] = f"{dex}:{coin}"
                         asset_positions.append(p)
 
+    fetch_failed = main_fetch_failed or bool(failed_dexes)
     return {
         "equity": equity,
         "main_equity": main_equity,                   # main-dex funding equity (unified-safe)
@@ -748,6 +760,8 @@ def fetch_account_state(user: str, include_hip3: bool = False) -> Dict[str, Any]
         "dex_available": dex_available,
         "queried_dexes": queried_dexes,
         "failed_dexes": failed_dexes,
+        "main_fetch_failed": main_fetch_failed,
+        "fetch_failed": fetch_failed,
     }
 
 

@@ -60,6 +60,7 @@ def env(tmp_path, monkeypatch):
     md._SNAP_CACHE.clear()
     md._ACCT_CACHE.clear()
     md._FLIGHT.clear()
+    md._FAILED_FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
     md._LOG503_STATE.clear()
     md._RESERVE.clear()
@@ -870,6 +871,81 @@ def test_clearinghouse_state_dex_payload_uses_retry_ladder(client, env, monkeypa
     assert r.status_code == 200, r.text
     assert len(payloads) == 2
     assert all(p["dex"] == "hyperliquid" for p in payloads)
+
+
+def test_clearinghouse_state_concurrent_followers_share_persistent_failure(
+        env, monkeypatch):
+    """A follower that waited on the same key must not run another full ladder."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fastapi import HTTPException
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 12}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+    calls_lock = threading.Lock()
+    entered = 0
+    entered_lock = threading.Lock()
+    both_entered = threading.Event()
+    start = threading.Barrier(2)
+
+    def fake_post(path, payload, timeout=5, **kw):
+        with calls_lock:
+            calls.append(payload)
+            first = len(calls) == 1
+        if first:
+            assert both_entered.wait(2)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    payload = {"type": "clearinghouseState", "user": "0xflight-failure"}
+
+    def call(_):
+        nonlocal entered
+        start.wait()
+        with entered_lock:
+            entered += 1
+            if entered == 2:
+                both_entered.set()
+        try:
+            md._cached_info_post(payload, "main", 60)
+        except HTTPException as e:
+            return e.status_code
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(call, range(2)))
+    assert statuses == [503, 503]
+    assert len(calls) == 3
+    assert md._cap_used("main") == 6.0
+
+
+def test_clearinghouse_state_sequential_request_can_retry_after_failure(
+        env, monkeypatch):
+    from fastapi import HTTPException
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 12}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload)
+        if len(calls) <= 3:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    payload = {"type": "clearinghouseState", "user": "0xsequential"}
+    with pytest.raises(HTTPException) as first:
+        md._cached_info_post(payload, "main", 60)
+    assert first.value.status_code == 503
+    # Failure sharing is flight-local; a later sequential request may recover.
+    result = md._cached_info_post(payload, "main", 60)
+    assert result["marginSummary"]["accountValue"] == "42"
+    assert len(calls) == 4
 
 
 def test_non_clearinghouse_upstream_failure_is_not_retried(client, env, monkeypatch):

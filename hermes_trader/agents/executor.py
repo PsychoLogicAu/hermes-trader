@@ -1645,31 +1645,35 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # are sitting on the dex. One retry, then back off rather than block
     # falsely with a wire-USDC-to-dex error.
     coin_for_dex_check = analysis["coin"]
+    dex_preflight_failed = False
     if ":" in coin_for_dex_check:
         dex_name = coin_for_dex_check.split(":", 1)[0]
         from hermes_trader.client.hl_client import _http_post
 
-        def _read_dex_value() -> tuple[bool, float]:
+        def _read_dex_value() -> tuple[bool, float, bool]:
             try:
                 state_resp = _http_post("/info", {
                     "type": "clearinghouseState", "user": user, "dex": dex_name,
                 })
             except Exception as e:
                 logger.warning(f"[executor] HIP-3 dex query raised for {dex_name}: {e}")
-                return (False, 0.0)
+                return (False, 0.0, True)  # failed read; do not stack retries
+            if state_resp is None:
+                return (False, 0.0, True)  # upstream failure, not a valid empty state
             ms = (state_resp or {}).get("marginSummary")
             if not ms:
-                return (False, 0.0)  # No marginSummary → response missing/malformed
-            return (True, float(ms.get("accountValue", 0) or 0))
+                return (False, 0.0, False)  # valid response, missing/malformed
+            return (True, float(ms.get("accountValue", 0) or 0), False)
 
-        ok, dex_value = _read_dex_value()
-        if not ok:
+        ok, dex_value, failed_read = _read_dex_value()
+        if not ok and not failed_read:
             import time as _time
             _time.sleep(0.3)
-            ok, dex_value = _read_dex_value()
+            ok, dex_value, failed_read = _read_dex_value()
 
         if not ok:
-            logger.warning(f"[executor] HIP-3 dex-balance lookup failed twice for {dex_name}; letting HL adjudicate")
+            dex_preflight_failed = failed_read
+            logger.warning(f"[executor] HIP-3 dex-balance lookup failed for {dex_name}; letting HL adjudicate")
             # Fall through and let HL reject if it has to — better than
             # falsely claiming the dex is empty when we couldn't verify.
         elif dex_value < 1.0:
@@ -1705,7 +1709,13 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _target_dex = analysis["coin"].split(":", 1)[0] if ":" in analysis["coin"] else ""
 
     def _read_state() -> tuple[dict, float, float]:
-        st = fetch_account_state(user, include_hip3=True) or {}
+        if dex_preflight_failed and _target_dex:
+            # The immediate dex read already exhausted its upstream ladder.
+            # Aggregate the other dexes without issuing that failed request again.
+            st = fetch_account_state(
+                user, include_hip3=True, prefailed_dexes={_target_dex}) or {}
+        else:
+            st = fetch_account_state(user, include_hip3=True) or {}
         logger.info(f"[executor] raw account state: equity={st.get('equity')!r} main_equity={st.get('main_equity')!r} available={st.get('available')!r} spot_usdc={st.get('spot_usdc')!r}")
         deq = st.get("dex_equity") or {}
         dav = st.get("dex_available") or {}
@@ -1734,9 +1744,22 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         logger.info(f"[executor] resolved equity={eq:.2f} available={av:.2f} target_dex={_target_dex or 'main'}")
         return st, eq, av
 
+    def _target_read_failed(state: dict) -> bool:
+        failed_dexes = state.get("failed_dexes") or set()
+        if "main_fetch_failed" in state:
+            main_failed = bool(state["main_fetch_failed"])
+        else:
+            # Older callers/stubs may provide only the aggregate failure flag.
+            main_failed = bool(state.get("fetch_failed")) and not failed_dexes
+        # An unrelated dex failure must not suppress valid zero-equity retries.
+        return main_failed or bool(_target_dex and _target_dex in failed_dexes)
+
     state, equity, available = _read_state()
     for _attempt in range(2):
-        if equity > 0:
+        # A genuine zero-equity response may be transient, so retain the
+        # legacy retries. A failed target/main read has already exhausted the
+        # marketd ladder; do not multiply that ladder through more reads.
+        if equity > 0 or _target_read_failed(state):
             break
         import time as _t
         _t.sleep(0.4)
