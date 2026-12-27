@@ -652,7 +652,8 @@ def test_clearinghouse_state_retries_transient_upstream_failure(client, env, mon
     assert calls == [0.0, 0.0]
     snap = md.STATS.snapshot()
     assert snap["weight_per_consumer"]["main"] == 4.0
-    assert snap["upstream_errors"] == 0
+    assert snap["upstream_errors"] == 1
+    assert snap["total_calls"] == 2
 
 
 def test_clearinghouse_state_persistent_failure_is_bounded(client, env, monkeypatch):
@@ -672,8 +673,9 @@ def test_clearinghouse_state_persistent_failure_is_bounded(client, env, monkeypa
     assert len(calls) == 3
     assert calls == [0.0, 0.0, 0.0]
     snap = md.STATS.snapshot()
-    assert snap["upstream_errors"] == 1
+    assert snap["upstream_errors"] == 3
     assert snap["weight_per_consumer"]["main"] == 6.0
+    assert snap["total_calls"] == 3
 
 
 def test_clearinghouse_state_valid_empty_response_is_not_retried(client, env, monkeypatch):
@@ -719,6 +721,10 @@ def test_clearinghouse_state_dry_retry_refunds_reservation(client, env, monkeypa
     # The real failed POST and the successful retry each hold w2; the dry
     # attempt reserved nothing and made no HTTP call.
     assert md._cap_used("main") == 4.0
+    snap = md.STATS.snapshot()
+    assert snap["upstream_errors"] == 1
+    assert snap["total_calls"] == 2
+    assert snap["weight_per_consumer"]["main"] == 4.0
 
 
 def test_clearinghouse_state_failed_preflight_is_retried(client, env, monkeypatch):
@@ -745,6 +751,8 @@ def test_clearinghouse_state_failed_preflight_is_retried(client, env, monkeypatc
     snap = md.STATS.snapshot()
     assert snap["exhausted_503"] == 0
     assert snap["upstream_errors"] == 0
+    assert snap["total_calls"] == 1
+    assert snap["weight_per_consumer"]["main"] == 2.0
 
 
 def test_clearinghouse_state_persistent_preflight_failure_is_bounded(
@@ -764,7 +772,11 @@ def test_clearinghouse_state_persistent_preflight_failure_is_bounded(
     assert "preflight" in r.text
     assert calls == []
     assert md._cap_used("main") == 0.0
-    assert md.STATS.snapshot()["exhausted_503"] == 1
+    snap = md.STATS.snapshot()
+    assert snap["exhausted_503"] == 1
+    assert snap["upstream_errors"] == 0
+    assert snap["total_calls"] == 1
+    assert snap["weight_per_consumer"].get("main", 0.0) == 0.0
 
 
 def test_clearinghouse_state_retry_respects_consumer_cap(client, env, monkeypatch):
@@ -787,6 +799,77 @@ def test_clearinghouse_state_retry_respects_consumer_cap(client, env, monkeypatc
     assert len(calls) == 2       # two w2 attempts fill the cap; third is refused
     assert md._cap_used("main") == 4.0
     assert md.STATS.snapshot()["capped"] >= 1
+
+
+def test_clearinghouse_state_budget_race_refunds_and_disables_transport_retries(
+        client, env, monkeypatch):
+    """A post-preflight acquire failure is zero-egress, not an upstream 503.
+    The first reservation must be refunded before the recovered attempt; the
+    marketd call must also disable urllib3's hidden wire retries."""
+    _set_md(env, {"fetch": True, "account_ttl_s": 0,
+                  "consumer_caps": {"main": 4}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw)
+        if len(calls) == 1 and kw.get("raise_on_budget"):
+            raise hl.RateBudgetExhausted("bucket drained after preflight")
+        if len(calls) == 1:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xacquire-race"})
+    assert r.status_code == 200, r.text
+    assert md._cap_used("main") == 2.0
+    assert calls[0]["retry_transport"] is False
+    assert calls[0]["raise_on_budget"] is True
+    assert [c["budget_wait"] for c in calls] == [0.0, 0.0]
+
+
+def test_clearinghouse_state_backoff_values_are_pinned(client, env, monkeypatch):
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    sleeps = []
+    monkeypatch.setattr(md.time, "sleep", sleeps.append)
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(kw)
+        if len(calls) <= 2:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xbackoff"})
+    assert r.status_code == 200, r.text
+    assert sleeps == [0.3, 0.6]
+    assert all(c["retry_transport"] is False for c in calls)
+
+
+def test_clearinghouse_state_dex_payload_uses_retry_ladder(client, env, monkeypatch):
+    _set_md(env, {"fetch": True, "account_ttl_s": 0})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    payloads = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        payloads.append(payload.copy())
+        if len(payloads) == 1:
+            return None
+        return {"marginSummary": {"accountValue": "42"}}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    r = client.post("/info", headers={"X-Consumer": "main"}, json={
+        "type": "clearinghouseState", "user": "0xdex",
+        "dex": "hyperliquid"})
+    assert r.status_code == 200, r.text
+    assert len(payloads) == 2
+    assert all(p["dex"] == "hyperliquid" for p in payloads)
 
 
 def test_non_clearinghouse_upstream_failure_is_not_retried(client, env, monkeypatch):

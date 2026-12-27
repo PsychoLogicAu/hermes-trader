@@ -104,6 +104,7 @@ def init_info() -> None:
 # tax dominated. requests.Session is thread-safe for concurrent .post()
 # when the adapter pool is sized for our fan-out (8 dex queries + headroom).
 _session: "requests.Session | None" = None
+_session_no_retry: "requests.Session | None" = None
 _session_lock = threading.Lock()
 
 
@@ -139,13 +140,37 @@ def _get_session() -> "requests.Session":
     return _session
 
 
+def _get_session_no_retry() -> "requests.Session":
+    """Keep-alive pool for callers that own the complete retry ladder."""
+    global _session_no_retry
+    if _session_no_retry is None:
+        with _session_lock:
+            if _session_no_retry is None:
+                s = requests.Session()
+                s.mount("https://", requests.adapters.HTTPAdapter(
+                    pool_connections=16, pool_maxsize=32, max_retries=0))
+                s.mount("http://", requests.adapters.HTTPAdapter(
+                    pool_connections=16, pool_maxsize=32, max_retries=0))
+                _session_no_retry = s
+    return _session_no_retry
+
+
+class RateBudgetExhausted(Exception):
+    """Local bucket refusal, distinct from an HTTP upstream failure."""
+
+
 def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
-               budget_wait: float | None = None) -> Any:
+               budget_wait: float | None = None,
+               retry_transport: bool = True,
+               raise_on_budget: bool = False) -> Any:
     """Direct HTTP POST over the shared keep-alive connection pool.
 
     Acquires a rate-limit token first (HL: ~1200 weight/min). On budget
     exhaustion, returns None so the caller's existing retry/backoff handles it
-    rather than firing into a 429.
+    rather than firing into a 429. ``raise_on_budget=True`` instead raises
+    ``RateBudgetExhausted`` so a caller can refund a zero-egress reservation;
+    ``retry_transport=False`` disables hidden urllib3 retries for a caller-owned
+    ladder. Both options default to the legacy behavior.
 
     W2 consumer seam (docs/MARKETD.md §4): with HERMES_HL_SOURCE=proxy,
     /info calls route through marketd — the fleet's single HL relationship.
@@ -162,13 +187,17 @@ def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
     else:
         max_wait = float(budget_wait)
     if not _HL_LIMITER.acquire(weight, max_wait=max_wait):
+        if raise_on_budget:
+            raise RateBudgetExhausted(
+                f"rate budget exhausted for {payload.get('type') or 'unknown'}")
         logger.warning(
             f"[hl] rate budget exhausted for {payload.get('type') or 'unknown'} "
             f"(weight={weight}, waited {max_wait:g}s) — skipping request this retry"
         )
         return None
     try:
-        resp = _get_session().post(f"{HL_API}{path}", json=payload, timeout=timeout)
+        session = _get_session() if retry_transport else _get_session_no_retry()
+        resp = session.post(f"{HL_API}{path}", json=payload, timeout=timeout)
         resp.raise_for_status()
         return resp.json()
     except Exception as e:

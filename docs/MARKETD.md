@@ -172,10 +172,13 @@ into scan data-gaps (P2 incident, 2026-11-30).
 `clearinghouseState` (t_a25c1123) has a bounded marketd-side retry ladder:
 three attempts total, 0.3s then 0.6s backoff, and `budget_wait=0` after the
 first refill preflight. A failed initial preflight is retried too. A valid
-empty account response is not retried. Each real POST reserves its own weight;
-dry retries are not reserved, while a failed POST may have reached HL and holds
-it. Other `/info` types retain the
-single-attempt path, and a final 503 keeps the consumer seam semantics above.
+empty account response is not retried. Each real POST reserves its own weight
+and uses the no-retry HTTPS adapter, so urllib3 cannot add hidden wire POSTs
+beyond the ladder. Dry retries and post-preflight bucket-acquire refusals send
+no bytes, refund their reservation, and do not inflate upstream call/weight
+telemetry; a real HTTP failure may have reached HL and holds its reservation.
+Other `/info` types retain the single-attempt path, and a final 503 keeps the
+consumer seam semantics above.
 
 ## 4. Consumer seam (implemented W2; default-off)
 

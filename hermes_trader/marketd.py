@@ -497,10 +497,11 @@ def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
     The first attempt keeps the normal refill preflight; a failed preflight is
     retried rather than immediately becoming a 503. Later attempts use short
     backoff and ``budget_wait=0`` so they cannot stack another env-sized wait
-    inside ``hl_client._http_post``. Each real POST reserves its own weight: a
-    dry retry bucket is not reserved, while a failed POST may have reached HL
-    and therefore holds its reservation. A valid empty response is still a real
-    account response, not a retryable upstream failure.
+    inside ``hl_client._http_post``. Each real POST reserves its own weight and
+    disables hidden urllib3 retries, so the reservation matches wire demand. A
+    dry retry or a post-preflight acquire refusal is zero-egress and refunds its
+    reservation; a real HTTP failure may have reached HL and holds it. Valid
+    empty responses are real account responses, not retryable upstream failures.
     """
     ptype = "clearinghouseState"
     max_attempts = _CLEARINGHOUSE_STATE_MAX_ATTEMPTS
@@ -528,7 +529,13 @@ def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
             try:
                 with _UPSTREAM_SEM:
                     result = hl_client._http_post(
-                        "/info", payload, budget_wait=0.0)
+                        "/info", payload, budget_wait=0.0,
+                        retry_transport=False, raise_on_budget=True)
+            except hl_client.RateBudgetExhausted:
+                # The bucket drained after preflight: no HTTP request was sent.
+                _cap_refund(reservation)
+                zero_egress = True
+                result = None
             except Exception:
                 # The real client normally returns None on HTTP errors; keep
                 # the same retry/503 contract if a transport fake raises.
@@ -538,21 +545,26 @@ def _clearinghouse_state_upstream(payload: Dict[str, Any], consumer: str,
             STATS.record(consumer, ptype, weight, "fetch")
             return result
 
-        if attempt + 1 < max_attempts:
-            # Intermediate failures are demand, not a final upstream error.
-            STATS.record(consumer, ptype, weight, "retry")
-            continue
-
-        outcome = "exhausted" if zero_egress else "upstream_error"
-        reason = "preflight" if zero_egress else "upstream"
-        STATS.record(consumer, ptype, weight, outcome)
-        _log_503(consumer, ptype, reason)
         if zero_egress:
-            detail = f"marketd rate budget preflight failed for {ptype}"
-        else:
-            detail = (f"HL upstream failed for {ptype} (or bucket drained "
-                      "between preflight and post)")
-        raise HTTPException(status_code=503, detail=detail)
+            if attempt + 1 < max_attempts:
+                # Do not inflate upstream call/weight telemetry for a dry retry.
+                continue
+            STATS.record(consumer, ptype, 0, "exhausted")
+            _log_503(consumer, ptype, "preflight")
+            raise HTTPException(
+                status_code=503,
+                detail=f"marketd rate budget preflight failed for {ptype}")
+
+        # A real HTTP failure may have reached HL. Count every failed attempt,
+        # not just the final one, while conservatively holding its reservation.
+        STATS.record(consumer, ptype, weight, "upstream_error")
+        if attempt + 1 < max_attempts:
+            continue
+        _log_503(consumer, ptype, "upstream")
+        raise HTTPException(
+            status_code=503,
+            detail=(f"HL upstream failed for {ptype} (or bucket drained "
+                    "between preflight and post)"))
     raise AssertionError("clearinghouseState retry ladder exhausted without return")
 
 
