@@ -1643,31 +1643,34 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # so account aggregation does not start another marketd ladder; a valid
     # zero-equity response retains the legacy retries instead.
     coin_for_dex_check = analysis["coin"]
-    dex_preflight_failed = False
     if ":" in coin_for_dex_check:
         dex_name = coin_for_dex_check.split(":", 1)[0]
         from hermes_trader.client.hl_client import (
             _http_post, _parse_dex_clearinghouse_state)
 
-        def _read_dex_value() -> tuple[bool, float, bool]:
+        def _read_dex_value() -> tuple[bool, float]:
             try:
                 state_resp = _http_post("/info", {
                     "type": "clearinghouseState", "user": user, "dex": dex_name,
                 })
             except Exception as e:
                 logger.warning(f"[executor] HIP-3 dex query raised for {dex_name}: {e}")
-                return (False, 0.0, True)  # failed read; do not stack retries
+                return (False, 0.0)
             values = _parse_dex_clearinghouse_state(state_resp)
             if values is None:
-                return (False, 0.0, True)  # failed/malformed/non-finite read
-            return (True, values["accountValue"], False)
+                return (False, 0.0)
+            return (True, values["accountValue"])
 
-        ok, dex_value, failed_read = _read_dex_value()
+        ok, dex_value = _read_dex_value()
         if not ok:
-            dex_preflight_failed = failed_read
-            logger.warning(f"[executor] HIP-3 dex-balance lookup failed for {dex_name}; letting HL adjudicate")
-            # Fall through and let HL reject if it has to — better than
-            # falsely claiming the dex is empty when we couldn't verify.
+            logger.warning(f"[executor] HIP-3 dex-balance lookup failed for {dex_name}; refusing entry")
+            # A failed target read is not a zero balance. Never substitute
+            # another account's equity (including spot USDC) for this dex.
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": f"equity_unavailable (dex preflight failed: {dex_name})",
+            }
         elif dex_value < 1.0:
             return {
                 "executed": False, "mode": mode,
@@ -1701,13 +1704,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _target_dex = analysis["coin"].split(":", 1)[0] if ":" in analysis["coin"] else ""
 
     def _read_state() -> tuple[dict, float, float]:
-        if dex_preflight_failed and _target_dex:
-            # The immediate dex read already exhausted its upstream ladder.
-            # Aggregate the other dexes without issuing that failed request again.
-            st = fetch_account_state(
-                user, include_hip3=True, prefailed_dexes={_target_dex}) or {}
-        else:
-            st = fetch_account_state(user, include_hip3=True) or {}
+        st = fetch_account_state(user, include_hip3=True) or {}
         logger.info(f"[executor] raw account state: equity={st.get('equity')!r} main_equity={st.get('main_equity')!r} available={st.get('available')!r} spot_usdc={st.get('spot_usdc')!r}")
         deq = st.get("dex_equity") or {}
         dav = st.get("dex_available") or {}
@@ -1762,6 +1759,23 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         import time as _t
         _t.sleep(0.4)
         state, equity, available = _read_state()
+        if state.get("aggregate_invalid"):
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": "equity_unavailable (invalid aggregate account state)",
+            }
+    # A failed dex can omit positions or notional from the aggregate. Do not
+    # use that incomplete book for sizing or exposure gates, even when the
+    # target read itself was valid. Preserve the legacy zero-equity retries
+    # first; then refuse any failed account read before evaluating gates.
+    if (state.get("aggregate_invalid") or state.get("fetch_failed")
+            or state.get("main_fetch_failed") or state.get("failed_dexes")):
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"],
+            "reason": "equity_unavailable (incomplete account state)",
+        }
     agg_equity = float(state.get("equity") or equity)                # aggregated → exposure gate
     total_open_notional = float(state.get("total_ntl") or 0)         # aggregated → notional gate
     # Per-account sizing equity: a trade is FUNDED by one account (main for crypto,
@@ -5677,6 +5691,13 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         # OPEN and no matching fill).
         if not (fill_px and entry_px > 0):
             post = fetch_account_state(user, include_hip3=True) or {}
+            # An incomplete post-read cannot prove flatness. In particular,
+            # strict dex validation can omit a still-open position; keep the
+            # tracker and bracket instead of deregistering/cancelling.
+            if (post.get("aggregate_invalid") or post.get("fetch_failed")
+                    or post.get("main_fetch_failed") or post.get("failed_dexes")):
+                out["noop"] = "no_fill_postread_failed"
+                return out
             # A failed read looks exactly like a flat account (empty
             # asset_positions). Require positive equity to trust the read:
             # on a read failure the tracker + SL/TP bracket MUST stay —

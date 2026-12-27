@@ -683,30 +683,76 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     # uses this to avoid stacking its zero-equity retries on marketd's ladder.
     main_fetch_failed = perp is None or spot is None
     fetch_failed = main_fetch_failed
+    main_invalid = False
+
+    def _main_number(raw: Any, default: float = 0.0) -> float:
+        nonlocal main_invalid
+        if raw is None:
+            return default
+        if isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
+            main_invalid = True
+            return default
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            main_invalid = True
+            return default
+        if not math.isfinite(value):
+            main_invalid = True
+            return default
+        return value
+
     if not perp:
         perp = {}
     if not spot:
         spot = {}
+    if not isinstance(perp, dict):
+        main_invalid = True
+        perp = {}
+    if not isinstance(spot, dict):
+        main_invalid = True
+        spot = {}
 
     margin_summary = perp.get("marginSummary", {})
-    perp_equity = float(margin_summary.get("accountValue", "0"))
-    total_ntl = float(margin_summary.get("totalNtlPos", "0"))
-    total_margin_used = float(margin_summary.get("totalMarginUsed", "0"))
+    if not isinstance(margin_summary, dict):
+        main_invalid = True
+        margin_summary = {}
+    perp_equity = _main_number(margin_summary.get("accountValue", "0"))
+    total_ntl = _main_number(margin_summary.get("totalNtlPos", "0"))
+    total_margin_used = _main_number(margin_summary.get("totalMarginUsed", "0"))
 
     raw_balances = spot.get("balances", []) or []
-    spot_balances = [b for b in raw_balances if b.get("coin", "") in ("USDC", "USDT", "USDT0", "USDE", "USDH", "USD")]
-    spot_usdc = sum(float(b.get("total", "0") or 0) for b in spot_balances)
+    if not isinstance(raw_balances, list):
+        main_invalid = True
+        raw_balances = []
+    spot_balances = []
+    for balance in raw_balances:
+        if not isinstance(balance, dict):
+            main_invalid = True
+            continue
+        if balance.get("coin", "") in ("USDC", "USDT", "USDT0", "USDE", "USDH", "USD"):
+            spot_balances.append(balance)
+    spot_usdc = sum(_main_number(b.get("total", "0") or 0) for b in spot_balances)
 
     raw_positions = perp.get("assetPositions", []) or []
-    asset_positions = [
-        p for p in raw_positions
-        if float(p.get("position", {}).get("szi", "0")) != 0
-    ]
-    spot_held = sum(float(b.get("hold", "0") or 0) for b in spot_balances)
-    perp_uPnL = sum(
-        float(p.get("position", {}).get("unrealizedPnl", "0") or 0)
-        for p in raw_positions
-    )
+    if not isinstance(raw_positions, list):
+        main_invalid = True
+        raw_positions = []
+    asset_positions = []
+    perp_upnl_values = []
+    for p in raw_positions:
+        if not isinstance(p, dict):
+            main_invalid = True
+            continue
+        pos = p.get("position", {})
+        if not isinstance(pos, dict):
+            main_invalid = True
+            continue
+        if _main_number(pos.get("szi", "0") or 0) != 0:
+            asset_positions.append(p)
+        perp_upnl_values.append(_main_number(pos.get("unrealizedPnl", "0") or 0))
+    spot_held = sum(_main_number(b.get("hold", "0") or 0) for b in spot_balances)
+    perp_uPnL = sum(perp_upnl_values)
 
     # Unified and portfolio-margin responses carry
     # `tokenToAvailableAfterMaintenance` and expose all spot/perp balances and
@@ -742,6 +788,14 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     failed_dexes: set = set(prefailed_dexes or set())  # known/current failures
     available_aggregated = available  # starts as main; HIP-3 adds in
     aggregate_invalid = False
+    main_values_finite = all(math.isfinite(v) for v in (
+        perp_equity, total_ntl, total_margin_used, spot_usdc, spot_held,
+        perp_uPnL, equity, main_equity, available, available_aggregated))
+    if main_invalid or not main_values_finite:
+        main_fetch_failed = True
+        fetch_failed = True
+    if not main_values_finite:
+        aggregate_invalid = True
 
     if include_hip3:
         from hermes_trader.client.universe import list_hip3_dexes
