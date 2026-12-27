@@ -127,7 +127,8 @@ def test_fetch_account_state_prefailed_dex_is_not_queried(monkeypatch):
     def fake_post(path, payload, timeout=5, **kw):
         calls.append(payload.copy())
         if payload["type"] == "clearinghouseState":
-            return {"marginSummary": {"accountValue": "0"}}
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
         return {"balances": []}
 
     monkeypatch.setattr(hl, "_http_post", fake_post)
@@ -145,7 +146,8 @@ def test_fetch_account_state_prefailed_dex_is_not_queried(monkeypatch):
 def test_fetch_account_state_spot_failure_is_main_failure(monkeypatch):
     def fake_post(path, payload, timeout=5, **kw):
         if payload["type"] == "clearinghouseState":
-            return {"marginSummary": {"accountValue": "0"}}
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
         return None
 
     monkeypatch.setattr(hl, "_http_post", fake_post)

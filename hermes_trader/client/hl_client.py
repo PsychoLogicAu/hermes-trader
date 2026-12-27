@@ -605,24 +605,33 @@ def fetch_hl_candles(
 
 
 def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]]:
-    """Return finite dex margin fields, or None for a malformed state/position."""
+    """Return validated dex margin fields, or None for malformed state data."""
     if not isinstance(state_resp, dict):
         return None
     ms = state_resp.get("marginSummary")
     if not isinstance(ms, dict) or not ms:
         return None
-    values: Dict[str, float] = {}
-    for key in ("accountValue", "totalNtlPos", "totalMarginUsed"):
-        raw = ms.get(key, 0 if key != "accountValue" else None)
+
+    def _number(raw: Any, *, nonnegative: bool = False) -> Optional[float]:
         if raw is None or isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
             return None
         try:
             value = float(raw)
         except (TypeError, ValueError, OverflowError):
             return None
-        if not math.isfinite(value):
+        if not math.isfinite(value) or (nonnegative and value < 0):
+            return None
+        return value
+
+    values: Dict[str, float] = {}
+    for key in ("accountValue", "totalNtlPos", "totalMarginUsed"):
+        if key not in ms:
+            return None
+        value = _number(ms[key], nonnegative=True)
+        if value is None:
             return None
         values[key] = value
+
     positions = state_resp.get("assetPositions")
     if positions is None:
         positions = []
@@ -631,24 +640,23 @@ def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]
     for position in positions:
         if not isinstance(position, dict):
             return None
-        pos = position.get("position", {})
-        if pos is None:
-            pos = {}
-        if not isinstance(pos, dict):
+        pos = position.get("position")
+        if not isinstance(pos, dict) or "szi" not in pos:
             return None
-        raw_size = pos.get("szi", 0)
-        if raw_size is None or isinstance(raw_size, bool) or isinstance(
-                raw_size, (dict, list, tuple, set)):
+        if _number(pos["szi"]) is None:
             return None
-        try:
-            size = float(raw_size)
-        except (TypeError, ValueError, OverflowError):
+        coin = pos.get("coin")
+        if not isinstance(coin, str) or not coin:
             return None
-        if not math.isfinite(size):
-            return None
-        coin = pos.get("coin", "") or ""
-        if not isinstance(coin, str):
-            return None
+        # These fields are consumed by position/close accounting. Missing
+        # optional values retain the legacy zero default; present values must
+        # be finite and entryPx cannot be negative.
+        for key in ("entryPx", "unrealizedPnl"):
+            if key not in pos or pos[key] is None:
+                continue
+            value = _number(pos[key], nonnegative=(key == "entryPx"))
+            if value is None:
+                return None
     return values
 
 
@@ -733,6 +741,7 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     queried_dexes: set = {""}
     failed_dexes: set = set(prefailed_dexes or set())  # known/current failures
     available_aggregated = available  # starts as main; HIP-3 adds in
+    aggregate_invalid = False
 
     if include_hip3:
         from hermes_trader.client.universe import list_hip3_dexes
@@ -768,16 +777,27 @@ def fetch_account_state(user: str, include_hip3: bool = False,
                         # omit its equity and report the degraded aggregate.
                         failed_dexes.add(dex)
                         continue
-                    queried_dexes.add(dex)
                     dex_value = dex_values["accountValue"]
                     dex_ntl = dex_values["totalNtlPos"]
                     dex_margin_used = dex_values["totalMarginUsed"]
                     dex_free = max(0.0, dex_value - dex_margin_used)
+                    next_equity = equity + dex_value
+                    next_total_ntl = total_ntl + dex_ntl
+                    next_available = available_aggregated + dex_free
+                    if not all(math.isfinite(v) for v in (
+                            dex_free, next_equity, next_total_ntl, next_available)):
+                        # Do not expose an infinite aggregate or trust a dex
+                        # whose addition overflowed. The executor refuses this
+                        # state instead of placing an order from bad arithmetic.
+                        failed_dexes.add(dex)
+                        aggregate_invalid = True
+                        continue
+                    queried_dexes.add(dex)
                     dex_equity[dex] = dex_value
                     dex_available[dex] = dex_free
-                    equity += dex_value
-                    total_ntl += dex_ntl
-                    available_aggregated += dex_free
+                    equity = next_equity
+                    total_ntl = next_total_ntl
+                    available_aggregated = next_available
                     for p in (dex_state.get("assetPositions") or []):
                         pos = p.get("position", {}) or {}
                         if float(pos.get("szi", "0") or 0) == 0:
@@ -788,7 +808,7 @@ def fetch_account_state(user: str, include_hip3: bool = False,
                             pos["coin"] = f"{dex}:{coin}"
                         asset_positions.append(p)
 
-    fetch_failed = main_fetch_failed or bool(failed_dexes)
+    fetch_failed = main_fetch_failed or bool(failed_dexes) or aggregate_invalid
     return {
         "equity": equity,
         "main_equity": main_equity,                   # main-dex funding equity (unified-safe)
@@ -805,6 +825,7 @@ def fetch_account_state(user: str, include_hip3: bool = False,
         "failed_dexes": failed_dexes,
         "main_fetch_failed": main_fetch_failed,
         "fetch_failed": fetch_failed,
+        "aggregate_invalid": aggregate_invalid,
     }
 
 

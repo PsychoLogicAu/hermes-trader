@@ -186,9 +186,12 @@ bounded 503 if every entry is active or waiting. Failure outcomes are tied to
 the flight lock as well as the bounded key map, so evicting a key cannot make a
 registered waiter run another ladder. The executor skips its extra main/target-dex
 retries for failed reads, while genuine zero-equity responses retain the legacy
-retries even when an unrelated dex failed. HIP-3 dex numeric fields must be finite;
-malformed immediate reads and malformed later aggregation responses are marked
-failed and do not trigger another target-dex ladder. The proxy transport-error
+retries even when an unrelated dex failed. HIP-3 dex margin fields are required,
+finite, and non-negative; positions require a non-empty `coin` and finite `szi`,
+and present `entryPx`/`unrealizedPnl` values must also be finite. Malformed
+immediate reads and malformed later aggregation responses are marked failed and
+do not trigger another target-dex ladder. Non-finite aggregate arithmetic is
+marked `aggregate_invalid` and fails closed in both entry and close paths. The proxy transport-error
 direct fallback described below is unchanged, and the legacy HIP-3 fan-out
 retains its normal budget waits; this is
 a marketd-side bound, not an end-to-end wall-clock bound across either path.

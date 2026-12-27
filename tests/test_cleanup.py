@@ -1268,7 +1268,7 @@ def test_fetch_account_state_aggregates_hip3_dexes(monkeypatch):
             }
         if kind == "clearinghouseState" and payload.get("dex") == "xyz":
             return {
-                "marginSummary": {"accountValue": "250", "totalNtlPos": "300"},
+                "marginSummary": {"accountValue": "250", "totalNtlPos": "300", "totalMarginUsed": "0"},
                 # Bare coin name — code should prefix to "xyz:MU"
                 "assetPositions": [
                     {"position": {"coin": "MU", "szi": "5", "entryPx": "100"}},
@@ -1276,7 +1276,7 @@ def test_fetch_account_state_aggregates_hip3_dexes(monkeypatch):
             }
         if kind == "clearinghouseState" and payload.get("dex") == "vntl":
             return {
-                "marginSummary": {"accountValue": "50", "totalNtlPos": "0"},
+                "marginSummary": {"accountValue": "50", "totalNtlPos": "0", "totalMarginUsed": "0"},
                 "assetPositions": [],
             }
         if kind == "spotClearinghouseState":
@@ -1329,7 +1329,7 @@ def test_fetch_account_state_reports_failed_dexes(monkeypatch):
             raise RuntimeError("429 rate limited")
         if kind == "clearinghouseState" and payload.get("dex") == "vntl":
             return {
-                "marginSummary": {"accountValue": "50", "totalNtlPos": "0"},
+                "marginSummary": {"accountValue": "50", "totalNtlPos": "0", "totalMarginUsed": "0"},
                 "assetPositions": [],
             }
         if kind == "spotClearinghouseState":
@@ -1359,7 +1359,8 @@ def test_fetch_account_state_failed_dexes_empty_when_all_respond(monkeypatch):
             return {"marginSummary": {"accountValue": "100", "totalNtlPos": "0", "totalMarginUsed": "0"},
                     "assetPositions": []}
         if kind == "clearinghouseState":
-            return {"marginSummary": {"accountValue": "10", "totalNtlPos": "0"}, "assetPositions": []}
+            return {"marginSummary": {"accountValue": "10", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
         if kind == "spotClearinghouseState":
             return {"balances": []}
         return None
@@ -2605,7 +2606,8 @@ def test_maybe_execute_hip3_underfunded(monkeypatch):
     ex, _, _ = _exec_baseline(monkeypatch)
     # dex check returns near-zero accountValue (patch the source module)
     monkeypatch.setattr("hermes_trader.client.hl_client._http_post",
-                        lambda p, pl: {"marginSummary": {"accountValue": "0.0"}})
+                        lambda p, pl: {"marginSummary": {"accountValue": "0.0", "totalNtlPos": "0",
+                                         "totalMarginUsed": "0"}, "assetPositions": []})
     r = ex.maybe_execute(_analysis(coin="xyz:MU"))
     assert r["executed"] is False and "hip3_dex_underfunded" in r["reason"]
 
@@ -2750,6 +2752,114 @@ def test_real_producer_malformed_target_positions_are_not_executed(monkeypatch, 
     assert len([p for p in calls if p.get("dex") == "xyz"]) == 1
     assert result["executed"] is False
     assert "equity_unavailable" in result["reason"]
+
+
+def _complete_dex_state(account_value="500", total_ntl="0", margin_used="0", positions=None):
+    return {
+        "marginSummary": {
+            "accountValue": account_value,
+            "totalNtlPos": total_ntl,
+            "totalMarginUsed": margin_used,
+        },
+        "assetPositions": [] if positions is None else positions,
+    }
+
+
+def _real_dex_probe(monkeypatch, dex_response, dexes=("xyz",)):
+    import copy
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, captured, _ = _exec_baseline(monkeypatch)
+    states = []
+
+    def fetch_state(*args, **kwargs):
+        state = hl.fetch_account_state(*args, **kwargs)
+        states.append(state)
+        return state
+
+    monkeypatch.setattr(ex, "fetch_account_state", fetch_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: list(dexes))
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("dex") in dexes:
+            return copy.deepcopy(dex_response)
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        if payload.get("type") == "clearinghouseState":
+            return _complete_dex_state(account_value="0")
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setenv("HERMES_HL_SOURCE", "direct")
+    result = ex.maybe_execute(_analysis(coin="xyz:MU"))
+    return result, calls, captured, states
+
+
+@pytest.mark.parametrize("dex_response", [
+    {"marginSummary": {"accountValue": "500"}, "assetPositions": []},
+    _complete_dex_state(account_value="-1"),
+    _complete_dex_state(margin_used="-500"),
+    _complete_dex_state(total_ntl="-1000"),
+    _complete_dex_state(positions=[{"position": {"coin": "MU", "entryPx": "100"}}]),
+    _complete_dex_state(positions=[{"position": {"szi": "1"}}]),
+    _complete_dex_state(positions=[{"position": {"coin": "MU", "szi": "1", "entryPx": 10 ** 400}}]),
+    _complete_dex_state(positions=[{"position": None}]),
+])
+def test_real_producer_invalid_dex_is_fail_closed(monkeypatch, dex_response):
+    result, calls, captured, _ = _real_dex_probe(monkeypatch, dex_response)
+    assert result["executed"] is False
+    assert "equity_unavailable" in result["reason"]
+    assert captured == {}
+    assert len([p for p in calls if p.get("dex") == "xyz"]) == 1
+
+
+def test_real_producer_aggregate_overflow_is_fail_closed(monkeypatch):
+    result, calls, captured, states = _real_dex_probe(
+        monkeypatch, _complete_dex_state(account_value="1e308"), dexes=("xyz", "flx"))
+    assert result["executed"] is False
+    assert "equity_unavailable" in result["reason"]
+    assert captured == {}
+    assert states[-1]["aggregate_invalid"] is True
+    assert states[-1]["fetch_failed"] is True
+    assert math.isfinite(states[-1]["equity"])
+    assert math.isfinite(states[-1]["available_aggregated"])
+    assert math.isfinite(states[-1]["total_ntl"])
+
+
+def test_close_position_malformed_dex_entry_px_is_fail_closed(monkeypatch):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+    from hermes_trader.agents import executor as ex_module
+
+    response = _complete_dex_state(positions=[{
+        "position": {"coin": "MU", "szi": "1", "entryPx": 10 ** 400},
+    }])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("dex") == "xyz":
+            return response
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        if payload.get("type") == "clearinghouseState":
+            return _complete_dex_state(account_value="0")
+        return {}
+
+    monkeypatch.setattr(ex_module, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz"])
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setenv("HYPERLIQUID_MASTER_ADDRESS", "0xuser")
+    result = ex_module.close_position_market("xyz:MU")
+    assert result["ok"] is False
+    assert result["error"] == "account_state_failed"
 
 
 def test_real_producer_late_malformed_target_dex_is_not_retried(monkeypatch):

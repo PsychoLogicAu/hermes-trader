@@ -1747,6 +1747,12 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         return main_failed or bool(_target_dex and _target_dex in failed_dexes)
 
     state, equity, available = _read_state()
+    if state.get("aggregate_invalid"):
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"],
+            "reason": "equity_unavailable (invalid aggregate account state)",
+        }
     for _attempt in range(2):
         # A genuine zero-equity response may be transient, so retain the
         # legacy retries. A failed target/main read has already exhausted the
@@ -5598,7 +5604,17 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
     # include_hip3=True so we can resolve HIP-3 positions (xyz:MU, vntl:*, ...).
     # Without this every close call for a HIP-3 position would fall into the
     # `already_flat` branch even when the position is real.
-    state = fetch_account_state(user, include_hip3=True)
+    state = fetch_account_state(user, include_hip3=True) or {}
+    failed_dexes = state.get("failed_dexes") or set()
+    target_dex = coin.split(":", 1)[0] if ":" in coin else ""
+    main_failed = state.get("main_fetch_failed")
+    if main_failed is None:
+        main_failed = bool(state.get("fetch_failed")) and not failed_dexes
+    if (state.get("aggregate_invalid") or main_failed
+            or (target_dex and target_dex in failed_dexes)):
+        # A failed target read is not evidence that the position is flat;
+        # keep the tracker and let reconciliation retry instead of deregistering.
+        return {"ok": False, "coin": coin, "error": "account_state_failed"}
     pos = next(
         (p for p in state.get("asset_positions", [])
          if p.get("position", {}).get("coin") == coin),
