@@ -1646,7 +1646,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     dex_preflight_failed = False
     if ":" in coin_for_dex_check:
         dex_name = coin_for_dex_check.split(":", 1)[0]
-        from hermes_trader.client.hl_client import _http_post
+        from hermes_trader.client.hl_client import (
+            _http_post, _parse_dex_clearinghouse_state)
 
         def _read_dex_value() -> tuple[bool, float, bool]:
             try:
@@ -1656,16 +1657,10 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             except Exception as e:
                 logger.warning(f"[executor] HIP-3 dex query raised for {dex_name}: {e}")
                 return (False, 0.0, True)  # failed read; do not stack retries
-            if not isinstance(state_resp, dict):
-                return (False, 0.0, True)  # upstream failure or malformed read
-            ms = state_resp.get("marginSummary")
-            if not isinstance(ms, dict) or not ms:
-                return (False, 0.0, True)  # no usable account state
-            try:
-                value = float(ms.get("accountValue", 0) or 0)
-            except (TypeError, ValueError):
-                return (False, 0.0, True)
-            return (True, value, False)
+            values = _parse_dex_clearinghouse_state(state_resp)
+            if values is None:
+                return (False, 0.0, True)  # failed/malformed/non-finite read
+            return (True, values["accountValue"], False)
 
         ok, dex_value, failed_read = _read_dex_value()
         if not ok:

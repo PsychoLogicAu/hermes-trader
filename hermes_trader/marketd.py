@@ -409,6 +409,9 @@ _FLIGHT_MAX = 1024  # audit-3: payload-keyed flights (fundingHistory endTime=now
 # Waiters are keyed by lock identity so replacing/clearing _FLIGHT cannot leave
 # a stale waiter count on a new lock. Protected by _FLIGHT_LOCK.
 _FLIGHT_WAITERS: Dict[Any, int] = {}
+# Failure outcome tied to the lock/flight, not just the bounded key map. A
+# waiter must retain its leader's outcome even if _FAILED_FLIGHT evicts the key.
+_FLIGHT_FAILURE: Dict[Any, Tuple[float, str]] = {}
 # A waiting follower shares the leader's upstream failure, rather than running
 # another full ladder. This is flight-local: a later sequential request may retry.
 _FAILED_FLIGHT: Dict[str, Tuple[float, str]] = {}
@@ -435,7 +438,23 @@ def _flight(key: str):
     leader = False
     waited = True
     with _FLIGHT_LOCK:
-        lock = _FLIGHT.setdefault(key, threading.Lock())
+        lock = _FLIGHT.get(key)
+        if lock is None:
+            # Reclaim idle entries before admitting a new key. If every entry
+            # is active/waiting, fail fast instead of growing registry state.
+            if len(_FLIGHT) >= _FLIGHT_MAX:
+                for k, v in [(k, v) for k, v in _FLIGHT.items()
+                             if not v.locked() and not _FLIGHT_WAITERS.get(v, 0)]:
+                    _FLIGHT_WAITERS.pop(v, None)
+                    _FLIGHT_FAILURE.pop(v, None)
+                    _FLIGHT.pop(k, None)
+                    if len(_FLIGHT) < _FLIGHT_MAX:
+                        break
+            if len(_FLIGHT) >= _FLIGHT_MAX:
+                raise HTTPException(status_code=503,
+                                    detail="marketd flight capacity exhausted")
+            lock = threading.Lock()
+            _FLIGHT[key] = lock
         waiting = _FLIGHT_WAITERS.get(lock, 0)
         if waiting == 0 and not lock.locked():
             if lock.acquire(blocking=False):
@@ -449,12 +468,16 @@ def _flight(key: str):
                          if k != key and not v.locked()
                          and not _FLIGHT_WAITERS.get(v, 0)][:over]:
                 _FLIGHT_WAITERS.pop(v, None)
+                _FLIGHT_FAILURE.pop(v, None)
                 _FLIGHT.pop(k, None)
     if leader:
         try:
             yield waited
         finally:
             lock.release()
+            with _FLIGHT_LOCK:
+                if not _FLIGHT_WAITERS.get(lock, 0):
+                    _FLIGHT_FAILURE.pop(lock, None)
     else:
         try:
             with lock:
@@ -469,6 +492,7 @@ def _flight(key: str):
                     _FLIGHT_WAITERS[lock] = remaining
                 else:
                     _FLIGHT_WAITERS.pop(lock, None)
+                    _FLIGHT_FAILURE.pop(lock, None)
 
 
 def _cache_key(payload: Dict[str, Any]) -> str:
@@ -655,20 +679,30 @@ def _cached_info_post(payload: Dict[str, Any], consumer: str,
                 STATS.record(consumer, ptype, weight, "hit")
                 return val
         with _FLIGHT_LOCK:
-            if waited:
+            lock = _FLIGHT.get(key)
+            failed = _FLIGHT_FAILURE.get(lock) if lock is not None else None
+            if failed is None:
+                # Compatibility for callers that populate the legacy map directly.
                 failed = _FAILED_FLIGHT.get(key)
+            if waited:
                 if failed is not None and time.time() - failed[0] < 60:
                     raise HTTPException(status_code=503, detail=failed[1])
             else:
                 # A new sequential flight is allowed to retry after a failure.
                 _FAILED_FLIGHT.pop(key, None)
+                if lock is not None:
+                    _FLIGHT_FAILURE.pop(lock, None)
         cfg = marketd_config()
         if ptype == "clearinghouseState":
             try:
                 result = _clearinghouse_state_upstream(payload, consumer, cfg, weight)
             except _ClearinghouseUpstreamUnavailable as e:
                 with _FLIGHT_LOCK:
-                    _FAILED_FLIGHT[key] = (time.time(), e.detail)
+                    now = time.time()
+                    lock = _FLIGHT.get(key)
+                    if lock is not None:
+                        _FLIGHT_FAILURE[lock] = (now, e.detail)
+                    _FAILED_FLIGHT[key] = (now, e.detail)
                     if len(_FAILED_FLIGHT) > _FLIGHT_MAX:
                         over = len(_FAILED_FLIGHT) - _FLIGHT_MAX
                         oldest = sorted(_FAILED_FLIGHT.items(),

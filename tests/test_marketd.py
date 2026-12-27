@@ -61,6 +61,7 @@ def env(tmp_path, monkeypatch):
     md._ACCT_CACHE.clear()
     md._FLIGHT.clear()
     md._FLIGHT_WAITERS.clear()
+    md._FLIGHT_FAILURE.clear()
     md._FAILED_FLIGHT.clear()
     md._MD_CACHE.update(at=0.0, val=None)
     md._LOG503_STATE.clear()
@@ -1058,6 +1059,120 @@ def test_clearinghouse_state_flight_maps_stay_bounded(env, monkeypatch):
     assert len(md._FAILED_FLIGHT) <= 2
     assert not md._FLIGHT_WAITERS
     assert len(calls) == 12
+
+
+def test_flight_cap_fails_new_key_when_all_entries_active(env, monkeypatch):
+    from fastapi import HTTPException
+    _set_md(env, {"fetch": True, "account_ttl_s": 60})
+    monkeypatch.setattr(md, "_FLIGHT_MAX", 2)
+    with md._flight("A"):
+        with md._flight("B"):
+            with pytest.raises(HTTPException) as exc:
+                with md._flight("C"):
+                    pass
+            assert exc.value.status_code == 503
+            assert exc.value.detail == "marketd flight capacity exhausted"
+    assert len(md._FLIGHT) == 2
+
+
+def test_clearinghouse_state_waiter_failure_survives_failed_map_eviction(
+        env, monkeypatch):
+    from fastapi import HTTPException
+
+    class GateLock:
+        def __init__(self):
+            self._lock = threading.Lock()
+            self._state_lock = threading.Lock()
+            self._enters = 0
+            self._block_once = True
+            self.blocked = threading.Event()
+            self.release_event = threading.Event()
+
+        def locked(self):
+            return self._lock.locked()
+
+        def acquire(self, blocking=True):
+            return self._lock.acquire(blocking)
+
+        def release(self):
+            self._lock.release()
+
+        def __enter__(self):
+            with self._state_lock:
+                self._enters += 1
+                block = self._block_once
+                self._block_once = False
+            if block:
+                self.blocked.set()
+                self.release_event.wait(timeout=2)
+            self._lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self._lock.release()
+
+    _set_md(env, {"fetch": True, "account_ttl_s": 60,
+                  "consumer_caps": {"main": 1000}})
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(md, "_CLEARINGHOUSE_STATE_RETRY_BACKOFF_S", 0.0)
+    monkeypatch.setattr(md, "_FLIGHT_MAX", 2)
+    monkeypatch.setattr(md, "_UPSTREAM_SEM", threading.Semaphore(8))
+    monkeypatch.setattr(md.HL_LIMITER, "available", lambda: 600.0)
+    k_payload = {"type": "clearinghouseState", "user": "K"}
+    k_key = md._cache_key(k_payload)
+    lock = GateLock()
+    monkeypatch.setattr(md, "_FLIGHT", {k_key: lock})
+    monkeypatch.setattr(md, "_FLIGHT_WAITERS", {})
+    monkeypatch.setattr(md, "_FLIGHT_FAILURE", {}, raising=False)
+    calls = []
+    calls_lock = threading.Lock()
+    k_calls = 0
+    a_entered = threading.Event()
+
+    def fake_post(path, payload, timeout=5, **kw):
+        nonlocal k_calls
+        with calls_lock:
+            calls.append(payload.copy())
+            if payload.get("user") == "K":
+                k_calls += 1
+                n = k_calls
+            else:
+                n = 0
+        if payload.get("user") == "K" and n == 1:
+            a_entered.set()
+            assert lock.blocked.wait(2)
+        return None
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+
+    def call(user):
+        try:
+            md._cached_info_post({"type": "clearinghouseState", "user": user},
+                                 "main", 60)
+            return 200
+        except HTTPException as e:
+            return e.status_code
+
+    results = []
+    ta = threading.Thread(target=lambda: results.append(call("K")))
+    ta.start()
+    assert a_entered.wait(2)
+    tb = threading.Thread(target=lambda: results.append(call("K")))
+    tb.start()
+    assert lock.blocked.wait(2)
+    ta.join(2)
+    assert not ta.is_alive()
+    # Other failures evict K's key-map marker while B is still registered.
+    assert call("L") == 503
+    assert call("M") == 503
+    lock.release_event.set()
+    tb.join(2)
+    assert not tb.is_alive()
+    assert results == [503, 503]
+    assert k_calls == 3
+    assert len(calls) == 9
+    assert md._cap_used("main") == 18.0
+    assert not md._FLIGHT_WAITERS
 
 
 def test_non_clearinghouse_upstream_failure_is_not_retried(client, env, monkeypatch):

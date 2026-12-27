@@ -604,6 +604,28 @@ def fetch_hl_candles(
     return candles[-count:] if len(candles) > count else candles
 
 
+def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]]:
+    """Return finite numeric fields for a HIP-3 dex state, or None if malformed."""
+    if not isinstance(state_resp, dict):
+        return None
+    ms = state_resp.get("marginSummary")
+    if not isinstance(ms, dict) or not ms:
+        return None
+    values: Dict[str, float] = {}
+    for key in ("accountValue", "totalNtlPos", "totalMarginUsed"):
+        raw = ms.get(key, 0 if key != "accountValue" else None)
+        if raw is None or isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value):
+            return None
+        values[key] = value
+    return values
+
+
 def fetch_account_state(user: str, include_hip3: bool = False,
                         prefailed_dexes: Optional[set[str]] = None) -> Dict[str, Any]:
     """Fetch perp + spot account state, optionally aggregating HIP-3 dexes.
@@ -714,21 +736,16 @@ def fetch_account_state(user: str, include_hip3: bool = False,
             with ThreadPoolExecutor(max_workers=min(8, len(dexes)),
                                     thread_name_prefix="hl-dex") as pool:
                 for dex, dex_state in pool.map(_fetch_dex, dexes):
-                    if dex_state is None:
-                        # Query FAILED — its equity is missing from the aggregate.
-                        # Report it: the heartbeat partial-dex guard needs this to
-                        # catch degraded reads on dexes holding only IDLE funds
-                        # (no open position => invisible to the held-dex check).
-                        # 2026-10-03: a 429'd dex query dropped ~$948 from the
-                        # aggregate; the phantom -$948 daily PnL fired the hard
-                        # killswitch and flattened the book on fiction.
+                    dex_values = _parse_dex_clearinghouse_state(dex_state)
+                    if dex_values is None:
+                        # Query failed or returned a malformed/non-finite state;
+                        # omit its equity and report the degraded aggregate.
                         failed_dexes.add(dex)
                         continue
                     queried_dexes.add(dex)
-                    dex_ms = dex_state.get("marginSummary", {}) or {}
-                    dex_value = float(dex_ms.get("accountValue", 0) or 0)
-                    dex_ntl = float(dex_ms.get("totalNtlPos", 0) or 0)
-                    dex_margin_used = float(dex_ms.get("totalMarginUsed", 0) or 0)
+                    dex_value = dex_values["accountValue"]
+                    dex_ntl = dex_values["totalNtlPos"]
+                    dex_margin_used = dex_values["totalMarginUsed"]
                     dex_free = max(0.0, dex_value - dex_margin_used)
                     dex_equity[dex] = dex_value
                     dex_available[dex] = dex_free

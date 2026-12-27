@@ -2684,6 +2684,68 @@ def test_real_producer_malformed_target_dex_is_not_fetched_again(monkeypatch):
     assert result["executed"] is False and "equity_unavailable" in result["reason"]
 
 
+@pytest.mark.parametrize("value", ["junk", "NaN", "inf", True, {}, []])
+def test_real_producer_malformed_target_numeric_is_not_executed(monkeypatch, value):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz"])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("dex") == "xyz":
+            return {"marginSummary": {"accountValue": value, "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        if payload.get("type") == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = ex.maybe_execute(_analysis(coin="xyz:MU"))
+    assert len([p for p in calls if p.get("dex") == "xyz"]) == 1
+    assert result["executed"] is False
+    assert "equity_unavailable" in result["reason"]
+
+
+def test_real_producer_late_malformed_target_dex_is_not_retried(monkeypatch):
+    import time
+    from hermes_trader.client import hl_client as hl
+    from hermes_trader.client import universe
+
+    ex, _, _ = _exec_baseline(monkeypatch)
+    monkeypatch.setattr(ex, "fetch_account_state", hl.fetch_account_state)
+    monkeypatch.setattr(universe, "list_hip3_dexes", lambda: ["xyz"])
+    calls = []
+
+    def fake_post(path, payload, timeout=5, **kw):
+        calls.append(payload.copy())
+        if payload.get("dex") == "xyz":
+            if sum(p.get("dex") == "xyz" for p in calls) == 1:
+                return {"marginSummary": {"accountValue": "500", "totalNtlPos": "0",
+                                         "totalMarginUsed": "0"}, "assetPositions": []}
+            return {}
+        if payload.get("type") == "spotClearinghouseState":
+            return {"balances": []}
+        if payload.get("type") == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        return {}
+
+    monkeypatch.setattr(hl, "_http_post", fake_post)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    result = ex.maybe_execute(_analysis(coin="xyz:MU"))
+    assert len([p for p in calls if p.get("dex") == "xyz"]) == 2
+    assert result["executed"] is False and "equity_unavailable" in result["reason"]
+
+
 def test_real_producer_unrelated_dex_failure_preserves_zero_retries(monkeypatch):
     import time
     from hermes_trader.client import hl_client as hl
