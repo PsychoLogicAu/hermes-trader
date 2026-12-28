@@ -1429,7 +1429,10 @@ def scan_once(
                 except Exception as e:
                     errors += 1
                     if errors <= 5:
-                        logger.error(f"[scan] market scan #{idx} exception: {e}")
+                        logger.error(
+                            f"[scan] market scan #{idx} exception: {type(e).__name__}: {e}",
+                            exc_info=True,
+                        )
 
         completed += len(batch)
         if completed % 100 == 0 or completed == total:
