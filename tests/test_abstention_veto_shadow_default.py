@@ -27,8 +27,26 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hermes_trader.agents import hyperfeed, market_regime  # noqa: E402
 from hermes_trader.agents import risk_gates  # noqa: E402
 from hermes_trader.agents.risk_gates import GateContext  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stub_market_reads(monkeypatch):
+    """Keep the gate pipeline independent of live market data."""
+    monkeypatch.setattr(market_regime, "detect_regime",
+                        lambda coin, **kwargs: "neutral")
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "btc_tape_activity",
+                        lambda force=False: None)
+    monkeypatch.setattr(market_regime, "btc_tape_history",
+                        lambda force=False: None)
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "NEUTRAL",
+                 "regimes_by_class": {"crypto": "NEUTRAL"}})
 
 
 @pytest.fixture(autouse=True)

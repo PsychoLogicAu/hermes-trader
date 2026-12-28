@@ -19,12 +19,11 @@ Pins:
       does not block;
   (i) fresh-impulse class closes the composite escape when configured;
   (j) executor wiring pinned by AST (gate-side read + shadow line);
-  (k) live config block ships enabled + shadow_mode true (accrual posture).
+  (k) enabled gate defaults to shadow mode (accrual posture).
 """
 from __future__ import annotations
 
 import ast
-import json
 import sys
 from pathlib import Path
 
@@ -208,9 +207,10 @@ def test_executor_wiring_present():
     assert "[gate][SHADOW] timestral_tail_trigger WOULD HAVE BLOCKED" in src
 
 
-# ── (k) shipped config posture: accrual, not blocking ---------------------------
-def test_live_config_ships_gate_in_shadow_mode():
-    cfg = json.loads((REPO / ".agent-config.json").read_text())
-    block = cfg.get("timestral_tail_trigger_gate") or {}
-    assert block.get("enabled") is True
-    assert block.get("shadow_mode") is True
+# ── (k) enabled gate defaults to shadow accrual --------------------------------
+def test_enabled_gate_defaults_to_shadow_mode():
+    cfg = dict(TAIL_CFG)
+    cfg.pop("shadow_mode")
+    r = timestral_tail_trigger_gate(_ctx(q10=DEEP_Q10), cfg)
+    assert r["pass"] is True
+    assert r["shadow_would_block"] is True
