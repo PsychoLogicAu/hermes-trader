@@ -32,8 +32,9 @@ These tests pin:
       ``shadow_would_block`` is set (driven end-to-end through
       ``maybe_execute`` with a stubbed TimesFM warm-cache read).
 
-Hermetic: GateContext is constructed directly; the only I/O is the stubbed
-``get_timesfm_signal_sync`` in (g). No live LLM / model / network.
+Hermetic for the shipped test cases: GateContext is constructed directly;
+module-local market and signal fixtures cover the aggregate and executor paths
+exercised here. No live LLM / model / network or repo-root config read.
 """
 from __future__ import annotations
 
@@ -46,12 +47,70 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hermes_trader.agents import hyperfeed, market_regime  # noqa: E402
 from hermes_trader.agents.risk_gates import (  # noqa: E402
     GateContext,
     eval_all_gates,
     timesfm_mismatch_gate,
     timesfm_tail_trigger_gate,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_market_reads(monkeypatch):
+    """Keep the gate pipeline independent of live market data."""
+    monkeypatch.setattr(market_regime, "detect_regime",
+                        lambda coin, **kwargs: "neutral")
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(market_regime, "regime_divergence",
+                        lambda coin, **kwargs: {})
+    monkeypatch.setattr(market_regime, "btc_tape_activity",
+                        lambda force=False: None)
+    monkeypatch.setattr(market_regime, "btc_tape_history",
+                        lambda count=216, force=False: None)
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "NEUTRAL",
+                 "regimes_by_class": {"crypto": "NEUTRAL"}})
+
+
+@pytest.fixture(autouse=True)
+def _stub_signal_reads(monkeypatch):
+    """Keep executor attach/gate paths off live config and model inference.
+
+    Chronos and Chronos3 are imported by executor at module load; the other
+    wrappers are imported locally, so patch both the defining modules and the
+    executor's top-level references. Tests that need a real forecast replace
+    the TimesFM wrapper explicitly after this fixture runs.
+    """
+    from types import SimpleNamespace
+
+    from hermes_trader.agents import (
+        chronos3_signal, chronos_signal, expert_select, timestral_signal,
+        timesfm_signal, tirex2_signal, tirex_signal,
+    )
+    from hermes_trader.agents import executor
+
+    def _disabled(coin, side):
+        return SimpleNamespace(
+            median_pct=None, spread_pct=None,
+            q10_path_pct=None, q90_path_pct=None, error="disabled",
+            selected_model=None, context_last=0.0, horizon=12,
+        )
+
+    for module, name in (
+        (chronos_signal, "get_chronos_signal_sync"),
+        (chronos3_signal, "get_chronos3_signal_sync"),
+        (timesfm_signal, "get_timesfm_signal_sync"),
+        (tirex_signal, "get_tirex_signal_sync"),
+        (tirex2_signal, "get_tirex2_signal_sync"),
+        (timestral_signal, "get_timestral_signal_sync"),
+    ):
+        monkeypatch.setattr(module, name, _disabled)
+    monkeypatch.setattr(executor, "get_chronos_signal_sync", _disabled)
+    monkeypatch.setattr(executor, "get_chronos3_signal_sync", _disabled)
+    monkeypatch.setattr(expert_select, "peek_expert_select", lambda coin: None)
+
 
 # Code defaults (the shipped config — the .agent-config.json keys are
 # deliberately ABSENT; an empty/{} cfg must reproduce exactly these).

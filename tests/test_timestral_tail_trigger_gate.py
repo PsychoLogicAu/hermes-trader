@@ -19,17 +19,19 @@ Pins:
       does not block;
   (i) fresh-impulse class closes the composite escape when configured;
   (j) executor wiring pinned by AST (gate-side read + shadow line);
-  (k) live config block ships enabled + shadow_mode true (accrual posture).
+  (k) enabled gate defaults to shadow mode (accrual posture).
 """
 from __future__ import annotations
 
 import ast
-import json
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hermes_trader.agents import hyperfeed, market_regime  # noqa: E402
 from hermes_trader.agents.risk_gates import (  # noqa: E402
     GateContext,
     eval_all_gates,
@@ -37,6 +39,29 @@ from hermes_trader.agents.risk_gates import (  # noqa: E402
 )
 
 REPO = Path(__file__).parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _stub_market_reads(monkeypatch):
+    """Keep the shipped eval_all_gates tests independent of live market reads.
+
+    This extends the earlier test/market-read-stub-eval-all-gates fixture with
+    the regime and tape reads used by the aggregate gate pipeline.
+    """
+    monkeypatch.setattr(market_regime, "detect_regime",
+                        lambda coin, **kwargs: "neutral")
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(market_regime, "regime_divergence",
+                        lambda coin, **kwargs: {})
+    monkeypatch.setattr(market_regime, "btc_tape_activity",
+                        lambda force=False: None)
+    monkeypatch.setattr(market_regime, "btc_tape_history",
+                        lambda count=216, force=False: None)
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "NEUTRAL",
+                 "regimes_by_class": {"crypto": "NEUTRAL"}})
+
 
 # Mirror of the shipped timestral_tail_trigger_gate block (window 6 / X 2.5,
 # same operating point as the tirex mirror).
@@ -196,6 +221,25 @@ def test_eval_all_gates_shadow_fire_does_not_block():
     assert "timestral_tail_trigger" not in "".join(out["block_reasons"])
 
 
+def test_eval_all_gates_market_regime_is_deterministic(monkeypatch):
+    """Neutral and crowded funding produce pinned aggregate behavior."""
+    cfg = dict(_base_config(enabled=True, shadow_mode=True),
+               min_ai_confidence=0.0)
+    neutral = eval_all_gates(_ctx(q10=DEEP_Q10), cfg)
+    assert neutral["blocked"] is False
+    assert neutral["results"]["market_regime"]["pass"] is True
+    assert neutral["results"]["timestral_tail_trigger"]["shadow_would_block"] is True
+
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "SHORT_CROWDED",
+                 "regimes_by_class": {"crypto": "SHORT_CROWDED"}})
+    crowded = eval_all_gates(_ctx(q10=DEEP_Q10), cfg)
+    assert crowded["blocked"] is True
+    assert crowded["results"]["market_regime"]["pass"] is False
+    assert crowded["results"]["timestral_tail_trigger"]["shadow_would_block"] is True
+
+
 # ── (j) executor wiring pinned by AST ------------------------------------------
 def test_executor_wiring_present():
     tree = ast.parse((REPO / "hermes_trader/agents/executor.py").read_text())
@@ -208,9 +252,10 @@ def test_executor_wiring_present():
     assert "[gate][SHADOW] timestral_tail_trigger WOULD HAVE BLOCKED" in src
 
 
-# ── (k) shipped config posture: accrual, not blocking ---------------------------
-def test_live_config_ships_gate_in_shadow_mode():
-    cfg = json.loads((REPO / ".agent-config.json").read_text())
-    block = cfg.get("timestral_tail_trigger_gate") or {}
-    assert block.get("enabled") is True
-    assert block.get("shadow_mode") is True
+# ── (k) enabled gate defaults to shadow accrual --------------------------------
+def test_enabled_gate_defaults_to_shadow_mode():
+    cfg = dict(TAIL_CFG)
+    cfg.pop("shadow_mode")
+    r = timestral_tail_trigger_gate(_ctx(q10=DEEP_Q10), cfg)
+    assert r["pass"] is True
+    assert r["shadow_would_block"] is True
