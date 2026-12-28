@@ -38,11 +38,12 @@ def _stub_market_reads(monkeypatch):
     monkeypatch.setattr(market_regime, "detect_regime",
                         lambda coin, **kwargs: "neutral")
     monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
-    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "regime_divergence",
+                        lambda coin, **kwargs: {})
     monkeypatch.setattr(market_regime, "btc_tape_activity",
                         lambda force=False: None)
     monkeypatch.setattr(market_regime, "btc_tape_history",
-                        lambda force=False: None)
+                        lambda count=216, force=False: None)
     monkeypatch.setattr(
         hyperfeed, "market_get_funding_regime",
         lambda: {"regime": "NEUTRAL",

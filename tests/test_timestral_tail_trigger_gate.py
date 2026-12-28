@@ -27,8 +27,11 @@ import ast
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from hermes_trader.agents import hyperfeed, market_regime  # noqa: E402
 from hermes_trader.agents.risk_gates import (  # noqa: E402
     GateContext,
     eval_all_gates,
@@ -36,6 +39,29 @@ from hermes_trader.agents.risk_gates import (  # noqa: E402
 )
 
 REPO = Path(__file__).parent.parent
+
+
+@pytest.fixture(autouse=True)
+def _stub_market_reads(monkeypatch):
+    """Keep the shipped eval_all_gates tests independent of live market reads.
+
+    This extends the earlier test/market-read-stub-eval-all-gates fixture with
+    the regime and tape reads used by the aggregate gate pipeline.
+    """
+    monkeypatch.setattr(market_regime, "detect_regime",
+                        lambda coin, **kwargs: "neutral")
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(market_regime, "regime_divergence",
+                        lambda coin, **kwargs: {})
+    monkeypatch.setattr(market_regime, "btc_tape_activity",
+                        lambda force=False: None)
+    monkeypatch.setattr(market_regime, "btc_tape_history",
+                        lambda count=216, force=False: None)
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "NEUTRAL",
+                 "regimes_by_class": {"crypto": "NEUTRAL"}})
+
 
 # Mirror of the shipped timestral_tail_trigger_gate block (window 6 / X 2.5,
 # same operating point as the tirex mirror).
@@ -193,6 +219,25 @@ def test_eval_all_gates_shadow_fire_does_not_block():
     out = eval_all_gates(ctx, cfg)
     assert out["results"]["timestral_tail_trigger"].get("shadow_would_block") is True
     assert "timestral_tail_trigger" not in "".join(out["block_reasons"])
+
+
+def test_eval_all_gates_market_regime_is_deterministic(monkeypatch):
+    """Neutral and crowded funding produce pinned aggregate behavior."""
+    cfg = dict(_base_config(enabled=True, shadow_mode=True),
+               min_ai_confidence=0.0)
+    neutral = eval_all_gates(_ctx(q10=DEEP_Q10), cfg)
+    assert neutral["blocked"] is False
+    assert neutral["results"]["market_regime"]["pass"] is True
+    assert neutral["results"]["timestral_tail_trigger"]["shadow_would_block"] is True
+
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {"regime": "SHORT_CROWDED",
+                 "regimes_by_class": {"crypto": "SHORT_CROWDED"}})
+    crowded = eval_all_gates(_ctx(q10=DEEP_Q10), cfg)
+    assert crowded["blocked"] is True
+    assert crowded["results"]["market_regime"]["pass"] is False
+    assert crowded["results"]["timestral_tail_trigger"]["shadow_would_block"] is True
 
 
 # ── (j) executor wiring pinned by AST ------------------------------------------
