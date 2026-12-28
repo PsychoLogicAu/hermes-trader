@@ -4,28 +4,22 @@ import logging
 import traceback
 from concurrent.futures import Future
 
+import pytest
+
 from hermes_trader.agents import perception
 
 
-class _TimeoutPool:
-    """Return a real Future already carrying an empty-message TimeoutError."""
-
-    def __init__(self, *args, **kwargs):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_value, tb):
-        return False
-
-    def submit(self, fn, *args):
-        future = Future()
-        future.set_exception(TimeoutError())
-        return future
-
-
-def test_scan_timeout_log_includes_exception_class_and_traceback(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("exception", "expected_tail", "exception_type"),
+    [
+        (TimeoutError(), "TimeoutError:", TimeoutError),
+        (RuntimeError("boom"), "RuntimeError: boom", RuntimeError),
+    ],
+    ids=["empty-timeout", "ordinary-message"],
+)
+def test_scan_exception_log_includes_class_message_and_traceback(
+    monkeypatch, caplog, exception, expected_tail, exception_type
+):
     universe = [
         {
             "coin": "TEST",
@@ -53,7 +47,23 @@ def test_scan_timeout_log_includes_exception_class_and_traceback(monkeypatch, ca
     )
     monkeypatch.setattr(perception, "_get_data_gaps", lambda: 0)
     monkeypatch.setattr(perception, "_get_prefilter_drops", lambda: 0)
-    monkeypatch.setattr(perception, "ThreadPoolExecutor", _TimeoutPool)
+
+    class _FuturePool:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, tb):
+            return False
+
+        def submit(self, fn, *args):
+            future = Future()
+            future.set_exception(exception)
+            return future
+
+    monkeypatch.setattr(perception, "ThreadPoolExecutor", _FuturePool)
 
     caplog.set_level(logging.INFO, logger=perception.logger.name)
     result = perception.scan_once(
@@ -73,10 +83,13 @@ def test_scan_timeout_log_includes_exception_class_and_traceback(monkeypatch, ca
     assert len(records) == 1
     record = records[0]
     message_tail = record.getMessage().split("exception:", 1)[1].strip()
-    assert message_tail == "TimeoutError:"
+    assert message_tail == expected_tail
     assert record.exc_info is not None
-    assert record.exc_info[0] is TimeoutError
-    assert "TimeoutError" in "".join(traceback.format_exception(*record.exc_info))
+    assert record.exc_info[0] is exception_type
+    formatted = "".join(traceback.format_exception(*record.exc_info))
+    assert exception_type.__name__ in formatted
+    if str(exception):
+        assert str(exception) in formatted
     assert any(
         "(1 errors, 0 data-gaps)" in record.getMessage()
         for record in caplog.records
