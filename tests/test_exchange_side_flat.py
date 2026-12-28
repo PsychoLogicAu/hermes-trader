@@ -249,3 +249,188 @@ def test_no_double_book_when_executor_already_booked(fakes, ledger_file):
     assert res2["noop"] == "already_flat"
     rows = _rows(ledger_file)
     assert len(rows) == 1, "exactly one CLOSE row — no double-book"
+
+
+def test_fast_exit_half_close_books_scale_out_before_remainder(
+        fakes, ledger_file, monkeypatch):
+    """A tracker still at full size must not lose the exchange TP half when
+    the remainder is closed before rehydrate. The order fake adds the final
+    fill, so settling AFTER the order would be ambiguous and fail this test."""
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 5.6,
+                     "order_id": "half-close"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+             leverage=5)
+    fakes.states.append(_pos_state(coin="UNI", szi="-5.6", entry_px="6.9493"))
+    fakes.fills.append(_close_fill(coin="UNI", dirn="Close Short", px=6.8,
+                                   sz=5.6, closed_pnl="1.2",
+                                   ts=time.time() - 60))
+
+    def order_then_final_fill(**kw):
+        fakes.orders.append(kw)
+        fakes.fills.append(_close_fill(coin="UNI", dirn="Close Short",
+                                       px=7.3084, sz=5.6,
+                                       closed_pnl="-2.0"))
+        return dict(_ORDER_RESULT)
+
+    monkeypatch.setattr(executor, "place_hl_order", order_then_final_fill)
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["SCALE_OUT", "CLOSE"]
+    scale = rows[0]
+    assert scale["coin"] == "UNI" and scale["side"] == "short"
+    assert scale["size_coin"] == pytest.approx(5.6)
+    assert scale["exit_px"] == pytest.approx(6.8)
+    assert scale["realized_pnl_usd"] == pytest.approx(1.2)
+    assert scale["source"] == "tp_scale_out"
+    close = rows[1]
+    assert close["notional_usd"] == pytest.approx(5.6 * 6.9493, abs=0.01)
+    assert len(fakes.memory.closes) == 1
+    assert fakes.memory.closes[0]["size_coin"] == pytest.approx(5.6)
+    assert "UNI_short" not in dsl_exit._active_positions
+    assert fakes.fills_calls == 1
+
+
+def test_regular_full_close_does_not_attempt_scale_out_settlement(
+        fakes, ledger_file):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 5.6,
+                     "order_id": "regular-close"}
+    _tracker(coin="ETH", side="short", entry_px=6.9493, size=5.6)
+    fakes.states.append(_pos_state(coin="ETH", szi="-5.6", entry_px="6.9493"))
+
+    res = executor.close_position_market("ETH", "max_loss")
+
+    assert res["ok"] is True
+    assert fakes.fills_calls == 0, "unchanged size must not hit userFills"
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["CLOSE"]
+
+
+def test_half_close_noop_retry_does_not_duplicate_scale_out(
+        fakes, ledger_file):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True}  # no fill evidence: position remains open
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+             leverage=5)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="6.9493")
+    fakes.states.extend([state, state, state, state])
+    fakes.fills.append(_close_fill(coin="UNI", dirn="Close Short", px=6.8,
+                                   sz=5.6, closed_pnl="1.2",
+                                   ts=time.time() - 60))
+
+    first = executor.close_position_market("UNI", "max_loss")
+    second = executor.close_position_market("UNI", "max_loss")
+
+    assert first["noop"] == "no_fill_position_still_open"
+    assert second["noop"] == "no_fill_position_still_open"
+    assert fakes.fills_calls == 1, "updated tracker size must suppress retry"
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["SCALE_OUT"]
+    tracker = dsl_exit._active_positions["UNI_short"]
+    assert tracker.size == pytest.approx(5.6)
+    assert fakes.memory.closes == []
+
+
+@pytest.mark.parametrize("bad_size", [-10.0, float("inf"), float("nan"), 0.0])
+def test_preclose_invalid_tracker_size_never_books_scale_out(
+        fakes, ledger_file, bad_size):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 5.6,
+                     "order_id": "invalid-size"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=bad_size,
+             leverage=5)
+    fakes.states.append(_pos_state(coin="UNI", szi="-5.6", entry_px="6.9493"))
+    fakes.fills.append(_close_fill(coin="UNI", dirn="Close Short", px=6.8,
+                                   sz=5.6, closed_pnl="1.2"))
+
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True
+    assert fakes.fills_calls == 0, "invalid sizes must not reach fill attribution"
+    assert [r["event"] for r in _rows(ledger_file)] == ["CLOSE"]
+
+
+@pytest.mark.parametrize("szi,expected_events,expected_calls", [
+    ("-0.995", ["CLOSE"], 0),
+    ("-0.994", ["SCALE_OUT", "CLOSE"], 1),
+])
+def test_preclose_shrink_threshold_is_strict(
+        fakes, ledger_file, szi, expected_events, expected_calls):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084,
+                     "total_sz": abs(float(szi)), "order_id": "boundary"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=1.0,
+             leverage=5)
+    fakes.states.append(_pos_state(coin="UNI", szi=szi, entry_px="6.9493"))
+
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True
+    assert fakes.fills_calls == expected_calls
+    assert [r["event"] for r in _rows(ledger_file)] == expected_events
+
+
+def test_preclose_missing_fills_uses_close_path_mid_estimate(
+        fakes, ledger_file):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 5.6,
+                     "order_id": "mid-estimate"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+             leverage=5)
+    fakes.states.append(_pos_state(coin="UNI", szi="-5.6", entry_px="6.9493"))
+    fakes.fills = []
+
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["SCALE_OUT", "CLOSE"]
+    assert rows[0]["source"] == "tp_scale_out_est"
+    assert rows[0]["exit_px"] == pytest.approx(7.30)
+
+
+@pytest.mark.parametrize("mode", ["raise", "empty"])
+def test_preclose_settlement_failure_is_nonfatal_and_adopts_size(
+        fakes, ledger_file, monkeypatch, mode):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True}  # no fill evidence: position remains open
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+             leverage=5)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="6.9493")
+    fakes.states.extend([state, state])
+
+    def fake_settle(*args, **kwargs):
+        if mode == "raise":
+            raise RuntimeError("settlement failed")
+        return []
+
+    monkeypatch.setattr(stale_close_settle, "settle_scale_outs", fake_settle)
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["noop"] == "no_fill_position_still_open"
+    tracker = dsl_exit._active_positions["UNI_short"]
+    assert tracker.size == pytest.approx(5.6)
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+@pytest.mark.parametrize("bad_szi", [float("inf"), float("-inf"), float("nan"), 0.0])
+def test_preclose_rejects_invalid_exchange_size(clean_state, monkeypatch, bad_szi):
+    tracker = _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+                       leverage=5)
+    calls = []
+
+    def fake_settle(*args, **kwargs):
+        calls.append(args)
+        return []
+
+    monkeypatch.setattr(stale_close_settle, "settle_scale_outs", fake_settle)
+    result = executor._settle_preclose_scale_out(
+        "UNI", "short", bad_szi, tracker, 7.3, "0xUSER"
+    )
+
+    assert result == []
+    assert calls == []
+    assert tracker.size == pytest.approx(11.2)

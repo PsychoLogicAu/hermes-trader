@@ -48,8 +48,6 @@ from typing import Any, Callable, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-HL_INFO_URL = "https://api.hyperliquid.xyz/info"
-
 # Same 2x-taker-fee estimate as executor.close_position_market and the startup
 # _reconcile_ledger_closes backfill (fees_pct = 0.025 × 2 × lev) — stats treat
 # all CLOSE rows identically.
@@ -197,13 +195,14 @@ def _arm_loss_cooldown(memory, read_agent_config, coin: str,
 
 
 def _fetch_user_fills(resolve_user_address) -> List[Dict[str, Any]]:
-    import requests
+    # Route account state through the shared HL client seam (direct or marketd
+    # proxy); do not add a second direct requests consumer here.
+    from hermes_trader.client.hl_client import _http_post
+
     user = resolve_user_address()
     if not user:
         return []
-    resp = requests.post(HL_INFO_URL,
-                         json={"type": "userFills", "user": user}, timeout=15)
-    data = resp.json()
+    data = _http_post("/info", {"type": "userFills", "user": user}, timeout=15)
     return data if isinstance(data, list) else []
 
 
@@ -328,7 +327,7 @@ def settle_stale_closes(stale_recs: List[Dict[str, Any]], *,
 # The TP scale-out trigger placed at entry (`tp_scale_fraction`, default 0.5)
 # fills on the exchange with NO bot code running. rehydrate_from_exchange now
 # reports the size shrink as a kind="scale_out" record; this function books it
-# as a SCALE_OUT ledger event + outcome-store close so the banked half is no
+# as a SCALE_OUT ledger event so the banked half is no
 # longer invisible (pre-fix: 39 CLOSE rows booked on ~half their OPEN's
 # notional — every TP-scaled winner under-reported, bias systematically
 # DOWNWARD on net P/L since the TP half is a winner by construction).

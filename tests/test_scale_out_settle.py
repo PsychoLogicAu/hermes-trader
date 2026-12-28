@@ -9,8 +9,8 @@ booked, ~+$0.54 invisible).
 
 Now: rehydrate_from_exchange reports the shrink as a kind="scale_out" record →
 settle_scale_outs books a SCALE_OUT ledger event (NOT a CLOSE — the OPEN↔CLOSE
-stack pairing must stay 1:1) + an outcome-store close, attributing the fill by
-size-delta from userFills, with a mid-price estimate fallback.
+stack pairing must stay 1:1) without an outcome-store half-row, attributing the
+fill by size-delta from userFills, with a mid-price estimate fallback.
 
 Offline: fills fetch and memory injected; ledger writes land on the conftest
 temp path (HERMES_LEDGER_FILE isolation).
@@ -207,3 +207,20 @@ def test_scale_out_is_not_a_close_for_stack_pairing():
     filters on exact "OPEN"/"CLOSE")."""
     rec = ledger.record_scale_out.__doc__ or ""
     assert "NOT a CLOSE" in rec
+
+
+def test_user_fills_fetch_uses_hl_client_seam(monkeypatch):
+    from hermes_trader.client import hl_client
+    from hermes_trader import stale_close_settle
+
+    calls = []
+
+    def fake_post(path, payload, timeout=5):
+        calls.append((path, payload, timeout))
+        return [{"coin": "TAO"}]
+
+    monkeypatch.setattr(hl_client, "_http_post", fake_post)
+    fills = stale_close_settle._fetch_user_fills(lambda: "0xUSER")
+
+    assert fills == [{"coin": "TAO"}]
+    assert calls == [("/info", {"type": "userFills", "user": "0xUSER"}, 15)]
