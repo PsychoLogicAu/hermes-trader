@@ -304,6 +304,30 @@ class GateContext:
             counter_regime_shadow_composite_valid)
 
 
+def _validate_decision_profile_snapshot(snapshot: Any) -> Optional[str]:
+    """Validate the complete handoff required by a nested gate evaluation."""
+    if not isinstance(snapshot, dict):
+        return "missing_or_invalid_decision_profile_snapshot"
+    config = snapshot.get("config")
+    if not isinstance(config, dict) or not config:
+        return "decision_profile_snapshot_config_invalid"
+    for key in ("primary_profile", "duelist_profile"):
+        if not isinstance(snapshot.get(key), dict):
+            return f"decision_profile_snapshot_{key}_invalid"
+    floor = snapshot.get("confidence_floor")
+    if isinstance(floor, bool) or not isinstance(floor, (int, float)):
+        return "decision_profile_snapshot_confidence_floor_invalid"
+    if not math.isfinite(float(floor)):
+        return "decision_profile_snapshot_confidence_floor_invalid"
+    decision_voice_gate = config.get("decision_voice_gate")
+    if isinstance(decision_voice_gate, dict) and bool(
+            decision_voice_gate.get("enabled", False)):
+        slot = snapshot.get("decision_voice_slot")
+        if not isinstance(slot, dict) or not slot:
+            return "decision_profile_snapshot_decision_voice_slot_invalid"
+    return None
+
+
 def _tail_composite_escape_allowed(ctx: GateContext, cfg: Dict[str, Any],
                              *, no_close: Any = None, need: Any = None) -> bool:
     """Whether a tripped tail-trigger gate may be escaped via composite score.
@@ -824,18 +848,44 @@ def clause_slot_budget_check(
     sub = clause_cfg.get(str(side or "").strip().lower())
     if not isinstance(sub, dict) or slots_key not in sub:
         return None
-    try:
-        from hermes_trader.ledger import count_open_with_lane
-        used = count_open_with_lane(tag)
-    except Exception as exc:
-        logger.warning(
-            f"[gate][CLAUSE-SLOTS] occupancy UNREADABLE for lane tag '{tag}' "
-            f"({type(exc).__name__}: {exc}) — treating the clause book as FULL "
-            f"(fail-closed; an unreadable budget must not become inert)")
-        used = -1
+    from hermes_trader.client.hl_client import (
+        _OCCUPANCY_MISSING, _candle_read_only, _decision_occupancy_value,
+        _record_decision_occupancy,
+    )
+    decision_used = _decision_occupancy_value(tag)
+    floor = contention_floor(config)
+    raw_limit = _as_count(sub.get(slots_key))
+    resolved_limit = floor if raw_limit is None else raw_limit
+    if _candle_read_only() and resolved_limit <= 0:
+        # A nonpositive/malformed-zero-floor budget is deterministically full;
+        # its verdict does not depend on occupancy and must not require a miss.
+        used = (decision_used if decision_used is not _OCCUPANCY_MISSING else 0)
+    elif decision_used is not _OCCUPANCY_MISSING:
+        used = decision_used
+    elif _candle_read_only():
+        from hermes_trader.client.hl_client import (
+            SnapshotOnlyMarketError, _snapshot_cache_value,
+        )
+        occupancy = _snapshot_cache_value("ledger_open_with_lane")
+        if (not isinstance(occupancy, dict) or occupancy.get("error")
+                or tag not in occupancy):
+            raise SnapshotOnlyMarketError(
+                f"lane occupancy snapshot is unavailable for {tag}")
+        used = occupancy[tag]
+    else:
+        try:
+            from hermes_trader.ledger import count_open_with_lane
+            used = count_open_with_lane(tag)
+        except Exception as exc:
+            logger.warning(
+                f"[gate][CLAUSE-SLOTS] occupancy UNREADABLE for lane tag '{tag}' "
+                f"({type(exc).__name__}: {exc}) — treating the clause book as FULL "
+                f"(fail-closed; an unreadable budget must not become inert)")
+            used = -1
+        _record_decision_occupancy(tag, used)
     budget = clause_slot_budget(sub, used, slots_key=slots_key,
                                 shadow_key=shadow_key,
-                                floor=contention_floor(config))
+                                floor=floor)
     if budget and budget.get("malformed"):
         logger.warning(
             f"[gate][CLAUSE-SLOTS] malformed {slots_key}={sub.get(slots_key)!r} "
@@ -1098,6 +1148,86 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
     return False, "non-directional side (inert)", shadow
 
 
+def _decision_signal_object_error(sig: Any, enabled: Optional[bool]) -> Optional[str]:
+    """Normalize a returned signal failure for a required nested read."""
+    if sig is None or enabled is False:
+        return None
+    error = getattr(sig, "error", None)
+    if error is None:
+        return None
+    if str(error) == "disabled":
+        return "disabled" if enabled is True else None
+    return str(error)
+
+
+def _decision_signal_family_enabled(cfg: Any, key: str) -> bool:
+    """Read a state-quality family's flag from the resolved config."""
+    config_key = {
+        "expert": "expert_select", "chronos": "chronos_signal",
+        "tirex": "tirex_signal",
+    }.get(key)
+    raw_cfg = cfg.get(config_key) if isinstance(cfg, dict) and config_key else None
+    return isinstance(raw_cfg, dict) and bool(raw_cfg.get("enabled", False))
+
+
+def _decision_signal_read(
+        snapshot: Optional[Dict[str, Any]], key: str, getter: Any,
+        coin: str, side: str, *, allow_read: bool = True,
+        enabled: Optional[bool] = None) -> tuple[Any, Optional[str]]:
+    """Read a signal once into a decision-local snapshot, including errors."""
+    if not isinstance(snapshot, dict):
+        if not allow_read:
+            return None, "missing_decision_signal_snapshot"
+        try:
+            sig = getter(coin, side)
+            if enabled is None:
+                return sig, None
+            object_error = _decision_signal_object_error(sig, enabled)
+            if enabled and sig is None:
+                object_error = "signal_returned_none"
+            return sig, object_error
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+    error_key = f"_{key}_error"
+    if key in snapshot:
+        sig = snapshot[key]
+        error = snapshot.get(error_key)
+        if not allow_read and enabled is False:
+            return sig, None
+        if not allow_read and enabled is not None:
+            if enabled and sig is None:
+                error = error or "signal_returned_none"
+            else:
+                object_error = _decision_signal_object_error(sig, enabled)
+                if object_error:
+                    error = error or object_error
+            if error:
+                snapshot[error_key] = error
+        return sig, error
+    if not allow_read:
+        return None, "not_cached_in_decision"
+    try:
+        sig = getter(coin, side)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        snapshot[key] = None
+        snapshot[error_key] = error
+        return None, error
+    if enabled is None:
+        snapshot[key] = sig
+        snapshot.pop(error_key, None)
+        return sig, None
+    object_error = _decision_signal_object_error(sig, enabled)
+    if enabled and sig is None:
+        object_error = "signal_returned_none"
+    snapshot[key] = sig
+    if object_error:
+        snapshot[error_key] = object_error
+    else:
+        snapshot.pop(error_key, None)
+    return sig, object_error
+
+
 def inject_state_quality(analysis: Dict[str, Any], coin: str, side: str,
                          cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Attach the short-side quality-gate features to a clause analysis dict
@@ -1110,8 +1240,9 @@ def inject_state_quality(analysis: Dict[str, Any], coin: str, side: str,
     sync wrapper is cache-first, so for the clause cohort the compute is
     NOT extra cost — the same scan attaches (and pays for) the identical
     signal seconds later; whichever call lands first computes, the other
-    cache-hits. Missing/failed reads stay absent; the clause then SKIPs
-    any leg whose key is set (fail-closed on the refuse-only side).
+    cache-hits. Ordinary missing/failed reads stay absent and the clause
+    SKIPs any leg whose key is set; an explicit nested snapshot instead
+    requires a completed cache entry and propagates missing/failed context.
 
       expert_spread_pct  expert-select consensus width (the [expert] line's
                          spread= field) — peek only (pure; the expert pool
@@ -1124,21 +1255,48 @@ def inject_state_quality(analysis: Dict[str, Any], coin: str, side: str,
                          trade-result field for cross-log comparability
     """
     out = dict(analysis)
+    signal_snapshot = analysis.get("_decision_signal_snapshot")
+    require_signal_snapshot = bool(
+        analysis.get("_require_decision_signal_snapshot", False))
+    quality_cfg = cfg if isinstance(cfg, dict) else None
+    if quality_cfg is None:
+        profile_snapshot = analysis.get("_decision_profile_snapshot")
+        if (isinstance(profile_snapshot, dict)
+                and isinstance(profile_snapshot.get("config"), dict)):
+            quality_cfg = profile_snapshot["config"]
+    if require_signal_snapshot and not isinstance(signal_snapshot, dict):
+        raise ValueError("state-quality requires a decision signal snapshot")
+    if not isinstance(signal_snapshot, dict):
+        signal_snapshot = {}
     try:
         from hermes_trader.agents.expert_select import peek_expert_select
-        es = peek_expert_select(coin)
+        es, _signal_error = _decision_signal_read(
+            signal_snapshot, "expert", lambda c, _side: peek_expert_select(c), coin, side,
+            allow_read=not require_signal_snapshot,
+            enabled=(_decision_signal_family_enabled(quality_cfg, "expert")
+                     if require_signal_snapshot else None))
+        if require_signal_snapshot and _signal_error:
+            raise ValueError(_signal_error)
         _sp = es.spread_pct if es is not None else None
         if _sp is not None:
             out["expert_spread_pct"] = float(_sp)
     except Exception:
+        if require_signal_snapshot:
+            raise
         pass
     try:
         from hermes_trader.agents.chronos_signal import get_chronos_signal_sync
-        cs = get_chronos_signal_sync(coin, side)
+        cs, _signal_error = _decision_signal_read(
+            signal_snapshot, "chronos", get_chronos_signal_sync, coin, side,
+            allow_read=not require_signal_snapshot,
+            enabled=(_decision_signal_family_enabled(quality_cfg, "chronos")
+                     if require_signal_snapshot else None))
+        if require_signal_snapshot and _signal_error:
+            raise ValueError(_signal_error)
         if cs is not None and getattr(cs, "error", None) is None:
             _tcfg = None
             try:
-                _src = cfg if isinstance(cfg, dict) else None
+                _src = quality_cfg
                 if _src is None:
                     from hermes_trader.agents.config import get_config as _gcfg
                     _src = _gcfg()
@@ -1152,14 +1310,24 @@ def inject_state_quality(analysis: Dict[str, Any], coin: str, side: str,
                 _tail = min(_tw) if side == "long" else max(_tw)
                 out["chronos_tail_pct"] = round(_tail * 10) / 10
     except Exception:
+        if require_signal_snapshot:
+            raise
         pass
     try:
         from hermes_trader.agents.tirex_signal import get_tirex_signal_sync
-        ts = get_tirex_signal_sync(coin, side)
+        ts, _signal_error = _decision_signal_read(
+            signal_snapshot, "tirex", get_tirex_signal_sync, coin, side,
+            allow_read=not require_signal_snapshot,
+            enabled=(_decision_signal_family_enabled(quality_cfg, "tirex")
+                     if require_signal_snapshot else None))
+        if require_signal_snapshot and _signal_error:
+            raise ValueError(_signal_error)
         _tm = ts.median_pct if (ts is not None and getattr(ts, "error", None) is None) else None
         if _tm is not None:
             out["tirex_median_pct"] = round(float(_tm) * 10) / 10
     except Exception:
+        if require_signal_snapshot:
+            raise
         pass
     return out
 
@@ -1181,52 +1349,76 @@ def _state_conf_admission(ctx: GateContext, cfg: Dict[str, Any],
     model = str(getattr(ctx, "primary_model", "") or "").strip()
     if not model:
         return res
-    clause = (read_model_profile_for_model(model) or {}).get("state_admission")
+    require_snapshot = bool(getattr(ctx, "require_config_snapshot", False))
+    profile_snapshot = (getattr(ctx, "decision_profile_snapshot", None)
+                        if require_snapshot else None)
+    if require_snapshot:
+        if not isinstance(profile_snapshot, dict):
+            raise ValueError("state-admission requires a resolved profile snapshot")
+        primary_profile = profile_snapshot.get("primary_profile", {}) or {}
+        clause = primary_profile.get("state_admission")
+    else:
+        clause = (read_model_profile_for_model(model) or {}).get("state_admission")
     if not isinstance(clause, dict):
         return res
-    try:
-        from hermes_trader.agents.market_regime import btc_tape_activity
-        _tt = btc_tape_activity()
-    except Exception:
-        _tt = None
-    try:
-        _sa_drift = (float(_tt["drift"])
-                     if _tt and _tt.get("drift") is not None else None)
-    except (TypeError, ValueError):
-        _sa_drift = None  # malformed producer -> inert (review fix 2026-10-31)
-    try:
-        _sa_net6h = (float(_tt["net6h"])
-                     if _tt and _tt.get("net6h") is not None
-                     and not isinstance(_tt["net6h"], bool)
-                     else None)  # bool guard per review F3: True must never
-                                 # float-cast to a 1.0-ish leg reading
-    except (TypeError, ValueError):
-        _sa_net6h = None  # malformed producer -> ceiling inert
-    _sa = {
-        "side": getattr(ctx, "trade_side", ""),
-        "confidence": getattr(ctx, "confidence", 0) or 0,
-        "daily_move_pct": getattr(ctx, "daily_move_pct", None),
-        "daily_mover_fired": getattr(ctx, "daily_mover_fired", False),
-        "btc_drift_24h": _sa_drift,
-        "btc_net_6h": _sa_net6h,
-    }
-    if isinstance(clause.get("short"), dict) and isinstance(
-            clause["short"].get("quality"), dict):
-        # Short-side quality gate (t_860f95f8): cache-first sync reads
-        # (same wrappers the post-gate attach uses — not extra compute).
-        _sa = inject_state_quality(_sa, str(getattr(ctx, "coin", "") or ""),
-                                   str(getattr(ctx, "trade_side", "") or ""), cfg)
-    if isinstance(clause.get("short"), dict) and isinstance(
-            clause["short"].get("tape_state"), dict):
-        # Tape-state stamp (t_860f95f8): log-only; injected only when the
-        # config block exists. Fail-open to no-history on a gap.
+    if require_snapshot:
+        _skip = getattr(ctx, "_state_admission_snapshot_skip", None)
+        if _skip is None:
+            _prepare_state_admission_snapshot(ctx, cfg)
+            _skip = getattr(ctx, "_state_admission_snapshot_skip", None)
+        if _skip is not None:
+            why, shadow = _skip
+            _tag = f"{ctx.coin} {str(getattr(ctx, 'trade_side', '')).upper()}"
+            logger.info(f"[gate][STATE-ADMIT][SKIP] {_tag}: {why}")
+            return res
+        _sa = getattr(ctx, "_state_admission_snapshot_analysis", None)
+        if not isinstance(_sa, dict):
+            raise ValueError("state-admission snapshot analysis was not prepared")
+    else:
         try:
-            from hermes_trader.agents.market_regime import btc_tape_history
-            _th = btc_tape_history()
-            if _th:
-                _sa["btc_history_1h"] = _th
+            from hermes_trader.agents.market_regime import btc_tape_activity
+            _tt = btc_tape_activity()
         except Exception:
-            pass
+            _tt = None
+        try:
+            _sa_drift = (float(_tt["drift"])
+                         if _tt and _tt.get("drift") is not None
+                         else None)
+        except (TypeError, ValueError):
+            _sa_drift = None  # malformed producer -> inert (review fix 2026-10-31)
+        try:
+            _sa_net6h = (float(_tt["net6h"])
+                         if _tt and _tt.get("net6h") is not None
+                         and not isinstance(_tt["net6h"], bool)
+                         else None)
+        except (TypeError, ValueError):
+            _sa_net6h = None  # malformed producer -> ceiling inert
+        _sa = {
+            "side": getattr(ctx, "trade_side", ""),
+            "confidence": getattr(ctx, "confidence", 0) or 0,
+            "daily_move_pct": getattr(ctx, "daily_move_pct", None),
+            "daily_mover_fired": getattr(ctx, "daily_mover_fired", False),
+            "btc_drift_24h": _sa_drift,
+            "btc_net_6h": _sa_net6h,
+        }
+        side = str(getattr(ctx, "trade_side", "") or "").lower()
+        if isinstance(clause.get("short"), dict) and isinstance(
+                clause["short"].get("quality"), dict):
+            # Short-side quality gate (t_860f95f8): cache-first sync reads
+            # (same wrappers the post-gate attach uses — not extra compute).
+            _sa = inject_state_quality(_sa, str(getattr(ctx, "coin", "") or ""),
+                                       str(getattr(ctx, "trade_side", "") or ""), cfg)
+        if isinstance(clause.get("short"), dict) and isinstance(
+                clause["short"].get("tape_state"), dict):
+            # Tape-state stamp (t_860f95f8): log-only; injected only when the
+            # config block exists. Fail-open to no-history on a gap.
+            try:
+                from hermes_trader.agents.market_regime import btc_tape_history
+                _th = btc_tape_history()
+                if _th:
+                    _sa["btc_history_1h"] = _th
+            except Exception:
+                pass
     admit, why, shadow = state_admission(
         _sa,
         clause,
@@ -2015,6 +2207,9 @@ def market_regime_gate(ctx: GateContext, counter_regime_min_conf: float = 0.7,
             funding_unknown = _neutral_funding_unknown(
                 funding_data, coin_class, by_class)
     except Exception:
+        from hermes_trader.client.hl_client import _candle_read_only
+        if _candle_read_only():
+            raise
         funding_regime = "NEUTRAL"
         funding_unknown = neutral_crowded_with_min_conf is not _CFG_ABSENT
 
@@ -2271,13 +2466,16 @@ _COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS = frozenset((
 _COUNTER_REGIME_SHADOW_OPTIONAL_RESULT_KEYS = frozenset(("tape_age",))
 
 
-def _counter_regime_shadow_complete_result_map(results: Any) -> bool:
+def _counter_regime_shadow_complete_result_map(
+        results: Any, *, allow_runner_entry_gate: bool = False) -> bool:
     """Whether *results* is the complete dispatcher shape, fail-closed."""
     if not isinstance(results, dict):
         return False
     keys = set(results)
     required = _COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS
     allowed = required | _COUNTER_REGIME_SHADOW_OPTIONAL_RESULT_KEYS
+    if allow_runner_entry_gate:
+        allowed = allowed | {"runner_entry_gate"}
     return required <= keys and keys <= allowed
 
 
@@ -3363,6 +3561,9 @@ def _fresh_5m_extreme(
     try:
         cs = fetch_hl_candles(coin, interval="5m", count=lookback + 2)
     except Exception:
+        from hermes_trader.client.hl_client import _candle_read_only
+        if _candle_read_only():
+            raise
         return None
     if not cs:
         return None
@@ -3507,6 +3708,9 @@ def mild_tape_long_veto_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
         from hermes_trader.agents.market_regime import btc_tape_activity
         _tt = btc_tape_activity()
     except Exception:
+        from hermes_trader.client.hl_client import _candle_read_only
+        if _candle_read_only():
+            raise
         _tt = None
     drift = _tt.get("drift") if isinstance(_tt, dict) else None
     if drift is None:
@@ -3558,6 +3762,11 @@ def coin_tape_age_read(coin: str) -> Optional[float]:
     data gap / thin history (<30 bars) / non-finite.  Fail-open: any provider
     raise degrades to None, never escapes a gate.
     """
+    from hermes_trader.client.hl_client import _candle_read_only
+    if _candle_read_only():
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(
+            f"tape-age snapshot is unavailable for {coin}")
     try:
         import time
         from hermes_trader.agents.chase_shadow import coin_features_for_decision
@@ -3640,6 +3849,18 @@ def tape_age_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
                                "— fail-closed at default %.1fh" % min_age)
             else:
                 return {"pass": True}
+    require_snapshot = bool(getattr(ctx, "require_config_snapshot", False))
+    if require_snapshot:
+        age = getattr(ctx, "tape_age_h", None)
+        try:
+            valid_age = (
+                bool(getattr(ctx, "tape_age_h_loaded", False))
+                and not isinstance(age, bool)
+                and age is not None and math.isfinite(float(age)))
+        except (TypeError, ValueError, OverflowError):
+            valid_age = False
+        if not valid_age:
+            raise ValueError("tape-age snapshot is missing or stale")
     try:
         if getattr(ctx, "tape_age_h_loaded", False):
             # The runner already read this decision (including a cached None
@@ -3787,6 +4008,37 @@ def overextension_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult
     return {"pass": False, "reason": reason, **_jv}
 
 
+def _resolve_band_params(
+        ctx: GateContext, cfg: Dict[str, Any], agent_cfg: Dict[str, Any],
+        require_snapshot: bool):
+    """Resolve band parameters once for both preflight and evaluation."""
+    if "band_snapback" not in agent_cfg:
+        return None
+    bs = agent_cfg.get("band_snapback")
+    if require_snapshot and not isinstance(bs, dict):
+        raise ValueError("band_snapback snapshot is not an object")
+    # The legacy ordinary path used `or {}` and then `.get`; retain its
+    # malformed-config behavior instead of silently converting truthy bad
+    # values into a no-opinion pass.
+    bs = bs or {}
+    if not bool(bs.get("enabled")):
+        return None
+    # Per-coin overrides are part of the snapshot handoff, not an optional
+    # preflight optimization.  Both callers must use the resulting window and
+    # shadow posture.
+    ov = (bs.get("overrides") or {}).get(ctx.coin) or {}
+    bs = {**bs, **{k: v for k, v in ov.items() if v is not None}}
+    umbrella_shadow = bool(bs.get("shadow_mode", False))
+    interval = str(bs.get("interval", "1h"))
+    span = max(2, int(bs.get("band_span", 16)))
+    try:
+        drift_ref = int(cfg.get("drift_ref_span", span) or span)
+    except (TypeError, ValueError):
+        drift_ref = span
+    drift_ref = max(1, drift_ref)
+    return bs, interval, span, drift_ref, umbrella_shadow
+
+
 def band_counter_breach_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
     """Band counter-trend breach conviction gate (SHADOW by default).
 
@@ -3850,39 +4102,41 @@ def band_counter_breach_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
     from hermes_trader.indicators.math import candle_val
     from hermes_trader.indicators.triggers import band_state
 
-    try:
-        agent_cfg = read_agent_config() or {}
-    except Exception as e:
-        logger.debug(f"[gate] band_counter_breach: agent-config read failed: {e}")
+    require_snapshot = bool(getattr(ctx, "require_config_snapshot", False))
+    if require_snapshot:
+        snapshot = getattr(ctx, "decision_profile_snapshot", None)
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("config"), dict):
+            raise ValueError("band gate requires a config snapshot")
+        agent_cfg = snapshot["config"]
+    else:
+        try:
+            agent_cfg = read_agent_config() or {}
+        except Exception as e:
+            logger.debug(f"[gate] band_counter_breach: agent-config read failed: {e}")
+            return {"pass": True}
+    if not isinstance(agent_cfg, dict):
+        if require_snapshot:
+            raise ValueError("band gate received an invalid config snapshot")
+        # HEAD called `.get` directly.  Preserve that ordinary malformed-config
+        # failure rather than changing it into a silent pass.
+        agent_cfg.get("band_snapback")
+    resolved = _resolve_band_params(ctx, cfg, agent_cfg, require_snapshot)
+    if resolved is None:
+        # Absent/disabled band_snapback is the legacy no-opinion path.
         return {"pass": True}
-    bs = agent_cfg.get("band_snapback") or {}
-    if not bool(bs.get("enabled")):
-        return {"pass": True}
-    ov = (bs.get("overrides") or {}).get(ctx.coin) or {}
-    bs = {**bs, **{k: v for k, v in ov.items() if v is not None}}
-    # P3 umbrella: band_snapback.shadow_mode drives this gate to would-block-only
-    # even when the gate's own shadow_mode is left at its default (true) — the
-    # single flag the operator flips to shadow the whole band-snapback feature.
-    # The gate's own band_counter_breach_gate.shadow_mode stays as a secondary
-    # (belt-and-braces): shadow = own OR umbrella.
-    umbrella_shadow = bool(bs.get("shadow_mode", False))
-    interval = str(bs.get("interval", "1h"))
-    span = max(2, int(bs.get("band_span", 16)))
-    # Drift-reference lag: absent -> band_span (the trigger's own-window
-    # semantics); explicit value -> the longer late-chase reference.
-    try:
-        drift_ref = int(cfg.get("drift_ref_span", span) or span)
-    except (TypeError, ValueError):
-        drift_ref = span
-    drift_ref = max(1, drift_ref)
+    bs, interval, span, drift_ref, umbrella_shadow = resolved
 
     try:
         candles = fetch_hl_candles(ctx.coin, interval=interval,
                                    count=span + drift_ref + 4)
     except Exception as e:
         logger.debug(f"[gate] band_counter_breach: candle fetch failed for {ctx.coin}: {e}")
+        if require_snapshot:
+            raise ValueError(f"band candle snapshot unavailable: {e}") from e
         return {"pass": True}
     if not candles:
+        if require_snapshot:
+            raise ValueError("band candle snapshot is empty")
         return {"pass": True}
     try:
         st = band_state(
@@ -3894,8 +4148,12 @@ def band_counter_breach_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
         )
     except Exception as e:
         logger.debug(f"[gate] band_counter_breach: band_state failed for {ctx.coin}: {e}")
+        if require_snapshot:
+            raise ValueError(f"band state snapshot unavailable: {e}") from e
         return {"pass": True}
     if st is None or not st["trending"]:
+        if require_snapshot and st is None:
+            raise ValueError("band state snapshot is unavailable")
         return {"pass": True}
 
     # Breach = price beyond the OPPOSITE-side edge of the drift: drift DOWN
@@ -3943,7 +4201,10 @@ def band_counter_breach_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
             except (TypeError, ValueError):
                 pop_lookback = 48
             px = candle_val(candles[-1], "c") if candles else 0.0
-            pop = _fresh_5m_extreme(ctx.coin, ctx.trade_side, pop_lookback, px)
+            pop = _fresh_5m_extreme(
+                ctx.coin, ctx.trade_side, pop_lookback, px)
+            if require_snapshot and pop is None:
+                raise ValueError("5m candle snapshot is unavailable or incomplete")
             if pop is False:  # None (no opinion) / True (pop) -> keep blocking
                 return {
                     "pass": True,
@@ -4208,11 +4469,19 @@ def abstention_veto_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResu
     cap = int(cfg.get("max_blocks_per_day", 0) or 0)
     if cap > 0:
         day = time.strftime("%Y-%m-%d", time.gmtime())
-        if _abstention_veto_blocks.get(day, 0) >= cap:
+        blocks = _abstention_veto_blocks
+        if getattr(ctx, "require_config_snapshot", False):
+            # A nested observation must not advance the live flow-cap book.
+            # Keep a decision-local copy for this evaluation instead.
+            blocks = getattr(ctx, "_probe_abstention_blocks", None)
+            if not isinstance(blocks, dict):
+                blocks = dict(_abstention_veto_blocks)
+                ctx._probe_abstention_blocks = blocks
+        if blocks.get(day, 0) >= cap:
             return {"pass": True, "via": "flow-cap",
                     "reason": f"abstention_veto suppressed by flow cap "
                               f"({cap}/day): {reason}"}
-        _abstention_veto_blocks[day] = _abstention_veto_blocks.get(day, 0) + 1
+        blocks[day] = blocks.get(day, 0) + 1
     # `bar_source` rides the result (not just the reason prose) because the
     # accrual is read from gate_results JSON: with a seat-backup the two
     # cohorts are priced by different bars and must stay separable.
@@ -4574,22 +4843,472 @@ def _apply_lane_gate_policy(ctx: GateContext, effective_config: Dict[str, Any],
     return results
 
 
+def _prepare_state_admission_snapshot(
+        ctx: GateContext, config: Dict[str, Any]) -> None:
+    """Stage only the state-clause inputs that its pure evaluation can reach.
+
+    This runs AFTER the actual confidence/cohort decision.  In particular, an
+    inert clause must not turn a missing tape/history/quality snapshot into a
+    probe error, and a LONG must never read short-only quality or history.
+    The resulting analysis is consumed by ``_state_conf_admission``; that
+    function remains the single place that computes the verdict and slot budget.
+    """
+    ctx._state_admission_snapshot_skip = None
+    ctx._state_admission_snapshot_analysis = None
+    profile_snapshot = getattr(ctx, "decision_profile_snapshot", None)
+    if not isinstance(profile_snapshot, dict):
+        return
+    model = str(getattr(ctx, "primary_model", "") or "").strip()
+    if not model:
+        return
+    primary_profile = profile_snapshot.get("primary_profile", {}) or {}
+    clause = primary_profile.get("state_admission")
+    if not isinstance(clause, dict):
+        return
+
+    side = str(getattr(ctx, "trade_side", "") or "").lower()
+    allow_shorts = bool((config.get("runner_entry_gate") or {}).get(
+        "allow_shorts", False))
+    base = {
+        "coin": getattr(ctx, "coin", "") or "",
+        "side": side,
+        "confidence": getattr(ctx, "confidence", 0) or 0,
+        "daily_move_pct": getattr(ctx, "daily_move_pct", None),
+        "daily_mover_fired": bool(getattr(ctx, "daily_mover_fired", False)),
+    }
+
+    def _shadow_for(sub_block=None):
+        sub = sub_block if isinstance(sub_block, dict) else {}
+        return _as_shadow(sub.get("shadow", clause.get("shadow", True)))
+
+    def _pure(analysis: Dict[str, Any], clause_cfg: Dict[str, Any]):
+        try:
+            return state_admission(analysis, clause_cfg, allow_shorts)
+        except (TypeError, ValueError, OverflowError):
+            sub = clause_cfg.get(side) if isinstance(clause_cfg.get(side), dict) else {}
+            return False, "malformed clause values (inert)", _shadow_for(sub)
+
+    def _skip_dry() -> bool:
+        # A sentinel drift lets the pure helper produce its normal labelled
+        # inert/malformed reason without touching the market snapshot.
+        dry = dict(base)
+        dry["btc_drift_24h"] = 0.0
+        admit, why, shadow = _pure(dry, clause)
+        if not admit:
+            ctx._state_admission_snapshot_skip = (why, shadow)
+            return True
+        return False
+
+    sub = clause.get(side) if isinstance(clause.get(side), dict) else None
+    if side not in ("long", "short") or not isinstance(sub, dict):
+        _skip_dry()
+        return
+    if side == "short" and not allow_shorts:
+        _skip_dry()
+        return
+    if side == "long" and base["daily_mover_fired"]:
+        _skip_dry()
+        return
+
+    # Mirror the pure helper's early exits before doing any tape read.  The
+    # sentinel dry run also handles malformed confidence/floor values with the
+    # same no-opinion result as the ordinary path.
+    try:
+        raw_min = sub.get("min_conf", 0.0) or 0.0
+        clause_min = max(0.0, float(raw_min))
+        confidence = float(base["confidence"] or 0)
+    except (TypeError, ValueError, OverflowError):
+        _skip_dry()
+        return
+    if confidence < clause_min:
+        _skip_dry()
+        return
+    required_keys = ("btc24_max_pct",) if side == "long" else (
+        "btc24_min_pct", "btc24_max_pct")
+    for key in required_keys:
+        raw = sub.get(key)
+        if raw is None:
+            _skip_dry()
+            return
+        try:
+            # Keep the pure helper's float semantics for bool/non-finite
+            # values.  Only an actually unparseable bound is an early inert
+            # exit; bool/non-finite values must reach the final pure evaluation.
+            float(raw)
+        except (TypeError, ValueError, OverflowError):
+            _skip_dry()
+            return
+
+    from hermes_trader.agents import market_regime
+    tape = market_regime.btc_tape_activity()
+
+    _sa = dict(base)
+    # Preserve the legacy drift coercion: float() admits NaN/-inf on LONG and
+    # lets the SHORT band comparison produce TAPE-SKIP.  The finite-float
+    # guard is intentionally not applied to this input.
+    try:
+        _sa["btc_drift_24h"] = (
+            float(tape["drift"])
+            if isinstance(tape, dict) and tape.get("drift") is not None else None)
+    except (TypeError, ValueError):
+        _sa["btc_drift_24h"] = None
+    try:
+        # Match the ordinary classic call-site ingestion, which is the path
+        # this nested evaluation replaces.  In particular, bool remains inert;
+        # non-finite and oversized values retain the legacy float behavior.
+        _sa["btc_net_6h"] = (
+            float(tape["net6h"])
+            if isinstance(tape, dict) and tape.get("net6h") is not None
+            and not isinstance(tape.get("net6h"), bool) else None)
+    except (TypeError, ValueError):
+        _sa["btc_net_6h"] = None
+    if side == "long":
+        # LONG has no quality/history consumers in the pure clause.
+        ctx._state_admission_snapshot_analysis = _sa
+        return
+
+    def _variant(*, remove_quality: bool = False,
+                 remove_tape_state: bool = False,
+                 remove_disarm: bool = False) -> Dict[str, Any]:
+        out = dict(clause)
+        sub_out = dict(sub)
+        if remove_quality:
+            sub_out.pop("quality", None)
+        if remove_tape_state:
+            sub_out.pop("tape_state", None)
+        if remove_disarm and isinstance(sub_out.get("tape_state"), dict):
+            tape_cfg = dict(sub_out["tape_state"])
+            tape_cfg.pop("disarm_cf", None)
+            sub_out["tape_state"] = tape_cfg
+        out["short"] = sub_out
+        return out
+
+    if isinstance(sub.get("tape_state"), dict):
+        # Band membership precedes the tape-state stamp/arm in the pure
+        # helper.  Check it without recovery or quality so an out-of-band
+        # refusal cannot cause a history read.
+        band_clause = _variant(remove_quality=True, remove_tape_state=True)
+        band_clause["short"].pop("net6h_recovery_max_pct", None)
+        band_admit, why, shadow = _pure(_sa, band_clause)
+        if not band_admit:
+            ctx._state_admission_snapshot_skip = (why, shadow)
+            return
+
+    tape_cfg = sub.get("tape_state")
+    require_arm = bool(isinstance(tape_cfg, dict)
+                       and tape_cfg.get("require_arm", False))
+    if isinstance(tape_cfg, dict):
+        # The pure helper renders the stamp before evaluating arm/recovery.
+        # Preserve that annotation; only a required arm makes a gap strict.
+        # Log-only gaps use a non-recording optional snapshot reader and retain
+        # the legacy no-history behaviour.
+        from hermes_trader.client.hl_client import (
+            SnapshotOnlyMarketError, _candle_read_only, _snapshot_cached_optional,
+        )
+        try:
+            if require_arm or not _candle_read_only():
+                history = market_regime.btc_tape_history()
+            else:
+                # Keep the public helper's signature and ordinary behavior
+                # unchanged; only the nested annotation read is fail-open.
+                history = _snapshot_cached_optional(
+                    "tape_hist_cache", market_regime._TAPE_HIST_TTL_S,
+                    "BTC tape-history snapshot")
+        except SnapshotOnlyMarketError:
+            if require_arm:
+                raise
+            history = None
+        if require_arm and not history:
+            raise SnapshotOnlyMarketError(
+                "required BTC tape-history snapshot is missing")
+        _sa["btc_history_1h"] = history
+
+    # Evaluate arm and recovery in the pure helper's order, with quality
+    # removed.  A refusal here means no quality input is reachable; retaining
+    # tape_state/disarm_cf also preserves the intended disarm accrual logs.
+    prior_admit, why, shadow = _pure(
+        _sa, _variant(remove_quality=True))
+    if not prior_admit:
+        ctx._state_admission_snapshot_skip = (why, shadow)
+        return
+
+    quality = sub.get("quality")
+    quality_legs = (
+        ("max_expert_spread_pct", "expert", "expert_spread_pct"),
+        ("max_chronos_tail_pct", "chronos", "chronos_tail_pct"),
+        ("max_tirex_median_pct", "tirex", "tirex_median_pct"),
+    )
+    selected_quality = []
+    if isinstance(quality, dict):
+        selected_quality = [leg for leg in quality_legs
+                            if quality.get(leg[0]) is not None]
+
+    if selected_quality:
+        signal_snapshot = getattr(ctx, "decision_signal_snapshot", None)
+        if not isinstance(signal_snapshot, dict):
+            raise ValueError("state-quality requires a decision signal snapshot")
+        out = dict(_sa)
+        out["_decision_signal_snapshot"] = signal_snapshot
+        out["_require_decision_signal_snapshot"] = True
+        for limit_key, signal_key, output_key in selected_quality:
+            try:
+                # Match the pure loop's conversion before requiring this leg's
+                # cache entry.  A malformed limit is inert, not a cold-cache
+                # probe error; bool/infinity/NaN retain legacy float semantics.
+                float(quality[limit_key])
+            except (TypeError, ValueError, OverflowError):
+                ctx._state_admission_snapshot_skip = (
+                    "malformed clause values (inert)", _shadow_for(sub))
+                return
+            if signal_key == "expert":
+                from hermes_trader.agents.expert_select import peek_expert_select
+                getter = lambda c, _side: peek_expert_select(c)
+            elif signal_key == "chronos":
+                from hermes_trader.agents.chronos_signal import get_chronos_signal_sync
+                getter = get_chronos_signal_sync
+            else:
+                from hermes_trader.agents.tirex_signal import get_tirex_signal_sync
+                getter = get_tirex_signal_sync
+            sig, signal_error = _decision_signal_read(
+                signal_snapshot, signal_key, getter, ctx.coin, side,
+                allow_read=False,
+                enabled=_decision_signal_family_enabled(config, signal_key))
+            if signal_error:
+                raise ValueError(signal_error)
+            value = None
+            if sig is not None and getattr(sig, "error", None) is None:
+                if signal_key == "expert":
+                    spread = getattr(sig, "spread_pct", None)
+                    if spread is not None:
+                        value = float(spread)
+                elif signal_key == "chronos":
+                    tail_cfg = config.get("chronos_tail_trigger_gate") or {}
+                    steps = int(tail_cfg.get("window_steps", 6) or 6)
+                    path = getattr(sig, "q90_path_pct", None)
+                    if path and len(path) >= steps:
+                        value = round(max(path[:steps]) * 10) / 10
+                else:
+                    median = getattr(sig, "median_pct", None)
+                    if median is not None:
+                        value = round(float(median) * 10) / 10
+            if value is None:
+                # The pure helper stops at this missing leg; later legs are
+                # unreachable and must not be fanned out eagerly.
+                ctx._state_admission_snapshot_analysis = out
+                return
+            out[output_key] = value
+            try:
+                # Match the pure loop's conversion/comparison before reading
+                # the next leg.  A veto or malformed current leg ends staging.
+                if float(value) > float(quality[limit_key]):
+                    ctx._state_admission_snapshot_analysis = out
+                    return
+            except (TypeError, ValueError, OverflowError):
+                ctx._state_admission_snapshot_analysis = out
+                return
+        _sa = out
+
+    ctx._state_admission_snapshot_analysis = _sa
+
+
+def _preflight_snapshot_market(
+        ctx: GateContext, config: Dict[str, Any]) -> None:
+    """Validate nested market inputs before evaluating any gate.
+
+    The probe scope has already copied the live caches.  These reads therefore
+    only inspect that copy; a miss raises instead of starting a fetch or
+    silently converting missing verdict inputs into a no-opinion pass.
+    """
+    from hermes_trader.client.hl_client import (
+        SnapshotOnlyMarketError, _candle_read_only, fetch_hl_candles,
+    )
+    if not _candle_read_only():
+        raise SnapshotOnlyMarketError(
+            "nested market evaluation requires an active snapshot scope")
+
+    from hermes_trader.agents import hyperfeed, market_regime
+
+    # market_regime_gate always consumes these three reads.  Preflight them
+    # before confidence/liquidity/other gates so a cold cache cannot produce a
+    # partially evaluated but apparently complete verdict.
+    market_regime.detect_regime(ctx.coin)
+    market_regime.regime_divergence(ctx.coin)
+    hyperfeed.market_get_funding_regime()
+
+    # Quiet-tape variants fetch only the variants enabled by the resolved
+    # config.  The conditional coin-tape release remains guarded by the same
+    # snapshot readers if it becomes reachable after a quiet verdict.
+    quiet_cfg = config.get("quiet_tape_gate") or {}
+    if not isinstance(quiet_cfg, dict):
+        raise SnapshotOnlyMarketError("quiet_tape_gate snapshot is invalid")
+    if "btc" in quiet_cfg or "alt" in quiet_cfg:
+        variants = {
+            "btc": quiet_cfg.get("btc") or {},
+            "alt": quiet_cfg.get("alt") or {},
+        }
+    else:
+        variants = {"btc": quiet_cfg, "alt": {}}
+    try:
+        # Match quiet_tape_gate's normalization exactly.  A malformed
+        # non-iterable blocklist is an empty blocklist there, not a preflight
+        # error.
+        blocklist = tuple(_cfg(config, "coin_blocklist", []) or ())
+    except Exception:
+        blocklist = ()
+    for name, variant in variants.items():
+        if not isinstance(variant, dict):
+            raise SnapshotOnlyMarketError(
+                f"quiet_tape_{name} snapshot is invalid")
+        if not bool(variant.get("enabled", False)):
+            continue
+        if name == "btc":
+            market_regime.btc_tape_activity()
+        elif name == "alt":
+            market_regime.alt_basket_tape_activity(blocklist=blocklist)
+
+    # Mild-tape veto has an explicit armed side and requires both tape keys.
+    mild_cfg = config.get("mild_tape_long_veto_gate") or {}
+    if isinstance(mild_cfg, dict) and str(
+            mild_cfg.get("mode", "off")).strip().lower() in ("shadow", "live"):
+        if (str(ctx.trade_side).lower() == "long"
+                and mild_cfg.get("btc24_min_pct") is not None
+                and mild_cfg.get("btc24_max_pct") is not None):
+            try:
+                # The gate parses both thresholds before its tape read and is
+                # inert on malformed values.
+                float(mild_cfg.get("btc24_min_pct"))
+                float(mild_cfg.get("btc24_max_pct"))
+            except (TypeError, ValueError, OverflowError):
+                pass
+            else:
+                market_regime.btc_tape_activity()
+
+    # Band candles are required only when both the gate and its trigger are
+    # enabled.  An absent band_snapback key is deliberately not an error: it is
+    # the legacy disabled/no-opinion configuration.
+    band_cfg = config.get("band_counter_breach_gate") or {}
+    if not isinstance(band_cfg, dict):
+        raise SnapshotOnlyMarketError("band gate snapshot is invalid")
+    if bool(band_cfg.get("enabled", False)):
+        resolved = _resolve_band_params(ctx, band_cfg, config, True)
+        if resolved is not None:
+            bs, interval, span, drift_ref, umbrella_shadow = resolved
+            candles = fetch_hl_candles(
+                ctx.coin, interval=interval, count=span + drift_ref + 4)
+            release = band_cfg.get("drift_confirmed_release") or {}
+            if not isinstance(release, dict):
+                raise SnapshotOnlyMarketError(
+                    "drift-confirmed release snapshot is invalid")
+            if (bool(release.get("enabled", False))
+                    and not (bool(band_cfg.get("shadow_mode", True))
+                             or umbrella_shadow)):
+                # Compute the pure band shape first.  A configured release is
+                # not a required 5m read when the drift/breach branch cannot
+                # reach _fresh_5m_extreme.
+                from hermes_trader.indicators.triggers import band_state
+                try:
+                    st = band_state(
+                        candles, band_span=span,
+                        max_drift_pct=float(bs.get("max_drift_pct", 1.5)),
+                        ma_type=str(bs.get("ma_type", "ema")),
+                        drift_ref=drift_ref,
+                    )
+                except Exception as exc:
+                    raise SnapshotOnlyMarketError(
+                        f"band state snapshot unavailable: {exc}") from exc
+                if st is None:
+                    raise SnapshotOnlyMarketError(
+                        "band state snapshot is unavailable")
+                try:
+                    min_drift = float(release.get("min_drift_pct", 2.5))
+                except (TypeError, ValueError):
+                    min_drift = 2.5
+                min_breach = float(band_cfg.get("min_breach_pct", 1.0) or 1.0)
+                direction_match = (
+                    (st.get("direction") == "DOWN" and ctx.trade_side == "long")
+                    or (st.get("direction") == "UP" and ctx.trade_side == "short"))
+                if (st.get("trending") and direction_match
+                        and st.get("breach_opposite_pct") is not None
+                        and float(st["breach_opposite_pct"]) >= min_breach
+                        and float(st.get("drift_pct", 0.0)) >= min_drift):
+                    try:
+                        lookback = int(release.get("pop_lookback_5m", 48))
+                    except (TypeError, ValueError):
+                        lookback = 48
+                    fetch_hl_candles(
+                        ctx.coin, interval="5m", count=lookback + 2)
+
+    # Tape-age has a decision-local handoff rather than a fresh reader.  If an
+    # armed SHORT gate needs an opinion, an unread or cached gap is incomplete.
+    tape_cfg = config.get("tape_age_gate")
+    if (isinstance(tape_cfg, dict)
+            and str(ctx.trade_side).lower() == "short"
+            and str(tape_cfg.get("mode", "off")).strip().lower()
+            in ("shadow", "live")):
+        raw = tape_cfg.get("min_tape_age_h")
+        mode = str(tape_cfg.get("mode", "off")).strip().lower()
+        needs_age = mode == "live" and raw is not None
+        if mode == "shadow" and raw is not None:
+            try:
+                value = float(raw)
+                needs_age = (
+                    not isinstance(raw, bool) and math.isfinite(value)
+                    and 0 < value <= TAPE_AGE_MAX_H)
+            except (TypeError, ValueError, OverflowError):
+                needs_age = False
+        if needs_age:
+            age = getattr(ctx, "tape_age_h", None)
+            try:
+                valid_age = (
+                    bool(getattr(ctx, "tape_age_h_loaded", False))
+                    and not isinstance(age, bool)
+                    and age is not None and math.isfinite(float(age)))
+            except (TypeError, ValueError, OverflowError):
+                valid_age = False
+            if not valid_age:
+                raise SnapshotOnlyMarketError(
+                    "tape-age snapshot is missing or stale")
+
 def eval_all_gates(
     ctx: GateContext,
     config: Optional[Dict[str, Any]] = None,
     last_trade_time: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Evaluate all risk gates and collect results."""
-    from hermes_trader.agents.config import get_config
-    runtime_config = get_config()
-    effective_config = config or runtime_config
-    # Per-seat gate bars (t_623a4dcf): the ANSWERING seat's profile may
-    # override conf bars via its gate_bars block (hot, fail-open; the config
-    # block stays the fallback for unprofiled seats — byte-identical when no
-    # profile matches). The reason strings below interpolate the merged
-    # value, so block/SHADOW lines date the EFFECTIVE bar.
-    effective_config = apply_seat_gate_bars(
-        effective_config, str(getattr(ctx, "primary_model", "") or ""))
+    require_snapshot = bool(getattr(ctx, "require_config_snapshot", False))
+    profile_snapshot = (getattr(ctx, "decision_profile_snapshot", None)
+                        if require_snapshot else None)
+    if require_snapshot:
+        profile_error = _validate_decision_profile_snapshot(profile_snapshot)
+        if profile_error:
+            raise ValueError(profile_error)
+        if not isinstance(config, dict):
+            raise ValueError("nested gate evaluation requires a config snapshot")
+        if not isinstance(getattr(ctx, "decision_signal_snapshot", None), dict):
+            raise ValueError("nested gate evaluation requires a decision signal snapshot")
+        _preflight_snapshot_market(ctx, profile_snapshot["config"])
+        # Only the explicit nested decision context may use the resolved
+        # profile/config snapshot.  Ordinary callers, including config={}, keep
+        # the legacy runtime-config fallback and hot profile resolution.
+        effective_config = profile_snapshot["config"]
+        min_conf = profile_snapshot.get("confidence_floor")
+        if min_conf is None:
+            raise ValueError("resolved snapshot has no confidence floor")
+        _floor_src = profile_snapshot.get("confidence_floor_source", "snapshot")
+        try:
+            min_conf = float(min_conf)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("resolved snapshot has an invalid confidence floor") from exc
+    else:
+        from hermes_trader.agents.config import get_config
+        runtime_config = get_config()
+        effective_config = config or runtime_config
+        effective_config = apply_seat_gate_bars(
+            effective_config, str(getattr(ctx, "primary_model", "") or ""))
+        min_conf, _floor_src = effective_conf_floor(
+            effective_config, ctx.trade_side,
+            str(getattr(ctx, "primary_model", "") or ""),
+            general_key="min_ai_confidence", default_general=0.8)
     # PER-EVAL clause identity (independent audit of t_fb899217, probe P9):
     # `_state_conf_admission` stamps `ctx.clause_tag` when it admits, and
     # `lane_short_floor` / `_apply_lane_gate_policy` read it later in THIS call.
@@ -4607,9 +5326,6 @@ def eval_all_gates(
     # LONG-side 0.70-0.80 leak; applying it to aligned shorts made us sit out
     # selloffs (e.g. SOL SHORT 0.72 / -6.3% / $399M blocked). Demand full
     # conviction only to fight the trend (neutral/counter-trend keep the default).
-    min_conf, _floor_src = effective_conf_floor(
-        effective_config, ctx.trade_side, str(getattr(ctx, "primary_model", "") or ""),
-        general_key="min_ai_confidence", default_general=0.8)
     aligned_min_conf = effective_config.get("aligned_min_conf")
     if aligned_min_conf is not None:
         try:
@@ -4620,6 +5336,9 @@ def eval_all_gates(
             if _aligned:
                 min_conf = min(min_conf, float(aligned_min_conf))
         except Exception:
+            from hermes_trader.client.hl_client import _candle_read_only
+            if _candle_read_only():
+                raise
             pass
     results["confidence"] = _cohort_conf_admission(
         ctx, effective_config, confidence_gate(ctx, min_conf), min_conf)
@@ -4635,11 +5354,18 @@ def eval_all_gates(
     _kill_thr = effective_daily_kill_usd(effective_config, ctx.equity)
     _halt_min = 0.0
     if _kill_thr > 0:
-        try:
-            from hermes_trader.agents import memory as _mem
-            _halt_min = _mem.memory.daily_halt_remaining_min()
-        except Exception:
-            pass
+        # A read-only probe can attach a detached halt snapshot to its context.
+        # Normal GateContext instances do not have this attribute and retain the
+        # existing singleton read byte-for-byte.
+        _halt_override = getattr(ctx, "daily_halt_remaining_min", None)
+        if require_snapshot and _halt_override is not None:
+            _halt_min = float(_halt_override)
+        else:
+            try:
+                from hermes_trader.agents import memory as _mem
+                _halt_min = _mem.memory.daily_halt_remaining_min()
+            except Exception:
+                pass
     results["daily_loss"] = daily_loss_kill_switch(ctx, _kill_thr, _halt_min)
     results["daily_giveback"] = daily_giveback_gate(
         ctx,
@@ -4805,7 +5531,11 @@ def eval_all_gates(
     # accrued cohorts are separable by which bar priced them.
     av_cfg = dict(effective_config.get("abstention_veto_gate") or {})
     if ctx.duelist_model:
-        dl_bars = (read_model_profile_for_model(str(ctx.duelist_model)) or {}).get("gate_bars")
+        if require_snapshot:
+            dl_profile = profile_snapshot["duelist_profile"]
+        else:
+            dl_profile = read_model_profile_for_model(str(ctx.duelist_model)) or {}
+        dl_bars = dl_profile.get("gate_bars")
         if isinstance(dl_bars, dict) and isinstance(dl_bars.get("abstention_veto_gate"), dict):
             seat_bars = dl_bars["abstention_veto_gate"]
             if "max_confidence" in seat_bars:
@@ -4859,10 +5589,24 @@ def eval_all_gates(
     # BEFORE the blocked/block_reasons aggregation below.
     results = _apply_lane_gate_policy(ctx, effective_config, results)
 
-    # Log-only rescue probes run AFTER the complete gate stack and lane policy:
-    # a marker is valid only when market_regime is the sole remaining blocker.
-    # The helper is fail-open and only adds telemetry; it never changes pass,
-    # blocked, block_reasons, or the live counter-regime floor.
+    # The nested probe deliberately skips the outer runner gate.  A cohort or
+    # confidence admission must not resurrect a SHORT rejected by the runner's
+    # side kill-switch.  Represent that kill-switch as a real result so the
+    # executor's complete-map/verdict validation remains internally consistent.
+    if require_snapshot and str(ctx.trade_side).lower() == "short":
+        runner_cfg = effective_config.get("runner_entry_gate") or {}
+        if not isinstance(runner_cfg, dict):
+            raise ValueError("nested runner gate config snapshot is invalid")
+        if not bool(runner_cfg.get("allow_shorts", False)):
+            results["runner_entry_gate"] = {
+                "pass": False, "reason": "runner_gate_blocked (shorts disabled)",
+            }
+
+    # Log-only rescue probes run AFTER the complete gate stack, lane policy,
+    # and nested side kill-switch: a marker is valid only when market_regime is
+    # the sole remaining blocker.  The helper is fail-open and only adds
+    # telemetry; it never changes pass, blocked, block_reasons, or the live
+    # counter-regime floor.
     _attach_counter_regime_shadow_admission(ctx, effective_config, results)
 
     block_reasons = []
@@ -5218,6 +5962,9 @@ def aligned_short_lane_emit(
         from hermes_trader.agents.market_regime import btc_tape_activity
         tape = btc_tape_activity()
     except Exception:
+        from hermes_trader.client.hl_client import _candle_read_only
+        if _candle_read_only():
+            raise
         tape = None
     tape_s = (f"vol{tape['vol']:+.2f}%/drift{tape['drift']:+.2f}%"
               if tape else "n/a")
@@ -5505,6 +6252,9 @@ def aligned_short_lane_live_admit(
         from hermes_trader.agents.market_regime import btc_tape_activity
         tape = btc_tape_activity()
     except Exception:
+        from hermes_trader.client.hl_client import _candle_read_only
+        if _candle_read_only():
+            raise
         tape = None
     arm_st = tape_eval(tape, arm_cfg)
     drift = arm_st["drift"]
@@ -5619,6 +6369,9 @@ def aligned_short_lane_live_admit(
             from hermes_trader.agents.market_regime import btc_tape_history
             stamp = tape_state_stamp(btc_tape_history(), live["tape_state"])
         except Exception:
+            from hermes_trader.client.hl_client import _candle_read_only
+            if _candle_read_only():
+                raise
             stamp = "no-history"
     _stamp_txt = f" tape_state={stamp}" if stamp else ""
 

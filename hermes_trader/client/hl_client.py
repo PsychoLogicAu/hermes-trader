@@ -24,6 +24,9 @@ import os
 import re
 import threading
 import time
+import copy
+import functools
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import requests
@@ -37,6 +40,437 @@ if TYPE_CHECKING:
     from hermes_trader.client.ws_client import HyperliquidWebSocket
 
 logger = logging.getLogger(__name__)
+
+_READ_ONLY_CANDLE_LOCAL = threading.local()
+
+# Thread-local state alone does not protect a decision from an already-running
+# signal worker.  These process-wide depths make every scope a shared barrier;
+# worker threads may inspect the flag but cannot inherit a private snapshot.
+_DECISION_SCOPE_LOCK = threading.Lock()
+_DECISION_READ_ONLY_DEPTH = 0
+_DECISION_SNAPSHOT_DEPTH = 0
+_DECISION_ACCOUNT_DEPTH = 0
+# Side effects already in flight when a scope is requested make that scope
+# fail closed.  Registering under the same lock closes the check/enter race;
+# waiting for an in-flight request could otherwise deadlock a probe and worker.
+_DECISION_INFLIGHT_HTTP = 0
+_DECISION_INFLIGHT_MEMORY = 0
+
+
+def _change_decision_scope_depth(kind: str, delta: int) -> None:
+    global _DECISION_READ_ONLY_DEPTH, _DECISION_SNAPSHOT_DEPTH, _DECISION_ACCOUNT_DEPTH
+    with _DECISION_SCOPE_LOCK:
+        if kind not in ("read_only", "snapshot", "account"):
+            raise ValueError(f"unknown decision scope: {kind}")
+        current = {
+            "read_only": _DECISION_READ_ONLY_DEPTH,
+            "snapshot": _DECISION_SNAPSHOT_DEPTH,
+            "account": _DECISION_ACCOUNT_DEPTH,
+        }[kind]
+        if delta > 0 and current:
+            raise SnapshotOnlyMarketError(
+                f"another thread already owns the {kind} decision barrier")
+        if delta < 0 and current + delta < 0:
+            raise RuntimeError(f"unbalanced {kind} decision scope exit")
+        if delta > 0:
+            if kind in ("read_only", "snapshot") and (
+                    _DECISION_INFLIGHT_HTTP or _DECISION_INFLIGHT_MEMORY):
+                raise SnapshotOnlyMarketError(
+                    f"cannot enter {kind} decision scope while a live side effect is in flight")
+            if kind == "account" and _DECISION_INFLIGHT_MEMORY:
+                raise SnapshotOnlyMarketError(
+                    "cannot enter account capture while a memory write is in flight")
+        if kind == "read_only":
+            _DECISION_READ_ONLY_DEPTH += delta
+        elif kind == "snapshot":
+            _DECISION_SNAPSHOT_DEPTH += delta
+        else:
+            _DECISION_ACCOUNT_DEPTH += delta
+
+
+def _decision_scope_global_active(kind: str) -> bool:
+    with _DECISION_SCOPE_LOCK:
+        if kind == "read_only":
+            return _DECISION_READ_ONLY_DEPTH > 0
+        if kind == "snapshot":
+            return _DECISION_SNAPSHOT_DEPTH > 0
+        if kind == "account":
+            return _DECISION_ACCOUNT_DEPTH > 0
+    return False
+
+
+def _decision_side_effect_active_unlocked(kind: str) -> bool:
+    """Check scope state while ``_DECISION_SCOPE_LOCK`` is held."""
+    local = _READ_ONLY_CANDLE_LOCAL
+    read_only = bool(
+        getattr(local, "value", False) or _DECISION_READ_ONLY_DEPTH > 0)
+    snapshot = bool(
+        getattr(local, "snapshot_capture", False) or _DECISION_SNAPSHOT_DEPTH > 0)
+    account = bool(
+        getattr(local, "account_capture", False) or _DECISION_ACCOUNT_DEPTH > 0)
+    if kind == "http":
+        return read_only or snapshot
+    if kind == "memory":
+        return read_only or snapshot or account
+    raise ValueError(f"unknown decision side effect: {kind}")
+
+
+def _begin_decision_side_effect(kind: str) -> None:
+    """Atomically reject or register one live HTTP/memory operation."""
+    global _DECISION_INFLIGHT_HTTP, _DECISION_INFLIGHT_MEMORY
+    with _DECISION_SCOPE_LOCK:
+        if _decision_side_effect_active_unlocked(kind):
+            raise SnapshotOnlyMarketError(
+                f"live {kind} side effect is forbidden in a decision scope")
+        if kind == "http":
+            _DECISION_INFLIGHT_HTTP += 1
+        elif kind == "memory":
+            _DECISION_INFLIGHT_MEMORY += 1
+        else:
+            raise ValueError(f"unknown decision side effect: {kind}")
+
+
+def _end_decision_side_effect(kind: str) -> None:
+    global _DECISION_INFLIGHT_HTTP, _DECISION_INFLIGHT_MEMORY
+    with _DECISION_SCOPE_LOCK:
+        if kind == "http":
+            if _DECISION_INFLIGHT_HTTP <= 0:
+                raise RuntimeError("unbalanced decision HTTP side-effect exit")
+            _DECISION_INFLIGHT_HTTP -= 1
+        elif kind == "memory":
+            if _DECISION_INFLIGHT_MEMORY <= 0:
+                raise RuntimeError("unbalanced decision memory side-effect exit")
+            _DECISION_INFLIGHT_MEMORY -= 1
+        else:
+            raise ValueError(f"unknown decision side effect: {kind}")
+
+
+def _decision_side_effect_operation(kind: str):
+    """Decorate a live operation with the process-wide side-effect barrier."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            _begin_decision_side_effect(kind)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _end_decision_side_effect(kind)
+        return wrapped
+    return decorate
+
+
+class SnapshotOnlyMarketError(RuntimeError):
+    """A nested decision requested a market value outside its snapshot."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        local = globals().get("_READ_ONLY_CANDLE_LOCAL")
+        errors = getattr(local, "errors", None)
+        if isinstance(errors, list):
+            errors.append(str(self))
+
+
+@contextmanager
+def _read_only_candle_scope(*, decision_market=None, ledger_open=None,
+                            account_state=None, snapshot=None):
+    """Capture one decision-local market snapshot and forbid fresh reads.
+
+    The snapshot includes the rolling candle windows and the market-regime,
+    tape and funding caches.  The snapshot itself is thread-local and is never
+    inherited by signal workers.  A process-wide depth barrier makes existing
+    workers fail closed when they reach live fetch/write paths; signal workers
+    are also deferred until after the authoritative runner decision.
+    Ordinary callers never enter this scope and retain the legacy fetch/cache
+    behavior.
+    """
+    previous = getattr(_READ_ONLY_CANDLE_LOCAL, "value", False)
+    previous_snapshot = getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot", None)
+    previous_errors = getattr(_READ_ONLY_CANDLE_LOCAL, "errors", None)
+    entered_global = False
+    try:
+        if not previous:
+            if _decision_scope_global_active("read_only"):
+                raise SnapshotOnlyMarketError(
+                    "another thread already owns the decision read-only barrier")
+            _change_decision_scope_depth("read_only", 1)
+            entered_global = True
+            if isinstance(snapshot, dict):
+                # The outer decision captured this before the runner.  Reuse that
+                # exact decision-local view instead of copying live caches again.
+                _READ_ONLY_CANDLE_LOCAL.snapshot = copy.deepcopy(snapshot)
+            else:
+                with _decision_snapshot_capture_scope():
+                    _READ_ONLY_CANDLE_LOCAL.snapshot = _capture_market_snapshot(
+                        decision_market=decision_market, ledger_open=ledger_open,
+                        account_state=account_state)
+            _READ_ONLY_CANDLE_LOCAL.errors = []
+        _READ_ONLY_CANDLE_LOCAL.value = True
+        yield
+    finally:
+        _READ_ONLY_CANDLE_LOCAL.value = previous
+        _READ_ONLY_CANDLE_LOCAL.snapshot = (
+            previous_snapshot if previous else None)
+        _READ_ONLY_CANDLE_LOCAL.errors = previous_errors if previous else None
+        if entered_global:
+            _change_decision_scope_depth("read_only", -1)
+
+
+def _candle_read_only() -> bool:
+    return bool(
+        getattr(_READ_ONLY_CANDLE_LOCAL, "value", False)
+        or _decision_scope_global_active("read_only"))
+
+
+@contextmanager
+def _decision_account_capture_scope():
+    """Allow one pre-scope account handoff without universe cache writes.
+
+    Account clearinghouse reads are captured before the market snapshot scope,
+    but HIP-3 metadata must come from the existing persistent cache.  A missing
+    or stale dex list is an honest probe error, never a fresh fetch/write.
+    """
+    previous = getattr(_READ_ONLY_CANDLE_LOCAL, "account_capture", False)
+    entered_global = False
+    try:
+        if not previous:
+            if _decision_scope_global_active("account"):
+                raise SnapshotOnlyMarketError(
+                    "another thread already owns the account capture barrier")
+            _change_decision_scope_depth("account", 1)
+            entered_global = True
+        _READ_ONLY_CANDLE_LOCAL.account_capture = True
+        yield
+    finally:
+        _READ_ONLY_CANDLE_LOCAL.account_capture = previous
+        if entered_global:
+            _change_decision_scope_depth("account", -1)
+
+
+def _decision_account_capture_active() -> bool:
+    return bool(
+        getattr(_READ_ONLY_CANDLE_LOCAL, "account_capture", False)
+        or _decision_scope_global_active("account"))
+
+
+@contextmanager
+def _decision_snapshot_capture_scope():
+    """Suppress universe initialization writes while copying decision caches."""
+    previous = getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot_capture", False)
+    entered_global = False
+    try:
+        if not previous:
+            if _decision_scope_global_active("snapshot"):
+                raise SnapshotOnlyMarketError(
+                    "another thread already owns the snapshot capture barrier")
+            _change_decision_scope_depth("snapshot", 1)
+            entered_global = True
+        _READ_ONLY_CANDLE_LOCAL.snapshot_capture = True
+        yield
+    finally:
+        _READ_ONLY_CANDLE_LOCAL.snapshot_capture = previous
+        if entered_global:
+            _change_decision_scope_depth("snapshot", -1)
+
+
+def _decision_snapshot_capture_active() -> bool:
+    return bool(
+        getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot_capture", False)
+        or _decision_scope_global_active("snapshot"))
+
+
+def _snapshot_error() -> Optional[str]:
+    """Return any snapshot violation swallowed by a legacy fail-open reader."""
+    errors = getattr(_READ_ONLY_CANDLE_LOCAL, "errors", None) or []
+    return "; ".join(str(item) for item in errors) if errors else None
+
+
+def _capture_market_snapshot(*, decision_market=None, ledger_open=None,
+                             account_state=None) -> Dict[str, Any]:
+    """Copy existing caches without fetching or writing anything.
+
+    Imports are local to avoid a module-import cycle.  The values are copied so
+    a concurrent live reader cannot change the decision's inputs mid-probe.
+    """
+    from hermes_trader.agents import hyperfeed, market_regime
+
+    with _CANDLE_WINDOWS_LOCK:
+        windows = copy.deepcopy(_CANDLE_WINDOWS)
+    if ledger_open is None:
+        try:
+            from hermes_trader import ledger
+            state_admission_open = ledger.count_open_with_lane("state_admission")
+            if state_admission_open < 0:
+                raise ValueError("ledger occupancy is unreadable")
+            ledger_snapshot = {"state_admission": state_admission_open}
+        except Exception as exc:
+            ledger_snapshot = {
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+    else:
+        # The outer runner and the nested gate share this map.  In particular,
+        # an empty map is intentional: a nested lane read must not silently
+        # fall back to a second live ledger read.
+        ledger_snapshot = copy.deepcopy(ledger_open)
+    return {
+        "captured_at": time.time(),
+        "candle_windows": windows,
+        "decision_market": copy.deepcopy(decision_market or {}),
+        "account_state": copy.deepcopy(account_state),
+        "regime_cache": copy.deepcopy(market_regime._regime_cache),
+        "own_trend_shadow_cache": copy.deepcopy(
+            market_regime._own_trend_shadow_cache),
+        "tape_cache": copy.deepcopy(market_regime._tape_cache),
+        "alt_basket_cache": copy.deepcopy(market_regime._alt_basket_cache),
+        "alt_basket_regime_cache": copy.deepcopy(
+            market_regime._alt_basket_regime_cache),
+        "tape_hist_cache": copy.deepcopy(market_regime._tape_hist_cache),
+        "coin_tape_cache": copy.deepcopy(market_regime._coin_tape_cache),
+        "crypto_tickers_cache": copy.deepcopy(
+            market_regime._crypto_tickers_cache),
+        "funding_regime_cache": copy.deepcopy(hyperfeed._funding_regime_cache),
+        "alt_basket_cache_provenance": copy.deepcopy(
+            getattr(market_regime, "_alt_basket_cache_provenance", None)),
+        "ledger_open_with_lane": ledger_snapshot,
+    }
+
+
+_OCCUPANCY_MISSING = object()
+
+
+@contextmanager
+def _decision_occupancy_scope(initial: Optional[Dict[str, Any]] = None):
+    """Share one pre-decision lane map with the outer runner and nested gate.
+
+    With an initial map the scope is frozen: later runner-side records cannot
+    rewrite decision-time occupancy.  Without one, retain the legacy recording
+    scope used by ordinary callers.
+    """
+    previous = getattr(_READ_ONLY_CANDLE_LOCAL, "occupancy", None)
+    previous_frozen = getattr(_READ_ONLY_CANDLE_LOCAL, "occupancy_frozen", False)
+    frozen = isinstance(initial, dict)
+    values = copy.deepcopy(initial) if frozen else {}
+    _READ_ONLY_CANDLE_LOCAL.occupancy = values
+    _READ_ONLY_CANDLE_LOCAL.occupancy_frozen = frozen
+    try:
+        yield values
+    finally:
+        _READ_ONLY_CANDLE_LOCAL.occupancy = previous
+        _READ_ONLY_CANDLE_LOCAL.occupancy_frozen = previous_frozen
+
+
+def _decision_occupancy_value(tag: str) -> Any:
+    values = getattr(_READ_ONLY_CANDLE_LOCAL, "occupancy", None)
+    if not isinstance(values, dict):
+        return _OCCUPANCY_MISSING
+    return values.get(tag, _OCCUPANCY_MISSING)
+
+
+def _record_decision_occupancy(tag: str, value: Any) -> None:
+    values = getattr(_READ_ONLY_CANDLE_LOCAL, "occupancy", None)
+    if (isinstance(values, dict)
+            and not getattr(_READ_ONLY_CANDLE_LOCAL, "occupancy_frozen", False)):
+        values[tag] = value
+
+
+def _snapshot_cache_value(name: str) -> Any:
+    """Return one captured cache value, or fail closed outside a snapshot."""
+    snapshot = getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot", None)
+    if (not _candle_read_only() or not isinstance(snapshot, dict)
+            or name not in snapshot):
+        raise SnapshotOnlyMarketError(f"{name} snapshot is not active")
+    return snapshot[name]
+
+
+def _snapshot_cached(
+        name: str, ttl: float, label: str, key: Optional[str] = None) -> Any:
+    """Read a fresh cached pair from the decision snapshot only.
+
+    Values are captured once for the decision, while freshness is revalidated
+    at each nested read.  A value that becomes stale during the probe is an
+    explicit error rather than a reason to fetch or write a cache.
+    """
+    snapshot = getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot", None)
+    raw = _snapshot_cache_value(name)
+    if key is not None:
+        if not isinstance(raw, dict):
+            raise SnapshotOnlyMarketError(f"{label} snapshot is not an object")
+        raw = raw.get(key)
+    if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+        raise SnapshotOnlyMarketError(f"{label} snapshot is missing")
+    value, fetched_at = raw
+    try:
+        age = time.time() - float(fetched_at)
+        ttl_value = float(ttl)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise SnapshotOnlyMarketError(f"{label} snapshot timestamp is invalid") from exc
+    if (value is None or not math.isfinite(age) or age < 0
+            or not math.isfinite(ttl_value) or ttl_value <= 0
+            or age >= ttl_value):
+        raise SnapshotOnlyMarketError(f"{label} snapshot is missing or stale")
+    return value
+
+
+def _snapshot_cached_optional(
+        name: str, ttl: float, label: str, key: Optional[str] = None) -> Any:
+    """Return a fresh cached value or None without recording a snapshot error.
+
+    This is for annotation-only inputs whose legacy contract is fail-open.  It
+    deliberately does not call ``SnapshotOnlyMarketError``: a missing optional
+    annotation must not turn an otherwise complete nested verdict into an
+    observational error.
+    """
+    snapshot = getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot", None)
+    if (not _candle_read_only() or not isinstance(snapshot, dict)
+            or name not in snapshot):
+        return None
+    raw = snapshot[name]
+    if key is not None:
+        if not isinstance(raw, dict):
+            return None
+        raw = raw.get(key)
+    if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+        return None
+    value, fetched_at = raw
+    try:
+        age = time.time() - float(fetched_at)
+        ttl_value = float(ttl)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (value is None or not math.isfinite(age) or age < 0
+            or not math.isfinite(ttl_value) or ttl_value <= 0
+            or age >= ttl_value):
+        return None
+    return value
+
+
+def _snapshot_candles(coin: str, interval: str, count: int) -> List[Candle]:
+    """Return fresh cached bars, never issuing candleSnapshot HTTP."""
+    windows = _snapshot_cache_value("candle_windows")
+    if not isinstance(windows, dict):
+        raise SnapshotOnlyMarketError("candle window snapshot is not an object")
+    hit = windows.get(f"{coin}|{interval}")
+    if not isinstance(hit, (tuple, list)) or len(hit) != 2:
+        raise SnapshotOnlyMarketError(
+            f"candle snapshot {coin}|{interval} is missing")
+    # Candle windows use (fetched_at, bars), unlike the regime/tape caches,
+    # which use (value, fetched_at).
+    fetched_at, bars = hit
+    snapshot = getattr(_READ_ONLY_CANDLE_LOCAL, "snapshot", {})
+    try:
+        age = time.time() - float(fetched_at)
+        ttl = float(_window_ttl(interval))
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise SnapshotOnlyMarketError(
+            f"candle snapshot {coin}|{interval} timestamp is invalid") from exc
+    if (not isinstance(bars, (list, tuple)) or not bars
+            or not math.isfinite(age) or age < 0
+            or not math.isfinite(ttl) or ttl <= 0 or age >= ttl):
+        raise SnapshotOnlyMarketError(
+            f"candle snapshot {coin}|{interval} is missing or stale")
+    if not isinstance(bars, (list, tuple)) or not bars or len(bars) < count:
+        raise SnapshotOnlyMarketError(
+            f"candle snapshot {coin}|{interval} is incomplete")
+    return list(bars[-count:])
 
 HL_API = "https://api.hyperliquid.xyz"
 _MS_PER_CANDLE: Dict[str, int] = {
@@ -55,8 +489,12 @@ _info_instance: "Info | None" = None
 _info_lock = threading.Lock()
 
 
+@_decision_side_effect_operation("http")
 def _fetch_meta_sync() -> tuple:
     """Fetch meta and spot_meta via HTTP (fast, no WS needed)."""
+    if (_candle_read_only() or _decision_snapshot_capture_active()
+            or _decision_account_capture_active()):
+        raise SnapshotOnlyMarketError("live metadata fetch is forbidden in a decision snapshot scope")
     try:
         perp = requests.post(f"{HL_API}/info", json={"type": "meta"}, timeout=10)
         perp.raise_for_status()
@@ -159,6 +597,7 @@ class RateBudgetExhausted(Exception):
     """Local bucket refusal, distinct from an HTTP upstream failure."""
 
 
+@_decision_side_effect_operation("http")
 def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
                budget_wait: float | None = None,
                retry_transport: bool = True,
@@ -176,6 +615,8 @@ def _http_post(path: str, payload: Dict[str, Any], timeout: int = 5,
     /info calls route through marketd — the fleet's single HL relationship.
     Default (direct) leaves this function byte-identical to its pre-seam form.
     """
+    if _candle_read_only() or _decision_snapshot_capture_active():
+        raise SnapshotOnlyMarketError("live HTTP is forbidden in a decision snapshot scope")
     if path == "/info" and _hl_source() == "proxy":
         handled, result = _proxy_info_post(payload)
         if handled:
@@ -310,6 +751,9 @@ def _direct_series(coin: str, interval: str,
     direct private callers, but every ``fetch_confirmed_series`` path passes
     count.
     """
+    if _candle_read_only():
+        raise SnapshotOnlyMarketError(
+            f"confirmed-series snapshot {coin}|{interval} is unavailable")
     try:
         if count is None:
             return candlestore.series(coin, interval) or []
@@ -326,6 +770,7 @@ def _direct_series(coin: str, interval: str,
         return []
 
 
+@_decision_side_effect_operation("http")
 def fetch_confirmed_series(coin: str, interval: str,
                            count: int = 160) -> List[Dict[str, Any]]:
     """Confirmed 1h/other series for annotation consumers — marketd-first.
@@ -345,6 +790,9 @@ def fetch_confirmed_series(coin: str, interval: str,
     The forming candle is dropped on both paths (the store never holds it).
     Returns ascending dicts ``{t,o,h,l,c,v}``.
     """
+    if _candle_read_only():
+        raise SnapshotOnlyMarketError(
+            f"confirmed-series snapshot {coin}|{interval} is unavailable")
     if count is not None:
         try:
             if int(count) <= 0:
@@ -404,6 +852,7 @@ def fetch_confirmed_series(coin: str, interval: str,
         return _direct_series(coin, interval, count)
 
 
+@_decision_side_effect_operation("http")
 def _proxy_info_post(payload: Dict[str, Any]) -> tuple:
     """Returns (handled, result). handled=False => caller falls back direct."""
     url = (os.environ.get("HERMES_MARKETD_URL") or "").rstrip("/")
@@ -514,6 +963,12 @@ def fetch_hl_candles(
     """
     window_key = f"{coin}|{interval}"
     ttl = _window_ttl(interval)
+    if _decision_snapshot_capture_active():
+        raise SnapshotOnlyMarketError("live candle fetch is forbidden in a decision snapshot scope")
+    if _candle_read_only():
+        # A nested runner-rejected accrual may consume only the decision-time
+        # snapshot.  In particular, `fresh=True` must not bypass that boundary.
+        return _snapshot_candles(coin, interval, count)
     fetch_count = count
 
     if ttl > 0:
@@ -578,7 +1033,7 @@ def fetch_hl_candles(
         )
         for c in raw
     ]
-    if ttl > 0 and candles:
+    if ttl > 0 and candles and not _candle_read_only():
         # Write-back UPGRADES the window only: replace when there is no entry,
         # the entry is stale, or the new series is at least as long. A fresh
         # short fetch (fast-exit's 1m×3) must never shrink a still-fresh longer
@@ -588,6 +1043,8 @@ def fetch_hl_candles(
         # isn't cached long.
         now = time.time()
         stored = candles[-_MAX_STORED_BARS:]
+        if _candle_read_only() or _decision_snapshot_capture_active():
+            raise SnapshotOnlyMarketError("candle window write is forbidden in a decision snapshot scope")
         with _CANDLE_WINDOWS_LOCK:
             prev = _CANDLE_WINDOWS.get(window_key)
             if (prev is None
@@ -598,7 +1055,8 @@ def fetch_hl_candles(
     # successful fetch — ZERO extra rate weight, decision path untouched
     # (harvest never raises and never alters the returned list; posture-gated,
     # master-off short-circuits before touching the store).
-    candlestore.harvest(coin, interval, candles)
+    if not _candle_read_only() and not _decision_snapshot_capture_active():
+        candlestore.harvest(coin, interval, candles)
     # The fetch may have been longer than requested (window kept warm) — hand
     # the caller exactly the last `count` bars it asked for.
     return candles[-count:] if len(candles) > count else candles
@@ -677,6 +1135,14 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     `main_fetch_failed` describes perp/spot failure; `fetch_failed` also
     includes any failed HIP-3 dex, while `failed_dexes` identifies the dexes.
     """
+    if _candle_read_only():
+        # The executor captures its one account handoff before entering the
+        # snapshot scope.  Never start perp/spot/dex aggregation or universe
+        # cache writes from inside that scope.
+        state = _snapshot_cache_value("account_state")
+        if not isinstance(state, dict):
+            raise SnapshotOnlyMarketError("account snapshot is unavailable")
+        return copy.deepcopy(state)
     perp = _http_post("/info", {"type": "clearinghouseState", "user": user})
     spot = _http_post("/info", {"type": "spotClearinghouseState", "user": user})
     # Distinguish a failed read from a valid empty/zero response. The executor
@@ -803,6 +1269,9 @@ def fetch_account_state(user: str, include_hip3: bool = False,
         try:
             dexes = list_hip3_dexes()
         except Exception as e:
+            if (_decision_account_capture_active()
+                    or _decision_snapshot_capture_active()):
+                raise
             logger.warning(f"[hl] list_hip3_dexes failed during account aggregation: {e}")
             dexes = []
         if prefailed_dexes:

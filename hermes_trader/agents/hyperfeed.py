@@ -367,6 +367,11 @@ def market_get_funding_regime() -> Dict[str, Any]:
     fetch the full universe on every trade attempt.
     """
     global _funding_regime_cache
+    from hermes_trader.client.hl_client import _candle_read_only, _snapshot_cached
+    if _candle_read_only():
+        return _snapshot_cached(
+            "funding_regime_cache", _FUNDING_REGIME_TTL_S,
+            "funding-regime snapshot")
     now = time.time()
     if _funding_regime_cache and (now - _funding_regime_cache[1]) < _FUNDING_REGIME_TTL_S:
         return _funding_regime_cache[0]

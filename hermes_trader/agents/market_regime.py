@@ -25,7 +25,10 @@ import statistics
 import time
 from typing import Any, Dict, Literal, Optional, Tuple
 
-from hermes_trader.client.hl_client import fetch_hl_candles
+from hermes_trader.client.hl_client import (
+    SnapshotOnlyMarketError, _candle_read_only, _snapshot_cache_value,
+    _snapshot_cached, fetch_hl_candles,
+)
 from hermes_trader.indicators.math import ema
 
 logger = logging.getLogger(__name__)
@@ -142,7 +145,31 @@ def classify_asset(coin: str) -> AssetClass:
         return "commodity"
     if bare in _EQUITY_COINS:
         return "equity"
-    if bare in _native_crypto_tickers():
+    # A nested probe must not resolve an unknown ticker through the universe
+    # HTTP cache.  BTC is the explicit crypto proxy; every other unresolved
+    # name needs the already-captured ticker set or a proven allowlist class.
+    if _candle_read_only():
+        if bare == CRYPTO_PROXY and not namespaced:
+            return "crypto"
+        tickers = _snapshot_cache_value("crypto_tickers_cache")
+        if tickers is None and namespaced:
+            # A namespaced ticker cannot be proven crypto without the captured
+            # native-perp set.  Do not guess equity (or fetch the universe).
+            raise SnapshotOnlyMarketError(
+                f"asset-class snapshot is unavailable for {raw}")
+        if tickers is not None and not isinstance(
+                tickers, (set, frozenset, list, tuple)):
+            raise SnapshotOnlyMarketError(
+                f"asset-class snapshot is unavailable for {raw}")
+        if tickers and bare in tickers:
+            return "crypto"
+        if namespaced:
+            # Preserve the legacy proven-empty/unknown fallback without I/O.
+            return "equity"
+        # Bare unknown tickers are main-dex crypto by contract.
+        return "crypto"
+    tickers = _native_crypto_tickers()
+    if tickers and bare in tickers:
         return "crypto"
     if namespaced:
         return "equity"
@@ -173,6 +200,9 @@ def _trend_from_closes(closes: list[float]) -> Regime:
 def _detect_for_proxy(proxy: str) -> Regime:
     """Network path — fetch candles for `proxy`, compute trend.
     Wrapped by `detect_regime` for caching."""
+    if _candle_read_only():
+        raise SnapshotOnlyMarketError(
+            f"regime candle snapshot is unavailable for {proxy}")
     try:
         candles = fetch_hl_candles(proxy, interval="1h", count=100)
         if not candles:
@@ -189,6 +219,23 @@ def detect_regime(coin: str, *, force: bool = False) -> Regime:
 
     `force=True` bypasses the cache (used by tests + the operator console)."""
     klass = classify_asset(coin)
+    if _candle_read_only():
+        # `force=True` is a legacy request to bypass the live cache.  It must
+        # not turn a nested probe into a fresh market read.
+        if klass == "equity":
+            own = _snapshot_cached(
+                "regime_cache", REGIME_TTL_S,
+                f"own regime snapshot {coin}", key=coin)
+            if own != "neutral":
+                return own
+            proxy = EQUITY_PROXY
+        elif klass == "commodity":
+            proxy = coin if ":" in coin else coin.upper()
+        else:
+            proxy = CRYPTO_PROXY
+        return _snapshot_cached(
+            "regime_cache", REGIME_TTL_S,
+            f"regime snapshot {proxy}", key=proxy)
     if klass == "commodity":
         # HIP-3 commodity names are case-sensitive (`xyz:GOLD`, never `XYZ:GOLD`).
         # For non-HIP-3 bare names there isn't a working commodity perp on the
@@ -275,6 +322,7 @@ _ALT_BASKET_DEFAULT_N = 8
 _ALT_BASKET_DEFAULT_VOL_FLOOR = 10_000_000.0
 _ALT_BASKET_EXCLUDE = frozenset(["BTC"])
 _alt_basket_cache: Tuple[Optional[Dict[str, float]], float] = (None, 0.0)
+_alt_basket_cache_provenance = None
 
 
 def alt_basket_tape_activity(
@@ -296,7 +344,24 @@ def alt_basket_tape_activity(
     no opinion (a gap can never block a trade). Cached for ``_TAPE_TTL_S``;
     ``force=True`` bypasses the cache.
     """
-    global _alt_basket_cache
+    global _alt_basket_cache, _alt_basket_cache_provenance
+    if _candle_read_only():
+        # The legacy cache has no basket-size/volume-floor/blocklist provenance.
+        # Do not reuse a default-basket value for a different requested basket.
+        try:
+            requested = (
+                int(basket_size), float(vol_floor),
+                tuple(str(b).upper() for b in (blocklist or ())),
+            )
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise SnapshotOnlyMarketError(
+                "alt-basket snapshot parameters are invalid") from exc
+        provenance = _snapshot_cache_value("alt_basket_cache_provenance")
+        if provenance != requested:
+            raise SnapshotOnlyMarketError(
+                "alt-basket snapshot parameters do not match the cached value")
+        return _snapshot_cached(
+            "alt_basket_cache", _TAPE_TTL_S, "alt-basket tape snapshot")
     now = time.time()
     cached, ts = _alt_basket_cache
     if not force and cached is not None and (now - ts) < _TAPE_TTL_S:
@@ -344,6 +409,10 @@ def alt_basket_tape_activity(
     vol = statistics.pstdev(rets) * math.sqrt(288) * 100
     drift = (idx[-1] / idx[0] - 1) * 100
     _alt_basket_cache = ({"vol": vol, "drift": drift}, now)
+    _alt_basket_cache_provenance = (
+        int(basket_size), float(vol_floor),
+        tuple(str(b).upper() for b in (blocklist or ())),
+    )
     return _alt_basket_cache[0]
 
 
@@ -370,6 +439,10 @@ def alt_basket_regime(force: bool = False) -> Optional[str]:
     REGIME_TTL_S; ``force=True`` bypasses the cache.
     """
     global _alt_basket_regime_cache
+    if _candle_read_only():
+        return _snapshot_cached(
+            "alt_basket_regime_cache", REGIME_TTL_S,
+            "alt-basket regime snapshot")
     now = time.time()
     cached, ts = _alt_basket_regime_cache
     if not force and cached is not None and (now - ts) < REGIME_TTL_S:
@@ -424,6 +497,7 @@ def regime_divergence(coin: str) -> Dict[str, Any]:
       coin_vs_btc_diverged  the trade-relevant divergence: coin's own trend
                          vs the BTC label actually gating it
     """
+    snapshot_only = _candle_read_only()
     out: Dict[str, Any] = {"btc_regime": None, "alt_basket_regime": None,
                            "coin_regime": None,
                            "btc_vs_alt_diverged": False,
@@ -439,12 +513,17 @@ def regime_divergence(coin: str) -> Dict[str, Any]:
             # so this annotation can never poison detect_regime()'s verdict.
             global _own_trend_shadow_cache
             now = time.time()
-            hit = _own_trend_shadow_cache.get(coin)
-            if hit and (now - hit[1]) < REGIME_TTL_S:
-                own = hit[0]
+            if snapshot_only:
+                own = _snapshot_cached(
+                    "own_trend_shadow_cache", REGIME_TTL_S,
+                    f"own-trend snapshot {coin}", key=coin)
             else:
-                own = _detect_for_proxy(coin if ":" in coin else coin.upper())
-                _own_trend_shadow_cache[coin] = (own, now)
+                hit = _own_trend_shadow_cache.get(coin)
+                if hit and (now - hit[1]) < REGIME_TTL_S:
+                    own = hit[0]
+                else:
+                    own = _detect_for_proxy(coin if ":" in coin else coin.upper())
+                    _own_trend_shadow_cache[coin] = (own, now)
             out["coin_regime"] = own
         else:
             out["coin_regime"] = "n/a"
@@ -455,6 +534,8 @@ def regime_divergence(coin: str) -> Dict[str, Any]:
         if own in trended and btc in trended and own != btc:
             out["coin_vs_btc_diverged"] = True
     except Exception as e:  # annotation must never break a decision path
+        if snapshot_only:
+            raise
         logger.debug(f"[regime] divergence annotation failed for {coin}: {e}")
     return out
 
@@ -464,6 +545,10 @@ _own_trend_shadow_cache: Dict[str, Tuple[str, float]] = {}
 
 def _detect_cached(proxy: str) -> Optional[str]:
     """Read the shared proxy regime cache; compute (and cache) on miss."""
+    if _candle_read_only():
+        return _snapshot_cached(
+            "regime_cache", REGIME_TTL_S,
+            f"regime snapshot {proxy}", key=proxy)
     now = time.time()
     hit = _regime_cache.get(proxy)
     if hit and (now - hit[1]) < REGIME_TTL_S:
@@ -510,6 +595,8 @@ def btc_tape_activity(force: bool = False) -> Optional[Dict[str, float]]:
     `force=True` bypasses the cache (tests / operator).
     """
     global _tape_cache
+    if _candle_read_only():
+        return _snapshot_cached("tape_cache", _TAPE_TTL_S, "BTC tape snapshot")
     now = time.time()
     cached, ts = _tape_cache
     if not force and cached is not None and (now - ts) < _TAPE_TTL_S:
@@ -684,6 +771,11 @@ def btc_tape_history(count: int = 216, force: bool = False) -> Optional[list]:
     cached (next call retries); ``force=True`` bypasses the cache.
     """
     global _tape_hist_cache
+    if _candle_read_only():
+        history = _snapshot_cached(
+            "tape_hist_cache", _TAPE_HIST_TTL_S,
+            "BTC tape-history snapshot")
+        return list(history) if history is not None else None
     now = time.time()
     cached, ts = _tape_hist_cache
     if not force and cached is not None and (now - ts) < _TAPE_HIST_TTL_S:
@@ -718,6 +810,10 @@ def coin_tape_activity(coin: str, force: bool = False) -> Optional[Dict[str, flo
     13 ripped) showed the gate's blind spot is the COIN's own momentum:
     every ripped episode sat on a coin already moving in the called
     direction while the BTC/alt tape read quiet."""
+    if _candle_read_only():
+        return _snapshot_cached(
+            "coin_tape_cache", _TAPE_TTL_S,
+            f"coin tape snapshot {coin}", key=coin)
     now = time.time()
     hit = _coin_tape_cache.get(coin)
     if not force and hit is not None and (now - hit[1]) < _TAPE_TTL_S:

@@ -957,11 +957,65 @@ def _process_coin_run(perception, ctx):
         # — not in the executor — so all 4 attach return paths + the PASS
         # branch share one warmed cache, and the candidate-level (not
         # perception-scan) cadence is preserved.
+        # Defer pre-route model workers for an accrual-armed decision.  The
+        # explicit analysis handoff is consumed by executor after the runner.
+        _warmup_config = dict(startup_agent_config or {})
+        _runtime_warmup_config = None
+        try:
+            _runtime_warmup_config = dict(read_agent_config() or {})
+            _warmup_config.update(_runtime_warmup_config)
+        except Exception:
+            _runtime_warmup_config = None
+
+        def _warmup_enabled(key):
+            if (startup_agent_config.get(key, {}) or {}).get("enabled", False):
+                return True
+            # Keep HEAD's independent hot read for each startup-disabled
+            # worker.  The runtime snapshot is only for accrual deferral.
+            try:
+                return bool((read_agent_config().get(key) or {}).get(
+                    "enabled", False))
+            except Exception:
+                return False
+
+        authority_read_failed = _runtime_warmup_config is None
+        # If the authority read failed, defer rather than letting workers run
+        # before a later executor read can arm accrual.  Their enablement is
+        # still captured with the legacy per-key reads below.
+        _defer_model_warmup = authority_read_failed
+        if not authority_read_failed:
+            try:
+                from hermes_trader.agents.executor import _runner_shadow_accrual_requested
+                # The executor arms accrual from the runtime config, not from
+                # startup-only settings or a merged startup+runtime view.
+                _defer_model_warmup = _runner_shadow_accrual_requested(
+                    _runtime_warmup_config,
+                    outer_mode=str(_runtime_warmup_config.get("mode", "OFF")).upper())
+            except Exception as _e:
+                logger.debug(f"[warmup] accrual policy check failed for {coin}: {_e}")
+        if _defer_model_warmup:
+            model_enabled = {
+                key: _warmup_enabled(key)
+                for key in (
+                    "expert_select", "tirex_signal", "timestral_signal",
+                    "tirex2_signal",
+                )
+            }
+            analysis["_deferred_model_signal_warmup"] = {
+                "config": _warmup_config,
+                "runtime_config": _runtime_warmup_config or {},
+                "startup_config": startup_agent_config,
+                "model_enabled": model_enabled,
+                "authority_read_failed": authority_read_failed,
+                # The executor alone owns the legacy shadow launch.  A route
+                # which never enters the executor must not launch it here.
+                "shadow_reachable": False,
+            }
         try:
             from hermes_trader.agents import expert_select as _es
-            if (startup_agent_config.get("expert_select", {}) or {}).get("enabled", False) or \
-               (read_agent_config().get("expert_select", {}) or {}).get("enabled", False):
+            if not _defer_model_warmup and _warmup_enabled("expert_select"):
                 _es.get_expert_select_async(coin, analysis.get("side", "long"))
+                analysis["_runner_shadow_model_workers_launched"] = True
         except Exception as _e:
             logger.debug(f"[expert] async fire skipped for {coin}: {_e}")
         # TiRex 1.1 shadow signal: fire-and-forget on a daemon thread so the
@@ -971,10 +1025,10 @@ def _process_coin_run(perception, ctx):
         # Logs one `[tirex]` accrual line per real compute; disabled config
         # or any failure is a no-op (worker self-guards).
         try:
-            if (startup_agent_config.get("tirex_signal", {}) or {}).get("enabled", False) or \
-               (read_agent_config().get("tirex_signal", {}) or {}).get("enabled", False):
+            if not _defer_model_warmup and _warmup_enabled("tirex_signal"):
                 from hermes_trader.agents import tirex_signal as _tx
                 _tx.get_tirex_signal_async(coin, analysis.get("side", "long"))
+                analysis["_runner_shadow_model_workers_launched"] = True
         except Exception as _e:
             logger.debug(f"[tirex] async fire skipped for {coin}: {_e}")
         # Timestral shadow signal: same fire-and-forget pattern so the
@@ -982,10 +1036,10 @@ def _process_coin_run(perception, ctx):
         # Logs one `[timestral]` accrual line per real compute; disabled
         # config or any failure is a no-op (worker self-guards).
         try:
-            if (startup_agent_config.get("timestral_signal", {}) or {}).get("enabled", False) or \
-               (read_agent_config().get("timestral_signal", {}) or {}).get("enabled", False):
+            if not _defer_model_warmup and _warmup_enabled("timestral_signal"):
                 from hermes_trader.agents import timestral_signal as _tms
                 _tms.get_timestral_signal_async(coin, analysis.get("side", "long"))
+                analysis["_runner_shadow_model_workers_launched"] = True
         except Exception as _e:
             logger.debug(f"[timestral] async fire skipped for {coin}: {_e}")
         # TiRex-2 shadow signal: same fire-and-forget pattern so the
@@ -993,13 +1047,21 @@ def _process_coin_run(perception, ctx):
         # Logs one `[tirex2]` accrual line per real compute; disabled
         # config or any failure is a no-op (worker self-guards).
         try:
-            if (startup_agent_config.get("tirex2_signal", {}) or {}).get("enabled", False) or \
-               (read_agent_config().get("tirex2_signal", {}) or {}).get("enabled", False):
+            if not _defer_model_warmup and _warmup_enabled("tirex2_signal"):
                 from hermes_trader.agents import tirex2_signal as _tx2
                 _tx2.get_tirex2_signal_async(coin, analysis.get("side", "long"))
+                analysis["_runner_shadow_model_workers_launched"] = True
         except Exception as _e:
             logger.debug(f"[tirex2] async fire skipped for {coin}: {_e}")
-        routed = route_verdict(analysis)
+        try:
+            routed = route_verdict(analysis)
+        finally:
+            # Routes which never enter the public executor still owe their
+            # ordinary warm-up; executor paths have already consumed the marker.
+            from hermes_trader.agents.executor import (
+                _resume_deferred_workers,
+            )
+            _resume_deferred_workers(analysis)
         action = routed["action"]
         result = routed["result"] or {}
         if action == "execute":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -10,6 +11,23 @@ import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def _decision_memory_mutation(fn):
+    """Serialize memory mutations with the process-wide decision barrier."""
+    @functools.wraps(fn)
+    def wrapped(self, *args, **kwargs):
+        if getattr(self, "_decision_pure_computation", False):
+            return fn(self, *args, **kwargs)
+        from hermes_trader.client.hl_client import (
+            _begin_decision_side_effect, _end_decision_side_effect)
+        _begin_decision_side_effect("memory")
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            _end_decision_side_effect("memory")
+    return wrapped
+
 
 # Anchored to the repo root (mirrors config_store.py), not os.getcwd() — so the
 # MCP server and the trading loop always share one .agent-memory.json regardless
@@ -75,6 +93,7 @@ class AgentMemory:
 
     # ── Persistence ─────────────────────────────────────────────────────────
 
+    @_decision_memory_mutation
     def load(self) -> None:
         """Load state from disk."""
         if self._initialized:
@@ -117,6 +136,7 @@ class AgentMemory:
 
         self._initialized = True
 
+    @_decision_memory_mutation
     def flush(self) -> None:
         """Save current state to disk.
 
@@ -156,30 +176,35 @@ class AgentMemory:
 
     # ── Write operations ────────────────────────────────────────────────────
 
+    @_decision_memory_mutation
     def record_perception(self, p: Dict[str, Any]) -> None:
         with self._lock:
             self._perceptions.append(p)
             if len(self._perceptions) > MAX_PERCEPTIONS:
                 self._perceptions.pop(0)
 
+    @_decision_memory_mutation
     def record_analysis(self, a: Dict[str, Any]) -> None:
         with self._lock:
             self._analyses.append(a)
             if len(self._analyses) > MAX_ANALYSES:
                 self._analyses.pop(0)
 
+    @_decision_memory_mutation
     def record_trade(self, t: Dict[str, Any]) -> None:
         with self._lock:
             self._trades.append(t)
             if len(self._trades) > MAX_TRADES:
                 self._trades.pop(0)
 
+    @_decision_memory_mutation
     def record_entry_context(self, coin: str, side: str, ctx: Dict[str, Any]) -> None:
         """Stash entry time + signal snapshot for an opening position, so its close
         can carry it into the outcome store (forward signal backtest)."""
         self._entry_ctx[f"{coin}_{side}"] = ctx
         self.flush()
 
+    @_decision_memory_mutation
     def pop_entry_context(self, coin: str, side: str) -> Dict[str, Any]:
         """Retrieve + clear the entry context for a closing position (or {})."""
         ctx = self._entry_ctx.pop(f"{coin}_{side}", {})
@@ -187,6 +212,7 @@ class AgentMemory:
             self.flush()
         return ctx
 
+    @_decision_memory_mutation
     def record_close(self, c: Dict[str, Any]) -> None:
         """Append a realized exit to the outcome store and persist.
 
@@ -202,9 +228,11 @@ class AgentMemory:
             self._closes.pop(0)
         self.flush()
 
+    @_decision_memory_mutation
     def update_equity(self, eq: float) -> None:
         self._equity = eq
 
+    @_decision_memory_mutation
     def track_daily_pnl(self, current_equity: float, net_contributions: float = 0.0) -> None:
         """Reset baseline at UTC midnight so dailyPnl reflects today's gains.
 
@@ -344,6 +372,7 @@ class AgentMemory:
             return ""
         return getattr(self, "_daily_halt_day", "") or ""
 
+    @_decision_memory_mutation
     def arm_daily_halt(self, minutes: float, utc_day: str = "") -> None:
         """Extend-or-set the halt timer (never shortens an active halt)."""
         until = int(time.time() * 1000 + minutes * 60_000)
@@ -352,6 +381,7 @@ class AgentMemory:
             self._daily_halt_day = utc_day
             self.flush()
 
+    @_decision_memory_mutation
     def clear_daily_halt(self) -> None:
         if getattr(self, "_daily_halt_until", 0):
             self._daily_halt_until = 0
@@ -364,6 +394,7 @@ class AgentMemory:
     # was churned 3x in one day (-1.4%, -0.9%, -6.5% ROE): the AI re-bought the
     # same falling name as soon as the standard 60min cooldown expired.
 
+    @_decision_memory_mutation
     def set_loss_cooldown(self, coin: str, until_ms: int) -> None:
         """Block re-entry on `coin` until `until_ms` (epoch ms)."""
         self._cooldowns[coin] = int(until_ms)
@@ -381,6 +412,7 @@ class AgentMemory:
             return 0.0
         return remaining
 
+    @_decision_memory_mutation
     def update_open_positions(self, pos: List[Dict[str, Any]]) -> None:
         self._open_positions = list(pos)
 
