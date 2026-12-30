@@ -844,6 +844,39 @@ def test_nested_snapshot_validator_rejects_incomplete_handoffs():
     }) is None
 
 
+@pytest.mark.parametrize("floor", [
+    -1.0, 1.0001, 10**400, float("nan"), float("inf"), True, "0.8",
+])
+def test_nested_snapshot_validator_rejects_invalid_confidence_floor(floor):
+    from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
+    snapshot = {
+        "config": {"mode": "shadow"}, "primary_profile": {},
+        "duelist_profile": {}, "confidence_floor": floor,
+    }
+    assert _validate_decision_profile_snapshot(snapshot) == (
+        "decision_profile_snapshot_confidence_floor_invalid")
+
+
+@pytest.mark.parametrize("floor", [0.0, 0.65, 1.0])
+def test_nested_snapshot_validator_accepts_valid_confidence_floor(floor):
+    from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
+    snapshot = {
+        "config": {"mode": "shadow"}, "primary_profile": {},
+        "duelist_profile": {}, "confidence_floor": floor,
+    }
+    assert _validate_decision_profile_snapshot(snapshot) is None
+
+
+@pytest.mark.parametrize("floor", [-1.0, 10**400])
+def test_nested_gate_rejects_invalid_confidence_floor_before_evaluation(
+        monkeypatch, floor):
+    ctx = _snapshot_state_ctx(
+        {"long": {"btc24_max_pct": -3.0}}, confidence=0.70)
+    with pytest.raises(ValueError, match="confidence_floor_invalid"):
+        _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, {"mode": "shadow"}, floor=floor)
+
+
 def test_nested_gate_rejects_missing_signal_snapshot():
     from hermes_trader.agents import risk_gates
 

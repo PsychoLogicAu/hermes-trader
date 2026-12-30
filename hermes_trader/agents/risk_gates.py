@@ -317,7 +317,14 @@ def _validate_decision_profile_snapshot(snapshot: Any) -> Optional[str]:
     floor = snapshot.get("confidence_floor")
     if isinstance(floor, bool) or not isinstance(floor, (int, float)):
         return "decision_profile_snapshot_confidence_floor_invalid"
-    if not math.isfinite(float(floor)):
+    try:
+        floor_value = float(floor)
+    except (TypeError, ValueError, OverflowError):
+        return "decision_profile_snapshot_confidence_floor_invalid"
+    # Zero is the documented general-gate-off value; negative and >1 floors
+    # are invalid, and huge JSON integers must not escape as OverflowError.
+    if (not math.isfinite(floor_value)
+            or not 0.0 <= floor_value <= 1.0):
         return "decision_profile_snapshot_confidence_floor_invalid"
     decision_voice_gate = config.get("decision_voice_gate")
     if isinstance(decision_voice_gate, dict) and bool(
