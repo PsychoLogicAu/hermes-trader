@@ -36,7 +36,6 @@ from hermes_trader.client.hl_client import (
 logger = logging.getLogger(__name__)
 
 # ── Environment ────────────────────────────────────────────────────────────────
-
 HL_WALLET = os.environ.get("HYPERLIQUID_WALLET_ADDRESS", "")
 HL_MASTER = os.environ.get("HYPERLIQUID_MASTER_ADDRESS", "")
 PRIVATE_KEY_HEX = os.environ.get("HYPERLIQUID_PRIVATE_KEY", "")
@@ -46,6 +45,15 @@ IS_AGENT = bool(HL_MASTER and HL_WALLET and HL_MASTER.lower() != HL_WALLET.lower
 HL_ACCOUNT = HL_MASTER if IS_AGENT else HL_WALLET
 
 HL_LEVERAGE = 5  # 5x cross margin
+
+
+def _refuse_decision_exchange_access() -> None:
+    from hermes_trader.client import hl_client
+    if (hl_client._candle_read_only()
+            or hl_client._decision_snapshot_capture_active()
+            or hl_client._decision_account_capture_active()):
+        raise hl_client.SnapshotOnlyMarketError(
+            "live exchange SDK access is forbidden in a decision snapshot scope")
 
 
 _exchange_instance = None  # Singleton instance
@@ -75,6 +83,7 @@ def _resolve_perp_dexs() -> Optional[list]:
 
 def _make_exchange() -> Exchange:
     """Create or reuse Exchange client singleton (avoids WebSocket connection limit)."""
+    _refuse_decision_exchange_access()
     global _exchange_instance
     if _exchange_instance is not None:
         return _exchange_instance
@@ -116,6 +125,7 @@ def _get_info() -> Info:
     skip_ws=True: the callers only use REST methods (meta, all_mids, l2,
     fills, ...), so no WebSocket connection is opened.
     """
+    _refuse_decision_exchange_access()
     global _info_instance
     if _info_instance is None:
         _info_instance = Info(skip_ws=True, perp_dexs=_resolve_perp_dexs())
@@ -145,6 +155,7 @@ def _cached_universe(dex: Optional[str] = None,
     an entry is missing `maxLeverage`. Serving that quietly is how a 3x book
     opened at 1x on 2026-09-08; see get_max_leverage.
     """
+    _refuse_decision_exchange_access()
     import time as _time
     key = dex or ""
     hit = _META_CACHE.get(key)

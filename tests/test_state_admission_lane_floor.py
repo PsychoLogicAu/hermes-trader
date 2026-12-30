@@ -85,7 +85,7 @@ def _stubs(monkeypatch):
     # The clause verdict itself is pinned elsewhere (test_state_admission*.py);
     # here the subject is the IDENTITY the admit leaves behind for the floor.
     monkeypatch.setattr(risk_gates, "state_admission",
-                        lambda a, c, s: (True, "unit stub: kept tape, conf 0.30", False))
+                        lambda a, c, s, strict_snapshot=False: (True, "unit stub: kept tape, conf 0.30", False))
 
 
 def _sl(ctx, cfg):
@@ -142,7 +142,7 @@ def test_inert_clause_leaves_the_identity_unset(monkeypatch):
     """Clause refuses (inert / band out of range) -> nothing is keyable, the
     scoped floor must not apply to a non-clause short of the same model."""
     monkeypatch.setattr(risk_gates, "state_admission",
-                        lambda a, c, s: (False, "unit stub: tape out of band", False))
+                        lambda a, c, s, strict_snapshot=False: (False, "unit stub: tape out of band", False))
     cfg = _cfg({"lane_min_short_volume_usd": {"state_admission": 3_000_000}})
     ctx = _clause_shape(6_000_000)
     assert _conf(ctx, cfg)["pass"] is False
@@ -153,7 +153,7 @@ def test_shadow_clause_does_not_acquire_the_identity(monkeypatch):
     """Shadow mode logs WOULD ADMIT and returns the original block: it must not
     hand out a floor override either."""
     monkeypatch.setattr(risk_gates, "state_admission",
-                        lambda a, c, s: (True, "unit stub: shadow", True))
+                        lambda a, c, s, strict_snapshot=False: (True, "unit stub: shadow", True))
     cfg = _cfg({"lane_min_short_volume_usd": {"state_admission": 3_000_000}})
     ctx = _clause_shape(6_000_000)
     assert _conf(ctx, cfg)["pass"] is False

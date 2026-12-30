@@ -6,6 +6,7 @@ Integrates the DSL exit engine for two-phase trailing stops
 
 from __future__ import annotations
 
+import copy
 import functools
 import logging
 import math
@@ -15,13 +16,20 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_trader.agents.config_store import (
     apply_seat_gate_bars,
+    canonical_config_key,
+    canonicalize_neutral_keys,
     effective_conf_floor,
+    is_neutral_config_key,
+    parse_confidence_floor,
     read_agent_config,
+    read_model_profile,
     read_model_profile_for_model,
+    resolve_model_slot,
     seat_gate_cfg,
 )
 from hermes_trader.agents.config_store import (
@@ -56,12 +64,15 @@ from hermes_trader.agents.risk_gates import (
     _BAD_CFG, _COUNTER_REGIME_SHADOW_FUNDINGS, _COUNTER_REGIME_SHADOW_REGIMES,
     _counter_regime_shadow_bar, _counter_regime_shadow_complete_result_map,
     _counter_regime_shadow_float, counter_regime_shadow_admission,
+    _validate_decision_profile_snapshot,
 )
 from hermes_trader.agents.chase_shadow import log_chase_shadow, decision_coin_cache
 from hermes_trader.client.exchange import (
     HL_LEVERAGE,
+    MIN_ORDER_USD,
     cancel_open_orders_for_coin,
     entry_size_for_notional,
+    get_coin_index,
     get_hl_atr,
     get_hl_price,
     get_max_leverage,
@@ -71,7 +82,9 @@ from hermes_trader.client.exchange import (
     set_leverage,
 )
 from hermes_trader.client.hl_client import (fetch_account_state,
-                                            fetch_hl_candles, resolve_user_address)
+                                            fetch_hl_candles, resolve_user_address,
+                                            _read_only_candle_scope,
+                                            _decision_account_capture_scope)
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +129,8 @@ def _log_counter_regime_shadow_admissions(
         analysis: Dict[str, Any], trade_side: str,
         gate_output: Dict[str, Any],
         config: Optional[Dict[str, Any]] = None,
-        primary_model: str = "") -> None:
+        primary_model: str = "",
+        profile: Optional[Dict[str, Any]] = None) -> None:
     """Emit gate-computed rescue markers without changing the verdict.
 
     The marker key is attached by eval_all_gates only after the full gate
@@ -233,7 +247,8 @@ def _log_counter_regime_shadow_admissions(
         # semantic producer used by eval_all_gates.  The context is reconstructed
         # from the analysis with the executor's own flag derivation; no fetch or
         # decision write occurs here.
-        effective_config = apply_seat_gate_bars(config, str(primary_model or ""))
+        effective_config = _profile_gate_bars(
+            config, str(primary_model or ""), profile)
         composite_score = _counter_regime_shadow_float(
             analysis.get("composite_score", 0))
         if composite_score is None:
@@ -572,7 +587,14 @@ def momentum_reentry_allowed(last_exit_px, last_side, current_mid, composite,
     return MomentumReentryDecision(False, "", False)
 
 
-def _attach_chronos_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+_SIGNAL_NOT_PROVIDED = object()
+
+
+def _attach_chronos_to_result(
+        result: Dict[str, Any], coin: str, side: str, *,
+        config: Optional[Dict[str, Any]] = None,
+        signal: Any = _SIGNAL_NOT_PROVIDED,
+        signal_error: Optional[str] = None) -> None:
     """Attach compact Chronos fields to a trade result dict.
 
     Wrapped in try/except so it never breaks the trade path.
@@ -582,7 +604,12 @@ def _attach_chronos_to_result(result: Dict[str, Any], coin: str, side: str) -> N
       chronos_error: str | null
     """
     try:
-        sig = get_chronos_signal_sync(coin, side)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            sig = get_chronos_signal_sync(coin, side)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         result["chronos_median_pct"] = round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
         if sig.median_pct is not None:
             result["chronos_aligned"] = (
@@ -594,12 +621,14 @@ def _attach_chronos_to_result(result: Dict[str, Any], coin: str, side: str) -> N
         # quantile extreme over the first `window_steps` steps of the path
         # (min q10 for longs, max q90 for shorts). Same warm cache, no
         # recompute. None when the signal predates per-step path storage.
-        _tcfg = None
-        try:
-            from hermes_trader.agents.config import get_config as _get_cfg
-            _tcfg = (_get_cfg().get("chronos_tail_trigger_gate") or {})
-        except Exception:
-            _tcfg = {}
+        if config is not None:
+            _tcfg = config.get("chronos_tail_trigger_gate") or {}
+        else:
+            try:
+                from hermes_trader.agents.config import get_config as _get_cfg
+                _tcfg = (_get_cfg().get("chronos_tail_trigger_gate") or {})
+            except Exception:
+                _tcfg = {}
         _k = int((_tcfg or {}).get("window_steps", 6) or 6)
         _tpath = (sig.q10_path_pct if side == "long" else sig.q90_path_pct) or None
         if _tpath and len(_tpath) >= _k:
@@ -616,7 +645,9 @@ def _attach_chronos_to_result(result: Dict[str, Any], coin: str, side: str) -> N
 
 
 def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str,
-                             config: Optional[Dict[str, Any]] = None) -> None:
+                             config: Optional[Dict[str, Any]] = None, *,
+                             signal: Any = _SIGNAL_NOT_PROVIDED,
+                             signal_error: Optional[str] = None) -> None:
     """Attach compact Chronos-3 shadow fields to a trade result dict.
 
     Version-tagged alongside the Chronos-2 fields so directional performance
@@ -630,7 +661,12 @@ def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str,
       chronos3_error: str | null
     """
     try:
-        sig = get_chronos3_signal_sync(coin, side)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            sig = get_chronos3_signal_sync(coin, side)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         result["chronos3_median_pct"] = (
             round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
         )
@@ -671,7 +707,10 @@ def _attach_chronos3_to_result(result: Dict[str, Any], coin: str, side: str,
         result["chronos3_error"] = str(e)
 
 
-def _attach_timesfm_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+def _attach_timesfm_to_result(
+        result: Dict[str, Any], coin: str, side: str, *,
+        signal: Any = _SIGNAL_NOT_PROVIDED,
+        signal_error: Optional[str] = None) -> None:
     """Attach compact TimesFM-3 shadow fields to a trade result dict.
 
     SHADOW ONLY (Google TimesFM-3, Aug 2026): logged next to the Chronos
@@ -686,8 +725,13 @@ def _attach_timesfm_to_result(result: Dict[str, Any], coin: str, side: str) -> N
       timesfm_error: str | null
     """
     try:
-        from hermes_trader.agents.timesfm_signal import get_timesfm_signal_sync
-        sig = get_timesfm_signal_sync(coin, side)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            from hermes_trader.agents.timesfm_signal import get_timesfm_signal_sync
+            sig = get_timesfm_signal_sync(coin, side)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         result["timesfm_median_pct"] = round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
         if sig.median_pct is not None:
             result["timesfm_aligned"] = (
@@ -702,7 +746,10 @@ def _attach_timesfm_to_result(result: Dict[str, Any], coin: str, side: str) -> N
         result["timesfm_error"] = str(e)
 
 
-def _attach_tirex_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+def _attach_tirex_to_result(
+        result: Dict[str, Any], coin: str, side: str, *,
+        signal: Any = _SIGNAL_NOT_PROVIDED,
+        signal_error: Optional[str] = None) -> None:
     """Attach compact TiRex 1.1 shadow fields to a trade result dict.
 
     SHADOW ONLY (NX-AI TiRex 1.1, Sep 2026): logged next to the Chronos and
@@ -718,8 +765,13 @@ def _attach_tirex_to_result(result: Dict[str, Any], coin: str, side: str) -> Non
       tirex_error: str | null
     """
     try:
-        from hermes_trader.agents.tirex_signal import get_tirex_signal_sync
-        sig = get_tirex_signal_sync(coin, side)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            from hermes_trader.agents.tirex_signal import get_tirex_signal_sync
+            sig = get_tirex_signal_sync(coin, side)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         result["tirex_median_pct"] = round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
         if sig.median_pct is not None:
             result["tirex_aligned"] = (
@@ -734,7 +786,10 @@ def _attach_tirex_to_result(result: Dict[str, Any], coin: str, side: str) -> Non
         result["tirex_error"] = str(e)
 
 
-def _attach_tirex2_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+def _attach_tirex2_to_result(
+        result: Dict[str, Any], coin: str, side: str, *,
+        signal: Any = _SIGNAL_NOT_PROVIDED,
+        signal_error: Optional[str] = None) -> None:
     """Attach compact TiRex-2 shadow fields to a trade result dict.
 
     SHADOW ONLY (NX-AI TiRex-2, Oct 2026): logged next to the chronos /
@@ -752,8 +807,13 @@ def _attach_tirex2_to_result(result: Dict[str, Any], coin: str, side: str) -> No
       tirex2_error: str | null
     """
     try:
-        from hermes_trader.agents.tirex2_signal import get_tirex2_signal_sync
-        sig = get_tirex2_signal_sync(coin, side)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            from hermes_trader.agents.tirex2_signal import get_tirex2_signal_sync
+            sig = get_tirex2_signal_sync(coin, side)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         result["tirex2_median_pct"] = round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
         if sig.median_pct is not None:
             result["tirex2_aligned"] = (
@@ -768,7 +828,10 @@ def _attach_tirex2_to_result(result: Dict[str, Any], coin: str, side: str) -> No
         result["tirex2_error"] = str(e)
 
 
-def _attach_timestral_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+def _attach_timestral_to_result(
+        result: Dict[str, Any], coin: str, side: str, *,
+        signal: Any = _SIGNAL_NOT_PROVIDED,
+        signal_error: Optional[str] = None) -> None:
     """Attach compact Timestral shadow fields to a trade result dict.
 
     SHADOW ONLY (Mistral Timestral-209M, Oct 2026): logged next to the
@@ -785,8 +848,13 @@ def _attach_timestral_to_result(result: Dict[str, Any], coin: str, side: str) ->
       timestral_error: str | null
     """
     try:
-        from hermes_trader.agents.timestral_signal import get_timestral_signal_sync
-        sig = get_timestral_signal_sync(coin, side)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            from hermes_trader.agents.timestral_signal import get_timestral_signal_sync
+            sig = get_timestral_signal_sync(coin, side)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         result["timestral_median_pct"] = round(sig.median_pct * 10) / 10 if sig.median_pct is not None else None
         if sig.median_pct is not None:
             result["timestral_aligned"] = (
@@ -801,7 +869,10 @@ def _attach_timestral_to_result(result: Dict[str, Any], coin: str, side: str) ->
         result["timestral_error"] = str(e)
 
 
-def _attach_expert_select_to_result(result: Dict[str, Any], coin: str, side: str) -> None:
+def _attach_expert_select_to_result(
+        result: Dict[str, Any], coin: str, side: str, *,
+        signal: Any = _SIGNAL_NOT_PROVIDED,
+        signal_error: Optional[str] = None) -> None:
     """Attach compact MoiraiAgent expert-selection shadow fields to a trade
     result dict.
 
@@ -822,8 +893,13 @@ def _attach_expert_select_to_result(result: Dict[str, Any], coin: str, side: str
       expert_error: str | null
     """
     try:
-        from hermes_trader.agents.expert_select import peek_expert_select
-        sig = peek_expert_select(coin)
+        if signal is _SIGNAL_NOT_PROVIDED:
+            from hermes_trader.agents.expert_select import peek_expert_select
+            sig = peek_expert_select(coin)
+        elif signal_error is not None:
+            raise RuntimeError(signal_error)
+        else:
+            sig = signal
         if sig is None or sig.median_pct is None:
             result["expert_median_pct"] = None
             result["expert_aligned"] = None
@@ -841,6 +917,434 @@ def _attach_expert_select_to_result(result: Dict[str, Any], coin: str, side: str
         result["expert_aligned"] = None
         result["expert_selected_model"] = None
         result["expert_error"] = str(e)
+
+
+def _decision_signal_object_error(sig: Any, enabled: Optional[bool]) -> Optional[str]:
+    """Normalize a returned signal failure for a required nested read."""
+    if sig is None or enabled is False:
+        return None
+    error = getattr(sig, "error", None)
+    if error is None:
+        return None
+    if str(error) == "disabled":
+        return "disabled" if enabled is True else None
+    return str(error)
+
+
+def _decision_signal_read(
+        snapshot: Dict[str, Any], key: str, getter: Any,
+        coin: str, side: str, *, allow_read: bool = True,
+        enabled: Optional[bool] = None) -> Tuple[Any, Optional[str]]:
+    """Read one signal at most once for a decision and retain its error.
+
+    The snapshot is deliberately decision-local: a cached object and a cached
+    failure are both completed reads.  In particular, an uncached error must
+    not be retried by the outer result attachment.
+    """
+    error_key = f"_{key}_error"
+    if key in snapshot:
+        sig = snapshot[key]
+        error = snapshot.get(error_key)
+        if not allow_read and enabled is False:
+            # A disabled family is explicitly no-opinion, even if a stale
+            # error object was left by an earlier decision.
+            return sig, None
+        if not allow_read and enabled is not None:
+            if enabled and sig is None:
+                error = error or "signal_returned_none"
+            else:
+                object_error = _decision_signal_object_error(sig, enabled)
+                if object_error:
+                    error = error or object_error
+            if error:
+                snapshot[error_key] = error
+        return sig, error
+    if not allow_read:
+        # A read-only evaluation may consume an already-completed decision
+        # read, but a cache miss is not a read and must not be converted into
+        # a permanent error sentinel.  Ordinary partial snapshots may still
+        # perform the single lazy read later.
+        return None, "not_cached_in_decision"
+    try:
+        sig = getter(coin, side)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        snapshot[key] = None
+        snapshot[error_key] = error
+        return None, error
+    if enabled is None:
+        # Ordinary callers retain the legacy attachment behavior.  A nested
+        # read will normalize the object later using the resolved config.
+        snapshot[key] = sig
+        snapshot.pop(error_key, None)
+        return sig, None
+    object_error = _decision_signal_object_error(sig, enabled)
+    if enabled and sig is None:
+        object_error = "signal_returned_none"
+    snapshot[key] = sig
+    if object_error:
+        snapshot[error_key] = object_error
+    else:
+        snapshot.pop(error_key, None)
+    return sig, object_error
+
+
+_DECISION_SIGNAL_CACHE_MODULES = (
+    ("chronos", "hermes_trader.agents.chronos_signal", "chronos_signal"),
+    ("chronos3", "hermes_trader.agents.chronos3_signal", "chronos3_signal"),
+    ("timesfm", "hermes_trader.agents.timesfm_signal", "timesfm_signal"),
+    ("tirex", "hermes_trader.agents.tirex_signal", "tirex_signal"),
+    ("tirex2", "hermes_trader.agents.tirex2_signal", "tirex2_signal"),
+    ("timestral", "hermes_trader.agents.timestral_signal", "timestral_signal"),
+    ("expert", "hermes_trader.agents.expert_select", "expert_select"),
+)
+
+
+def _decision_signal_family_enabled(config: Dict[str, Any], key: str) -> bool:
+    """Resolve one family's enabled flag from the decision config snapshot."""
+    for signal_key, _module_name, config_key in _DECISION_SIGNAL_CACHE_MODULES:
+        if signal_key != key:
+            continue
+        raw_cfg = config.get(config_key) if isinstance(config, dict) else None
+        if not isinstance(raw_cfg, dict):
+            return False
+        enabled = raw_cfg.get("enabled", False)
+        return _as_enabled(enabled) if key == "chronos3" else bool(enabled)
+    return False
+
+
+def _disabled_decision_signal(coin: str, side: str) -> SimpleNamespace:
+    """A no-opinion object for a family disabled by the decision config."""
+    return SimpleNamespace(
+        coin=coin, side=side, error="disabled", median_pct=None,
+        spread_pct=None, q10_path_pct=None, q90_path_pct=None,
+        selected_model=None,
+    )
+
+
+def _cache_only_decision_snapshot(
+        snapshot: Dict[str, Any], coin: str, side: str,
+        config: Dict[str, Any],
+        cache_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Fill missing entries from existing caches, never from signal compute.
+
+    The snapshot is populated only at the runner-blocked accrual boundary.
+    Existing values and errors win; enabled cold entries stay absent so the
+    nested cache-only read fails honestly instead of starting a worker.
+    """
+    import importlib
+
+    for key, module_name, config_key in _DECISION_SIGNAL_CACHE_MODULES:
+        if key in snapshot:
+            continue
+        error_key = f"_{key}_error"
+        raw_cfg = config.get(config_key)
+        if raw_cfg is None:
+            raw_cfg = {}
+        if not isinstance(raw_cfg, dict):
+            snapshot[key] = None
+            snapshot[error_key] = f"invalid_{config_key}_config"
+            continue
+        enabled_raw = raw_cfg.get("enabled", False)
+        enabled = (_as_enabled(enabled_raw) if key == "chronos3"
+                   else bool(enabled_raw))
+        if not enabled:
+            snapshot[key] = _disabled_decision_signal(coin, side)
+            snapshot.pop(error_key, None)
+            continue
+        try:
+            ttl = float(raw_cfg.get("cache_ttl_seconds", 300))
+            if cache_raw is None:
+                module = importlib.import_module(module_name)
+                sig = module._cache_get(coin, ttl)
+            else:
+                entry = cache_raw.get(key)
+                sig = None
+                if isinstance(entry, dict) and "error" in entry:
+                    snapshot[key] = None
+                    snapshot[error_key] = str(entry["error"])
+                    continue
+                if isinstance(entry, dict) and "signal" in entry:
+                    try:
+                        age = time.time() - float(entry.get("ts"))
+                        if math.isfinite(age) and 0 <= age < ttl:
+                            sig = entry["signal"]
+                    except (TypeError, ValueError, OverflowError):
+                        sig = None
+        except Exception as exc:
+            snapshot[key] = None
+            snapshot[error_key] = f"{type(exc).__name__}: {exc}"
+            continue
+        if sig is not None:
+            snapshot[key] = sig
+            object_error = _decision_signal_object_error(sig, enabled)
+            if object_error:
+                snapshot[error_key] = object_error
+            else:
+                snapshot.pop(error_key, None)
+        else:
+            # An enabled cache miss is unread context, not a no-opinion read.
+            snapshot.pop(error_key, None)
+    return snapshot
+
+
+def _capture_decision_signal_cache_raw(coin: str) -> Dict[str, Any]:
+    """Copy signal cache entries before any deferred worker is dispatched."""
+    import importlib
+
+    raw: Dict[str, Any] = {}
+    for key, module_name, _config_key in _DECISION_SIGNAL_CACHE_MODULES:
+        try:
+            module = importlib.import_module(module_name)
+            entry = module._cache.get(coin)
+            # Freeze both the entry container and its nested signal/list data.
+            # A shallow dict copy still lets deferred workers mutate the cached
+            # signal while a decision snapshot is being evaluated.
+            raw[key] = copy.deepcopy(entry) if isinstance(entry, dict) else None
+        except Exception as exc:
+            raw[key] = {"error": f"{type(exc).__name__}: {exc}"}
+    return raw
+
+
+def _imported_signal_getter(module_name: str, function_name: str, *,
+                            takes_side: bool = True) -> Any:
+    """Import optional signal modules inside the cached-read error boundary."""
+    def getter(coin: str, side: str) -> Any:
+        import importlib
+        module = importlib.import_module(module_name)
+        fn = getattr(module, function_name)
+        return fn(coin, side) if takes_side else fn(coin)
+    return getter
+
+
+def _attach_runner_rejected_signals(
+        result: Dict[str, Any], coin: str, side: str,
+        config: Dict[str, Any], snapshot: Dict[str, Any], *,
+        allow_read: bool = True) -> None:
+    """Format result attachments from a decision-local signal snapshot.
+
+    Runner-rejected accrual attachments use ``allow_read=False`` and therefore
+    consume only completed decision reads.  Ordinary admissions may have a
+    partial snapshot, in which case a missing signal is read once and its
+    value/error is retained for later attachments.
+    """
+    def _safe_attach(attach: Any, *args: Any, **kwargs: Any) -> None:
+        try:
+            attach(*args, **kwargs)
+        except Exception as exc:
+            # Optional telemetry is fail-safe even if an attachment or an
+            # optional module import raises unexpectedly.
+            logger.debug(f"[executor] optional signal attachment failed: {exc}")
+
+    def _read(key: str, getter: Any) -> Tuple[Any, Optional[str]]:
+        return _decision_signal_read(
+            snapshot, key, getter, coin, side, allow_read=allow_read,
+            enabled=(_decision_signal_family_enabled(config, key)
+                     if not allow_read else None))
+
+    sig, err = _read("chronos", get_chronos_signal_sync)
+    _safe_attach(
+        _attach_chronos_to_result, result, coin, side,
+        config=config, signal=sig, signal_error=err)
+    sig, err = _read("chronos3", get_chronos3_signal_sync)
+    _safe_attach(
+        _attach_chronos3_to_result, result, coin, side, config,
+        signal=sig, signal_error=err)
+
+    sig, err = _read("timesfm", _imported_signal_getter(
+        "hermes_trader.agents.timesfm_signal", "get_timesfm_signal_sync"))
+    _safe_attach(
+        _attach_timesfm_to_result, result, coin, side,
+        signal=sig, signal_error=err)
+    sig, err = _read("tirex", _imported_signal_getter(
+        "hermes_trader.agents.tirex_signal", "get_tirex_signal_sync"))
+    _safe_attach(
+        _attach_tirex_to_result, result, coin, side,
+        signal=sig, signal_error=err)
+    sig, err = _read("tirex2", _imported_signal_getter(
+        "hermes_trader.agents.tirex2_signal", "get_tirex2_signal_sync"))
+    _safe_attach(
+        _attach_tirex2_to_result, result, coin, side,
+        signal=sig, signal_error=err)
+    sig, err = _read("timestral", _imported_signal_getter(
+        "hermes_trader.agents.timestral_signal", "get_timestral_signal_sync"))
+    _safe_attach(
+        _attach_timestral_to_result, result, coin, side,
+        signal=sig, signal_error=err)
+    sig, err = _read("expert", _imported_signal_getter(
+        "hermes_trader.agents.expert_select", "peek_expert_select",
+        takes_side=False))
+    _safe_attach(
+        _attach_expert_select_to_result, result, coin, side,
+        signal=sig, signal_error=err)
+
+
+def _attach_result_signals(
+        result: Dict[str, Any], coin: str, side: str,
+        config: Dict[str, Any], snapshot: Optional[Dict[str, Any]] = None) -> None:
+    """Attach signals once per decision, retaining legacy callers unchanged.
+
+    An accrual-armed decision carries a snapshot even when the runner admits.
+    Its blocked/shadow/executed result must consume the same values and cached
+    errors as the gate-side reads rather than invoking fresh getters.  Without
+    a snapshot, preserve the original attachment calls exactly.
+    """
+    if isinstance(snapshot, dict):
+        try:
+            _attach_runner_rejected_signals(
+                result, coin, side, config, snapshot, allow_read=True)
+        except Exception as exc:
+            logger.debug(f"[executor] snapshot signal attachment failed: {exc}")
+        return
+    _attach_chronos_to_result(result, coin, side)
+    _attach_chronos3_to_result(result, coin, side, config)
+    _attach_timesfm_to_result(result, coin, side)
+    _attach_tirex_to_result(result, coin, side)
+    _attach_tirex2_to_result(result, coin, side)
+    _attach_timestral_to_result(result, coin, side)
+    _attach_expert_select_to_result(result, coin, side)
+
+
+def run_model_signal_warmup(
+        coin: str, side: str, config: Dict[str, Any], *,
+        startup_config: Optional[Dict[str, Any]] = None,
+        include_models: bool = True,
+        shadow_config: Optional[Dict[str, Any]] = None,
+        model_enabled: Optional[Dict[str, bool]] = None) -> None:
+    """Launch the loop's model warm-ups and shadow gather exactly once.
+
+    The caller owns deferral; this function is only invoked synchronously on the
+    research/executor thread.  It must not be called from a nested read-only
+    probe, where a new daemon thread would not inherit the snapshot scope.
+    """
+    configs = [c for c in (config, startup_config) if isinstance(c, dict)]
+    launches = (
+        ("expert_select", "hermes_trader.agents.expert_select",
+         "get_expert_select_async"),
+        ("tirex_signal", "hermes_trader.agents.tirex_signal",
+         "get_tirex_signal_async"),
+        ("timestral_signal", "hermes_trader.agents.timestral_signal",
+         "get_timestral_signal_async"),
+        ("tirex2_signal", "hermes_trader.agents.tirex2_signal",
+         "get_tirex2_signal_async"),
+    )
+    for config_key, module_name, function_name in (
+            launches if include_models else ()):
+        if model_enabled is not None:
+            # The loop captures these decisions with HEAD's per-key config
+            # reads before deferring a worker.
+            enabled = bool(model_enabled.get(config_key, False))
+        else:
+            enabled = any(
+                isinstance((c.get(config_key) or {}), dict)
+                and bool((c.get(config_key) or {}).get("enabled", False))
+                for c in configs)
+        if not enabled:
+            continue
+        try:
+            import importlib
+            module = importlib.import_module(module_name)
+            getattr(module, function_name)(coin, side)
+        except Exception as exc:
+            logger.debug(f"[{config_key}] async fire skipped for {coin}: {exc}")
+    # The executor's legacy shadow launch uses the runtime config only.  Model
+    # warm-ups may additionally use startup config, but shadow enablement must
+    # not be introduced solely by that separate startup layer.
+    shadow_source = shadow_config if isinstance(shadow_config, dict) else config
+    shadow_enabled = (
+        isinstance(shadow_source.get("shadow_signals") or {}, dict)
+        and bool((shadow_source.get("shadow_signals") or {}).get("enabled", False)))
+    if shadow_enabled:
+        try:
+            from hermes_trader.agents.shadow_signals import run_shadow_async
+            shadow_cfg = shadow_source.get("shadow_signals") or {}
+            run_shadow_async(coin, side, shadow_cfg)
+        except Exception as exc:
+            logger.debug(f"[shadow-signals] dispatch failed (non-fatal): {exc}")
+
+
+def _resume_deferred_model_signal_warmup(
+        analysis: Dict[str, Any], *, flush: bool = True,
+        include_shadow: Optional[bool] = None) -> None:
+    """Consume an explicit pre-route worker handoff on every outer exit."""
+    marker = analysis.pop("_deferred_model_signal_warmup", None)
+    if not flush or not isinstance(marker, dict):
+        return
+    if include_shadow is None:
+        # Loop-created markers start with shadow unreachable.  The executor
+        # marks it reachable only when it reaches the legacy shadow launch.
+        include_shadow = bool(marker.get("shadow_reachable", True))
+    config = marker.get("config")
+    if not isinstance(config, dict):
+        config = read_agent_config() or {}
+    runtime_config = marker.get("runtime_config")
+    if marker.get("authority_read_failed"):
+        # The loop could not establish the deferral authority.  Use a fresh
+        # runtime read for the shadow worker, failing closed if it also fails.
+        try:
+            runtime_config = read_agent_config() or {}
+            if not isinstance(runtime_config, dict):
+                runtime_config = {}
+        except Exception:
+            runtime_config = {}
+    model_enabled = marker.get("model_enabled")
+    run_model_signal_warmup(
+        analysis.get("coin") or "unknown",
+        analysis.get("side", "long") or "long", config,
+        startup_config=marker.get("startup_config"),
+        shadow_config=(runtime_config if include_shadow else {}),
+        model_enabled=(model_enabled if isinstance(model_enabled, dict) else None))
+
+
+def _resume_deferred_shadow_warmup(analysis: Dict[str, Any]) -> None:
+    """Resume only the executor's free-signal worker for direct callers."""
+    marker = analysis.pop("_deferred_shadow_warmup", None)
+    if not isinstance(marker, dict):
+        return
+    config = marker.get("config")
+    if not isinstance(config, dict):
+        return
+    run_model_signal_warmup(
+        analysis.get("coin") or "unknown",
+        analysis.get("side", "long") or "long", config,
+        include_models=False)
+
+
+def _resume_deferred_workers(analysis: Dict[str, Any]) -> None:
+    """Resume each deferred worker once, preserving shadow reachability."""
+    if isinstance(analysis.get("_deferred_shadow_warmup"), dict):
+        _resume_deferred_model_signal_warmup(analysis, include_shadow=False)
+    else:
+        _resume_deferred_model_signal_warmup(analysis)
+    _resume_deferred_shadow_warmup(analysis)
+    analysis.pop("_runner_shadow_model_workers_launched", None)
+
+
+def _deferred_route_warmup_required(analysis: Dict[str, Any]) -> bool:
+    """Whether a non-executor route owns an accrual-deferred warm-up.
+
+    Ordinary non-armed markers retain the loop's legacy post-route flush.  An
+    accrual/authority-deferred marker must be consumed before this route's
+    synchronous signal reads, because no runner will consume it here.
+    """
+    for key in ("_deferred_model_signal_warmup", "_deferred_shadow_warmup"):
+        marker = analysis.get(key)
+        if not isinstance(marker, dict):
+            continue
+        if marker.get("authority_read_failed"):
+            return True
+        # The runtime snapshot is the authority when the loop supplied one;
+        # a merged config can still contain startup-only accrual settings.
+        runtime_config = marker.get("runtime_config")
+        sources = ((runtime_config,) if isinstance(runtime_config, dict)
+                   else (marker.get("config"),))
+        for source in sources:
+            if not isinstance(source, dict):
+                continue
+            if _runner_shadow_accrual_requested(
+                    source, outer_mode=str(source.get("mode", "OFF")).upper()):
+                return True
+    return False
 
 
 def _attach_llm_context_to_result(result: Dict[str, Any], analysis: Dict[str, Any]) -> None:
@@ -1016,7 +1520,9 @@ def open_path_markers(analysis: Dict[str, Any]) -> Dict[str, str] | None:
     return p or None
 
 
-def _override_conf_floor(config: Dict[str, Any], primary_model: str) -> Tuple[float, str]:
+def _override_conf_floor(
+        config: Dict[str, Any], primary_model: str,
+        profile: Optional[Dict[str, Any]] = None) -> Tuple[float, str]:
     """Confidence floor for the structural/whale PASS override (LONG upgrade).
 
     It is the SAME floor the classic ``confidence_gate`` will apply to this seat's
@@ -1025,10 +1531,61 @@ def _override_conf_floor(config: Dict[str, Any], primary_model: str) -> Tuple[fl
     override can never be built to clear a bar the gate then refuses. Default
     stays 0.70 for an unprofiled seat with no general bar configured.
     """
-    floor, src = effective_conf_floor(
-        config, "long", primary_model,
+    return _profile_conf_floor(
+        config, "long", primary_model, profile,
         general_key="min_ai_confidence", default_general=0.70)
-    return floor, src
+
+
+def _profile_gate_bars(
+        config: Dict[str, Any], model_name: str,
+        profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Merge an already-loaded profile without changing the public helper API."""
+    if profile is None:
+        return apply_seat_gate_bars(config, model_name)
+    if not isinstance(config, dict):
+        return config
+    name = str(model_name or "").strip()
+    if not name:
+        return config
+    bars = canonicalize_neutral_keys((profile or {}).get("gate_bars"))
+    if not isinstance(bars, dict) or not bars:
+        return config
+    out = canonicalize_neutral_keys(dict(config))
+    for key, bar in bars.items():
+        key = canonical_config_key(key)
+        if key == "tape_age_gate":
+            logger.warning(
+                f"[config] seat gate_bars {key} ignored for {name} — "
+                "global SHORT quality bar stays top-level")
+            continue
+        if is_neutral_config_key(key):
+            bar = canonicalize_neutral_keys(bar)
+        base = out.get(key)
+        out[key] = ({**base, **bar}
+                    if isinstance(base, dict) and isinstance(bar, dict) else bar)
+    return out
+
+
+def _profile_conf_floor(
+        config: Dict[str, Any], side: Any, model_name: str,
+        profile: Optional[Dict[str, Any]], *, general_key: str,
+        default_general: float) -> Tuple[float, str]:
+    """Resolve a floor from a loaded profile, or use the legacy reader."""
+    if profile is None:
+        return effective_conf_floor(
+            config, side, model_name, general_key=general_key,
+            default_general=default_general)
+    floor, source = effective_conf_floor(
+        config, side, "", general_key=general_key,
+        default_general=default_general)
+    side_l = str(side or "").strip().lower()
+    key = SEAT_SIDE_BAR_KEYS.get(side_l)
+    if key and str(model_name or "").strip():
+        raw_value = (profile or {}).get(key)
+        value = parse_confidence_floor(raw_value, allow_zero=False)
+        if value is not None:
+            return value, "seat_profile"
+    return floor, source
 
 
 def sl_basis_norm(raw: Any) -> str:
@@ -1250,26 +1807,1044 @@ def place_backup_stop(*, coin: str, is_buy: bool, size_in_coin: float, entry_px:
     return _fail_closed(out["error"])
 
 
-@_serialized
-@_with_decision_coin_cache
-def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Dict[str, Any]:
+def _runner_shadow_accrual_enabled(
+        config: Dict[str, Any], outer_mode: Optional[str] = None) -> bool:
+    """Return whether a runner-rejected *read-only* accrual is armed.
+
+    Absent/off is deliberately silent and preserves the old early return.  A
+    malformed block, a non-boolean enable value, or a requested live/off mode
+    warns and is inert.  The outer executor mode is also checked for OFF or
+    invalid admissions.  An explicit ``mode: shadow`` (or the default shadow
+    mode) under a live outer admission is a deliberate counterfactual request;
+    the nested boundary below still forces shadow posture and can never place
+    an order.
+    """
+    missing = object()
+    cfg = config.get("runner_rejected_shadow_accrual", missing)
+    # Absent and explicit false are the compatibility/off cases.  A present
+    # null or numeric zero is malformed configuration, not an off switch.
+    if cfg is missing or cfg is False:
+        return False
+    if not isinstance(cfg, dict):
+        logger.warning(
+            "[executor] runner_rejected_shadow_accrual malformed "
+            f"({cfg!r}) — expected an object — INERT")
+        return False
+    enabled = cfg.get("enabled", missing)
+    if enabled is missing:
+        logger.warning(
+            "[executor] runner_rejected_shadow_accrual enabled is missing — INERT")
+        return False
+    if enabled is False:
+        return False
+    if enabled is not True:
+        logger.warning(
+            "[executor] runner_rejected_shadow_accrual enabled "
+            f"({enabled!r}) is not boolean — INERT")
+        return False
+    mode = str(cfg.get("mode", "shadow")).strip().lower()
+    if mode != "shadow":
+        logger.warning(
+            "[executor] runner_rejected_shadow_accrual mode "
+            f"{mode!r} is not shadow — INERT (never an execution path)")
+        return False
+    if outer_mode is not None:
+        outer = str(outer_mode).upper()
+        if outer not in ("SHADOW", "LIVE"):
+            logger.warning(
+                "[executor] runner_rejected_shadow_accrual outer mode "
+                f"{outer!r} is not an explicit shadow request — INERT")
+            return False
+    return True
+
+
+def _runner_shadow_accrual_requested(
+        config: Dict[str, Any], outer_mode: Optional[str] = None) -> bool:
+    """Silently identify a valid arming request before the runner gate.
+
+    This is only for installing decision-local handoffs.  The public parser
+    above remains responsible for warnings on malformed values.
+    """
+    if outer_mode is not None and str(outer_mode).upper() not in ("SHADOW", "LIVE"):
+        return False
+    cfg = config.get("runner_rejected_shadow_accrual")
+    return (
+        isinstance(cfg, dict)
+        and cfg.get("enabled") is True
+        and str(cfg.get("mode", "shadow")).strip().lower() == "shadow"
+    )
+
+
+def _resolve_decision_snapshot(
+        analysis: Dict[str, Any], config: Dict[str, Any], *,
+        cached_primary_profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Resolve all seat-owned decision inputs once, without nested reads.
+
+    The returned config is the seat-merged snapshot.  Profile and floor fields
+    are carried alongside it so legacy hot readers are not called again by the
+    nested classic gates.
+    """
+    profiles: Dict[str, Dict[str, Any]] = {}
+    profile_files: Dict[str, Dict[str, Any]] = {}
+    raw_decision_voice_slot = None
+    if bool((config.get("decision_voice_gate") or {}).get("enabled", False)):
+        llm = config.get("llm") or {}
+        raw_decision_voice_slot = (
+            llm.get("decision_voice") if isinstance(llm, dict) else None)
+        # Load a referenced decision-voice profile into the same decision-local
+        # cache before resolving the answering seats.  This both avoids a second
+        # hot read and lets a differently named file be reused when its ``model``
+        # field identifies the primary or duelist seat.
+        if isinstance(raw_decision_voice_slot, dict) and (
+                "model_profile" in raw_decision_voice_slot):
+            filename = str(raw_decision_voice_slot.get("model_profile") or "").strip()
+            if filename not in profile_files:
+                profile_files[filename] = read_model_profile(filename) or {}
+
+    def profile_for(model: Any) -> Dict[str, Any]:
+        name = str(model or "").strip()
+        if not name:
+            return {}
+        if name not in profiles:
+            for filename, profile in profile_files.items():
+                if filename == name or str(
+                        profile.get("model") or "").strip().lower() == name.lower():
+                    profiles[name] = profile
+                    break
+            else:
+                profiles[name] = read_model_profile_for_model(name) or {}
+        return profiles[name]
+
+    primary_model = str(analysis.get("primary_model") or "").strip()
+    if cached_primary_profile is not None:
+        profiles[primary_model] = cached_primary_profile
+    primary_profile = profile_for(primary_model)
+    resolved = _profile_gate_bars(
+        config, primary_model, primary_profile) if primary_model else dict(config)
+    resolved = dict(resolved or {})
+    floor, floor_source = _profile_conf_floor(
+        resolved, analysis.get("side", "long") or "long", primary_model,
+        primary_profile, general_key="min_ai_confidence", default_general=0.8)
+
+    duel = analysis.get("duelist_at_entry") or {}
+    duelist_model = str(duel.get("model") or "").strip()
+    duelist_profile = profile_for(duelist_model)
+
+    # Decision-voice thresholds can also be profile-owned.  Resolve the slot
+    # once here; the nested trap-veto path consumes this value instead of
+    # calling resolve_model_slot/dv_gate_block again.
+    decision_voice_slot = None
+    if isinstance(raw_decision_voice_slot, dict) and (
+            "model_profile" in raw_decision_voice_slot):
+        filename = str(raw_decision_voice_slot.get("model_profile") or "").strip()
+        # Match resolve_model_slot's shallow merge exactly, but use the cached
+        # base profile rather than reading the file again.
+        decision_voice_slot = dict(profile_files[filename])
+        decision_voice_slot.update({
+            key: value for key, value in raw_decision_voice_slot.items()
+            if key != "model_profile"
+        })
+    elif raw_decision_voice_slot is not None or bool(
+            (config.get("decision_voice_gate") or {}).get("enabled", False)):
+        decision_voice_slot = resolve_model_slot(raw_decision_voice_slot)
+
+    return {
+        "config": resolved,
+        "primary_model": primary_model,
+        "primary_profile": primary_profile,
+        "duelist_model": duelist_model,
+        "duelist_profile": duelist_profile,
+        "confidence_floor": floor,
+        "confidence_floor_source": floor_source,
+        "decision_voice_slot": decision_voice_slot,
+    }
+
+
+def _rotation_open_positions(
+        state: Dict[str, Any], trade_ts: Optional[Dict[str, Any]] = None,
+        *, require_snapshot: bool = False) -> List[Dict[str, Any]]:
+    """Build the same ROE/age inputs used by live capital rotation."""
+    now_ms = time.time() * 1000
+    if require_snapshot:
+        if not isinstance(trade_ts, dict):
+            raise ValueError("missing pre-run latest-trade snapshot")
+    elif trade_ts is None:
+        trade_ts = memory.latest_trade_ts_by_coin(50)
+    open_positions = []
+    for position in (state.get("asset_positions") or []):
+        if not isinstance(position, dict):
+            continue
+        raw = position.get("position", {}) or {}
+        if not isinstance(raw, dict):
+            continue
+        coin = raw.get("coin")
+        if not coin:
+            continue
+        open_positions.append({
+            "coin": coin,
+            "roe_pct": float(raw.get("returnOnEquity", 0) or 0) * 100,
+            "age_minutes": (now_ms - trade_ts.get(coin, now_ms)) / 60000.0,
+        })
+    return open_positions
+
+
+def _capital_rotation_decision(
+        analysis: Dict[str, Any], config: Dict[str, Any],
+        blocked_reasons: List[str], state: Dict[str, Any],
+        trade_ts: Optional[Dict[str, Any]] = None,
+        *, require_snapshot: bool = False):
+    """Pure replacement decision shared by live rotation and shadow telemetry."""
+    rot = config.get("capital_rotation", {}) or {}
+    if not isinstance(rot, dict) or not bool(rot.get("enabled", False)):
+        return None
+    from hermes_trader.agents.rotation import decide_rotation
+    return decide_rotation(
+        candidate_coin=analysis.get("coin") or "",
+        candidate_composite=float(analysis.get("composite_score", 0) or 0),
+        blocked_reasons=blocked_reasons,
+        open_positions=_rotation_open_positions(
+            state, trade_ts=trade_ts, require_snapshot=require_snapshot),
+        min_candidate_composite=float(rot.get("min_candidate_composite", 40.0)),
+        min_hold_minutes=float(rot.get("min_hold_minutes", 30.0)),
+        protect_winner_roe_pct=float(rot.get("protect_winner_roe_pct", 3.0)),
+    )
+
+
+def _rotation_decision_dict(decision: Any) -> Optional[Dict[str, Any]]:
+    """Convert the pure rotation result to a JSON/log-friendly snapshot."""
+    if decision is None:
+        return None
+    if isinstance(decision, dict):
+        return dict(decision)
+    return {
+        key: getattr(decision, key, None)
+        for key in ("should_rotate", "evict_coin", "evict_roe_pct", "reason")
+    }
+
+
+def _daily_snapshot_for_probe(current_equity: float) -> Dict[str, Any]:
+    """Compute daily-PnL/halt context without touching the real singleton.
+
+    A shallow ``copy.copy(memory)`` would share lists, dictionaries, and the
+    lock.  Instead make a fresh AgentMemory shell and copy only the scalar
+    inputs used by daily arithmetic.  The class methods then operate on that
+    detached object, including UTC-roll and plausibility-filter behavior, while
+    the real memory singleton and its halt timer remain untouched.
+    """
+    from hermes_trader.agents.memory import AgentMemory
+
+    snapshot = AgentMemory.__new__(AgentMemory)
+    # This shell is a pure arithmetic input, not the persistent singleton.
+    # Mark it so the memory mutation barrier does not block detached daily math.
+    snapshot._decision_pure_computation = True
+    scalar_defaults = {
+        "_daily_pnl": 0.0,
+        "_peak_daily_pnl": 0.0,
+        "_start_of_day_equity": 0.0,
+        "_sod_contrib_baseline": 0.0,
+        "_day_start_ts": 0,
+        "_equity": 0.0,
+        "_last_eq_reading": 0.0,
+        "_last_eq_reading_ts": 0.0,
+        "_suspect_reading": 0.0,
+        "_suspect_first_ts": 0.0,
+        "_last_read_suspect": False,
+        "_daily_halt_until": 0,
+        "_daily_halt_day": "",
+    }
+    for name, default in scalar_defaults.items():
+        setattr(snapshot, name, getattr(memory, name, default))
+    snapshot._lock = threading.RLock()
+    snapshot._initialized = False
+    AgentMemory.track_daily_pnl(snapshot, float(current_equity))
+    return {
+        "daily_pnl": AgentMemory.get_daily_pnl(snapshot),
+        "peak_daily_pnl": AgentMemory.peak_daily_pnl(snapshot),
+        "halt_remaining_min": AgentMemory.daily_halt_remaining_min(snapshot),
+        "halt_armed_day": AgentMemory.daily_halt_armed_day(snapshot),
+        "last_read_suspect": AgentMemory.last_read_suspect(snapshot),
+    }
+
+
+def _decision_market_snapshot(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Copy market inputs supplied by the outer decision without reading HL.
+
+    Research already carries the perception mid as ``entry_px``.  Other sizing
+    inputs are optional decision-local handoffs; a missing value is deliberately
+    left missing so the nested probe reports an incomplete observation instead
+    of calling exchange/meta/universe readers and writing their caches.
+    """
+    snapshot: Dict[str, Any] = {}
+    for key in ("market_snapshot", "market"):
+        source = analysis.get(key)
+        if isinstance(source, dict):
+            snapshot.update(source)
+    aliases = {
+        "mid_price": ("mid_price", "mid", "entry_px"),
+        "atr_4h": ("atr_4h", "atr4h"),
+        "max_leverage": ("max_leverage", "maxLeverage"),
+        "sz_decimals": ("sz_decimals", "szDecimals"),
+        "px_decimals": ("px_decimals", "pxDecimals"),
+        "market_volume_24h_usd": (
+            "market_volume_24h_usd", "dayNtlVlm"),
+    }
+    for target, names in aliases.items():
+        if target in snapshot:
+            continue
+        for name in names:
+            if name in analysis and analysis[name] is not None:
+                snapshot[target] = analysis[name]
+                break
+    return snapshot
+
+
+def _snapshot_meta_candidates(coin: str) -> List[Dict[str, Any]]:
+    """Return fresh metadata entries without invoking any fetch helper."""
+    from hermes_trader.client import exchange, universe
+
+    dex = coin.split(":", 1)[0] if ":" in coin else None
+    candidates: List[Dict[str, Any]] = []
+    hit = exchange._META_CACHE.get(dex or "")
+    if isinstance(hit, (tuple, list)) and len(hit) == 2:
+        try:
+            age = time.time() - float(hit[0])
+            ttl = float(exchange._META_TTL_S)
+            fresh = math.isfinite(age) and age >= 0 and math.isfinite(ttl) and age < ttl
+        except (TypeError, ValueError, OverflowError):
+            fresh = False
+        if fresh and isinstance(hit[1], (list, tuple)):
+            candidates.extend(
+                entry for entry in hit[1]
+                if isinstance(entry, dict) and entry.get("name") == coin)
+
+    cache_path = (universe._CACHE_DIR / f"meta_{dex}.json") if dex else universe._UNIVERSE_CACHE_PATH
+    cached = universe._load_json_cached(cache_path, universe._CACHE_TTL_SECS)
+    if isinstance(cached, (tuple, list)) and len(cached) >= 2 \
+            and isinstance(cached[0], dict):
+        meta = cached[0]
+        for key in (coin, coin.split(":", 1)[-1]):
+            entry = meta.get(key)
+            if isinstance(entry, dict):
+                candidates.append(entry)
+    return candidates
+
+
+def _snapshot_volume(coin: str) -> Any:
+    """Read 24h volume from a fresh universe cache, never a static fallback."""
+    from hermes_trader.client import universe
+
+    dex = coin.split(":", 1)[0] if ":" in coin else None
+    paths = [universe._CACHE_DIR / f"meta_{dex}.json"] if dex else []
+    paths.append(universe._UNIVERSE_CACHE_PATH)
+    for path in paths:
+        cached = universe._load_json_cached(path, universe._CACHE_TTL_SECS)
+        if not (isinstance(cached, (tuple, list)) and len(cached) >= 2
+                and isinstance(cached[1], dict)):
+            continue
+        ctx = cached[1]
+        for key in (coin, coin.split(":", 1)[-1]):
+            entry = ctx.get(key)
+            if isinstance(entry, dict) and entry.get("dayNtlVlm") is not None:
+                return entry["dayNtlVlm"]
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+    raise SnapshotOnlyMarketError(
+        f"decision universe volume snapshot is missing or stale for {coin}")
+
+
+def _capture_outer_market_handoff(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture market inputs from existing snapshots, with no live I/O.
+
+    Missing, stale, malformed, or incomplete values are accrual errors.  The
+    nested probe never calls the ordinary exchange/universe fetch helpers and
+    never receives the legacy static volume or decimal defaults.
+    """
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    market = _decision_market_snapshot(analysis)
+    coin = analysis.get("coin")
+    if not coin:
+        raise SnapshotOnlyMarketError("decision market snapshot coin is missing")
+    if "mid_price" not in market:
+        raise SnapshotOnlyMarketError(
+            f"decision market snapshot mid_price is missing for {coin}")
+
+    # Use only fresh snapshot metadata for fields not supplied by the producer.
+    needed = {
+        "max_leverage": "maxLeverage",
+        "sz_decimals": "szDecimals",
+        "px_decimals": "pxDecimals",
+    }
+    candidates = None
+    for key, raw_key in needed.items():
+        if key in market:
+            continue
+        if candidates is None:
+            candidates = _snapshot_meta_candidates(coin)
+        for entry in candidates:
+            if entry.get(raw_key) is not None:
+                market[key] = entry[raw_key]
+                break
+        if key not in market:
+            raise SnapshotOnlyMarketError(
+                f"decision market metadata {raw_key} is missing or stale for {coin}")
+
+    if "market_volume_24h_usd" not in market:
+        market["market_volume_24h_usd"] = _snapshot_volume(coin)
+
+    # Validate supplied/captured values before the authoritative runner.  ATR
+    # may remain absent here: the nested probe computes it from the captured
+    # fresh 4h candle window, or raises an honest incomplete-snapshot error.
+    context = {"market_snapshot": market}
+    _probe_market_number(context, "mid_price", coin, positive=True)
+    _probe_market_int(context, "max_leverage", coin, positive=True)
+    _probe_market_int(context, "sz_decimals", coin)
+    _probe_market_int(context, "px_decimals", coin)
+    _probe_market_number(context, "market_volume_24h_usd", coin)
+    if "atr_4h" in market:
+        _probe_market_number(context, "atr_4h", coin, positive=True)
+    return market
+
+
+def _probe_market_number(
+        context: Dict[str, Any], key: str, coin: str, *,
+        positive: bool = False, minimum: float = 0.0) -> float:
+    """Read one validated value from the decision's market handoff."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    market = context.get("market_snapshot")
+    if not isinstance(market, dict):
+        raise SnapshotOnlyMarketError(
+            f"decision market snapshot is missing for {coin}")
+    raw = market.get(key)
+    if raw is None and isinstance(market.get(coin), dict):
+        raw = market[coin].get(key)
+    if raw is None or isinstance(raw, bool):
+        raise SnapshotOnlyMarketError(
+            f"decision market snapshot {key} is missing for {coin}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SnapshotOnlyMarketError(
+            f"decision market snapshot {key} is invalid for {coin}") from exc
+    if (not math.isfinite(value) or value < minimum
+            or (positive and value <= 0)):
+        raise SnapshotOnlyMarketError(
+            f"decision market snapshot {key} is invalid for {coin}")
+    return value
+
+
+def _probe_market_int(
+        context: Dict[str, Any], key: str, coin: str, *,
+        positive: bool = False, maximum: Optional[float] = None) -> int:
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    value = _probe_market_number(
+        context, key, coin, positive=positive, minimum=0.0)
+    if value != int(value) or (maximum is not None and value > maximum):
+        raise SnapshotOnlyMarketError(
+            f"decision market snapshot {key} is invalid for {coin}")
+    return int(value)
+
+
+def _probe_atr_4h(context: Dict[str, Any], coin: str) -> float:
+    """Compute ATR once from the captured 4h window, never from HTTP."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    market = context.get("market_snapshot")
+    if isinstance(market, dict) and "atr_4h" in market:
+        return _probe_market_number(context, "atr_4h", coin)
+    cache_snapshot = context.get("market_cache_snapshot")
+    if isinstance(cache_snapshot, dict):
+        from hermes_trader.client.hl_client import _read_only_candle_scope
+        with _read_only_candle_scope(snapshot=cache_snapshot):
+            candles = fetch_hl_candles(coin, interval="4h", count=24)
+    else:
+        candles = fetch_hl_candles(coin, interval="4h", count=24)
+    if len(candles) < 15:
+        raise SnapshotOnlyMarketError(
+            f"ATR candle snapshot {coin}|4h is incomplete")
+    true_ranges = []
+    for i in range(1, len(candles)):
+        current, previous = candles[i], candles[i - 1]
+        true_ranges.append(max(
+            current.h - current.l,
+            abs(current.h - previous.c),
+            abs(current.l - previous.c),
+        ))
+    if len(true_ranges) < 14:
+        raise SnapshotOnlyMarketError(
+            f"ATR candle snapshot {coin}|4h is incomplete")
+    atr = sum(true_ranges[:14]) / 14
+    for i in range(14, len(true_ranges)):
+        atr = (atr * 13 + true_ranges[i]) / 14
+    return float(atr)
+
+
+def _probe_min_order_size(price: float, sz_decimals: int) -> float:
+    tick = 10.0 ** (-sz_decimals)
+    return math.ceil((MIN_ORDER_USD / price) / tick) * tick
+
+
+def _probe_entry_size(
+        notional_usd: float, mid_price: float, sz_decimals: int) -> float:
+    size = max(
+        notional_usd / mid_price,
+        _probe_min_order_size(mid_price, sz_decimals),
+    )
+    return float(f"{size:.{sz_decimals}f}")
+
+
+def _guard_runner_shadow_probe(probe: bool, action: str) -> None:
+    """Fail closed if any future edit reaches a live action in a probe."""
+    if probe:
+        raise AssertionError(
+            f"runner-rejected shadow probe attempted live action: {action}")
+
+
+def _runner_gate_output_error(
+        gate_output: Any, *, allow_runner_entry_gate: bool = False) -> Optional[str]:
+    """Return why a nested gate result cannot support a complete verdict."""
+    if not isinstance(gate_output, dict):
+        return "gate_output_not_dict"
+    if type(gate_output.get("blocked")) is not bool:
+        return "gate_blocked_not_boolean"
+    block_reasons = gate_output.get("block_reasons")
+    if not isinstance(block_reasons, list):
+        return "gate_block_reasons_not_list"
+    results = gate_output.get("results")
+    if not _counter_regime_shadow_complete_result_map(
+            results, allow_runner_entry_gate=allow_runner_entry_gate):
+        return "incomplete_gate_result_map"
+    for key, value in results.items():
+        if not isinstance(value, dict) or type(value.get("pass")) is not bool:
+            return f"gate_result_pass_not_boolean:{key}"
+    failed = [key for key, value in results.items() if value["pass"] is False]
+    if gate_output["blocked"] != bool(failed):
+        return "gate_blocked_disagrees_with_results"
+    expected_reasons = [value.get("reason", key) for key, value in results.items()
+                        if value["pass"] is False]
+    if block_reasons != expected_reasons:
+        return "gate_block_reasons_disagree_with_results"
+    return None
+
+
+def _runner_shadow_probe_record(
+        result: Dict[str, Any], context: Dict[str, Any],
+        analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Build one honest accrual record from a probe result and its handoff."""
+    raw_gate_evaluated = context.get("gate_evaluated", False)
+    gate_evaluated = raw_gate_evaluated is True
+    error = context.get("error")
+    if "gate_evaluated" in context and type(raw_gate_evaluated) is not bool:
+        error = error or "gate_evaluated_not_boolean"
+    gate_output = context.get("gate_output")
+    if gate_output is None:
+        gate_output = {
+            "blocked": result.get("blocked"),
+            "block_reasons": result.get(
+                "block_reasons", result.get("blocked_by")),
+            "results": result.get("gate_results", context.get("gate_results")),
+        }
+    validation_error = None
+    if gate_evaluated:
+        validation_error = _runner_gate_output_error(
+            gate_output, allow_runner_entry_gate=True)
+        if validation_error:
+            # Do not claim that a complete gate evaluation happened when the
+            # result map was partial or internally contradictory.
+            gate_evaluated = False
+            error = validation_error
+    if result.get("executed"):
+        status = "error"
+        error = "probe_execution_guard_failed"
+    elif error:
+        status = "incomplete" if validation_error == "incomplete_gate_result_map" else "error"
+    elif not gate_evaluated:
+        status = "pre_gate_blocked"
+    elif gate_output.get("blocked"):
+        status = "gate_blocked"
+    else:
+        status = "gate_pass"
+
+    blocked = (gate_output.get("block_reasons")
+               if isinstance(gate_output, dict) else None)
+    if blocked is None:
+        blocked = result.get("blocked_by", context.get("blocked_by", []))
+    if isinstance(blocked, (list, tuple)):
+        blocked = list(blocked)
+    elif blocked:
+        blocked = [blocked]
+    else:
+        blocked = []
+    gate_results = (gate_output.get("results")
+                    if isinstance(gate_output, dict) else None)
+    if not isinstance(gate_results, dict):
+        gate_results = result.get("gate_results", context.get("gate_results", {}))
+    if not isinstance(gate_results, dict):
+        gate_results = {}
+    reason = result.get("reason") or context.get("reason")
+    if not reason and blocked:
+        reason = "; ".join(str(item) for item in blocked)
+    if not reason and status == "gate_pass":
+        reason = "shadow_mode_would_execute"
+    if not reason and error:
+        reason = str(error)
+    record: Dict[str, Any] = {
+        "analysis_id": analysis.get("id"),
+        "mode": "SHADOW",
+        "status": status,
+        "reason": reason,
+        "blocked_by": blocked,
+        "gate_results": gate_results,
+        "gate_evaluated": gate_evaluated,
+        "rotation_retry": bool(context.get("rotation_retry", False)),
+    }
+    for key in ("occupancy", "sizing", "replacement", "replacement_error", "daily"):
+        if key in context:
+            record[key] = context[key]
+    daily = context.get("daily")
+    if isinstance(daily, dict):
+        # Keep both a nested context and flat join fields for offline consumers.
+        for key in ("daily_pnl", "peak_daily_pnl", "halt_remaining_min",
+                    "halt_armed_day", "kill_threshold_usd", "last_read_suspect"):
+            if key in daily:
+                record[key] = daily[key]
+    if error:
+        record["error"] = str(error)
+    return record
+
+
+def _capture_decision_memory_snapshot(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Read each decision-local ledger/cooldown input once, before the runner."""
+    cooldown_floor = copy.deepcopy(memory.cooldown_floor_ts_by_coin())
+    recent_trades = copy.deepcopy(memory.get_recent_trades(100) or [])
+    latest_trade_ts = copy.deepcopy(memory.latest_trade_ts_by_coin(50) or {})
+    if not isinstance(cooldown_floor, dict) or not isinstance(recent_trades, list) \
+            or not isinstance(latest_trade_ts, dict):
+        raise TypeError("decision memory snapshot has an invalid shape")
+    return {
+        "cooldown_floor_ts_by_coin": cooldown_floor,
+        "recent_trades": recent_trades,
+        "latest_trade_ts_by_coin": latest_trade_ts,
+        "last_trade_time": cooldown_floor.get(analysis.get("coin")),
+    }
+
+
+def _capture_runner_shadow_handoff(
+        analysis: Dict[str, Any], profile_snapshot: Dict[str, Any],
+        signal_snapshot: Dict[str, Any], *,
+        market_handoff: Optional[Dict[str, Any]] = None,
+        capture_account: bool = True) -> Dict[str, Any]:
+    """Capture the complete observation before the authoritative runner.
+
+    This is deliberately a separate handoff from the ordinary runner-pass
+    context.  Account and cache copies are made without entering the read-only
+    market scope, so the outer runner retains its normal cache behavior.
+    """
+    from hermes_trader.client.hl_client import (
+        _capture_market_snapshot, _decision_account_capture_scope,
+        _decision_snapshot_capture_scope,
+    )
+
+    if market_handoff is None:
+        with _decision_snapshot_capture_scope():
+            market = _capture_outer_market_handoff(analysis)
+        # Capture the ledger once before the runner.  The runner and nested
+        # probe both consume this exact pre-decision occupancy map.
+        with _decision_snapshot_capture_scope():
+            cache = _capture_market_snapshot(
+                decision_market=market, ledger_open=None, account_state=None)
+        cache["decision_market"] = copy.deepcopy(market)
+    else:
+        cache = copy.deepcopy(market_handoff)
+        market = copy.deepcopy(cache["decision_market"])
+    if not isinstance(cache.get("decision_memory_snapshot"), dict):
+        cache["decision_memory_snapshot"] = _capture_decision_memory_snapshot(analysis)
+
+    user = None
+    account = None
+    if capture_account:
+        user = resolve_user_address()
+        if user is None:
+            raise ValueError("runner shadow account user is unavailable")
+        with _decision_account_capture_scope():
+            account = fetch_account_state(user, include_hip3=True)
+        if not isinstance(account, dict):
+            raise TypeError("runner shadow account snapshot is not an object")
+        account = copy.deepcopy(account)
+        cache["account_state"] = account
+    memory_snapshot = cache["decision_memory_snapshot"]
+    return {
+        "user": user,
+        "account_snapshot": account,
+        "market_snapshot": market,
+        "market_cache_snapshot": cache,
+        "profile_snapshot": profile_snapshot,
+        "signal_snapshot": signal_snapshot,
+        "config": profile_snapshot.get("config"),
+        "cooldown_floor_ts_by_coin": copy.deepcopy(
+            memory_snapshot["cooldown_floor_ts_by_coin"]),
+        "recent_trades": copy.deepcopy(memory_snapshot["recent_trades"]),
+        "latest_trade_ts_by_coin": copy.deepcopy(
+            memory_snapshot["latest_trade_ts_by_coin"]),
+        "last_trade_time": memory_snapshot["last_trade_time"],
+    }
+
+
+def _run_runner_shadow_probe(
+        analysis: Dict[str, Any], context: Dict[str, Any],
+        rotation_retry: bool) -> Dict[str, Any]:
+    """Run the private nested implementation and finalize its accrual record."""
+    context["rotation_retry"] = bool(rotation_retry)
+    try:
+        required = (
+            "user", "account_snapshot", "market_snapshot",
+            "market_cache_snapshot", "profile_snapshot", "signal_snapshot",
+            "config",
+        )
+        missing = [key for key in required if key not in context]
+        if missing:
+            raise ValueError(
+                "missing pre-runner shadow handoff: " + ", ".join(missing))
+        if not isinstance(context["account_snapshot"], dict):
+            raise TypeError("account state snapshot is not an object")
+        if not isinstance(context["market_snapshot"], dict):
+            raise TypeError("decision market snapshot is not an object")
+        if not isinstance(context["market_cache_snapshot"], dict):
+            raise TypeError("decision market cache snapshot is not an object")
+        with _read_only_candle_scope(
+                decision_market=context.get("market_snapshot"),
+                ledger_open=context.get("ledger_open_with_lane"),
+                account_state=context.get("account_snapshot"),
+                snapshot=context["market_cache_snapshot"]):
+            result = _maybe_execute_impl(analysis, rotation_retry, context)
+            from hermes_trader.client.hl_client import _snapshot_error
+            snapshot_error = _snapshot_error()
+            if snapshot_error:
+                # Some legacy annotation readers intentionally swallow data
+                # gaps.  A snapshot violation is different: it must not be
+                # converted into a complete gate_pass after the fact.
+                context["error"] = f"snapshot_only_market_read: {snapshot_error}"
+                context["gate_evaluated"] = False
+                result = {
+                    "executed": False, "mode": "SHADOW",
+                    "analysis_id": analysis.get("id"),
+                    "reason": f"runner_shadow_probe_error ({snapshot_error})",
+                }
+    except Exception as exc:  # observational probe must not break live admission
+        context["error"] = f"{type(exc).__name__}: {exc}"
+        result = {
+            "executed": False,
+            "mode": "UNKNOWN",
+            "analysis_id": analysis.get("id"),
+            "reason": f"runner_shadow_probe_error ({type(exc).__name__}: {exc})",
+        }
+    if not isinstance(result, dict):
+        context["error"] = "probe_returned_non_dict"
+        result = {
+            "executed": False, "mode": "UNKNOWN",
+            "analysis_id": analysis.get("id"),
+            "reason": "runner_shadow_probe_error (non-dict result)",
+        }
+    result = dict(result)
+    record = _runner_shadow_probe_record(result, context, analysis)
+    if result.get("executed"):
+        result["executed"] = False
+        result["reason"] = "runner_shadow_probe_execution_guard_failed"
+        record["status"] = "error"
+        record["error"] = "probe_execution_guard_failed"
+    result["runner_shadow_accrual"] = record
+    return result
+
+
+def _authoritative_runner_shadow_accrual(
+        record: Any, analysis: Dict[str, Any], runner_block: str,
+        rotation_retry: bool) -> Dict[str, Any]:
+    """Validate a probe record and bind it to the outer decision identity."""
+    if not isinstance(record, dict):
+        record = {"status": "error", "error": "malformed_accrual_record"}
+    else:
+        record = dict(record)
+    schema_errors = []
+    status = record.get("status")
+    valid_status = isinstance(status, str) and status in {
+        "gate_pass", "gate_blocked", "pre_gate_blocked", "error", "incomplete"}
+    if not valid_status:
+        schema_errors.append("invalid_status")
+    if type(record.get("gate_evaluated")) is not bool:
+        schema_errors.append("gate_evaluated_not_boolean")
+    if not isinstance(record.get("gate_results"), dict):
+        schema_errors.append("gate_results_not_object")
+    if not isinstance(record.get("blocked_by"), list):
+        schema_errors.append("blocked_by_not_list")
+    if not isinstance(record.get("mode"), str):
+        schema_errors.append("mode_not_string")
+    claimed_gate_verdict = isinstance(status, str) and status in {
+        "gate_pass", "gate_blocked"}
+    incoherent_evaluation = (
+        isinstance(status, str)
+        and status in {"pre_gate_blocked", "incomplete"}
+        and record.get("gate_evaluated") is True
+    )
+    if incoherent_evaluation:
+        schema_errors.append("non_verdict_status_with_gate_evaluation")
+    if type(record.get("gate_evaluated")) is not bool:
+        record["gate_evaluated"] = False
+    if not isinstance(record.get("gate_results"), dict):
+        record["gate_results"] = {}
+    if not isinstance(record.get("blocked_by"), list):
+        record["blocked_by"] = []
+    gate_validation_error = None
+    if record.get("gate_evaluated") is True:
+        gate_validation_error = _runner_gate_output_error({
+            "blocked": bool(record["blocked_by"]),
+            "block_reasons": record["blocked_by"],
+            "results": record["gate_results"],
+        }, allow_runner_entry_gate=True)
+    elif claimed_gate_verdict:
+        schema_errors.append("gate_verdict_without_evaluation")
+    if gate_validation_error:
+        schema_errors.append(gate_validation_error)
+    if claimed_gate_verdict:
+        expected_status = "gate_blocked" if record["blocked_by"] else "gate_pass"
+        if record["status"] != expected_status:
+            schema_errors.append("status_disagrees_with_blocked_by")
+    if schema_errors:
+        record["status"] = "error"
+        prior_error = record.get("error")
+        record["error"] = "; ".join(
+            str(part) for part in (
+                prior_error, "invalid_accrual_schema: " + ";".join(schema_errors))
+            if part)
+        if gate_validation_error or claimed_gate_verdict or incoherent_evaluation:
+            record["gate_evaluated"] = False
+    # These are outer-decision fields, never probe-supplied join keys.
+    record["runner_reason"] = runner_block
+    record["analysis_id"] = analysis["id"]
+    record["rotation_retry"] = bool(rotation_retry)
+    record["mode"] = "SHADOW"
+    return record
+
+
+def _emit_runner_shadow_accrual(
+        analysis: Dict[str, Any], runner_block: str,
+        accrual: Dict[str, Any]) -> None:
+    """Emit exactly one dedicated, joinable line for a rejected decision."""
+    import json
+
+    def field(value, default, limit=1000):
+        text = _shadow_log_text(value, default)
+        if len(text) > limit:
+            return text[:limit] + " … [truncated]"
+        return text
+
+    if not isinstance(accrual, dict):
+        accrual = {"status": "error", "error": "malformed_accrual_record"}
+    coin = field(analysis.get("coin"), "unknown")
+    side = field(analysis.get("side", "long") or "long", "long").upper()
+    analysis_id = field(analysis.get("id"), "na")
+    parts = [
+        f"[gate][RUNNER-REJECTED][SHADOW] FULL-GATE ACCRUAL {coin} {side}",
+        f"analysis_id={analysis_id}",
+        f"runner={field(runner_block, 'runner_gate_blocked')}",
+        f"status={field(accrual.get('status', 'error'), 'error')}",
+    ]
+    if accrual.get("reason"):
+        parts.append(f"downstream={field(accrual['reason'], 'unknown')}")
+    if accrual.get("error"):
+        parts.append(f"error={field(accrual['error'], 'unknown')}")
+    if accrual.get("blocked_by"):
+        blocked = "; ".join(str(item) for item in accrual["blocked_by"])
+        parts.append(f"blocked_by={field(blocked, 'none')}")
+    if accrual.get("gate_results"):
+        try:
+            rendered = json.dumps(accrual["gate_results"], sort_keys=True, default=str)
+        except Exception:
+            rendered = str(accrual["gate_results"])
+        parts.append(f"gate_results={field(rendered, '{}')}")
+    occupancy = accrual.get("occupancy") or {}
+    if occupancy:
+        parts.append(
+            f"occupancy={occupancy.get('position_count', '?')} "
+            f"open_notional={occupancy.get('total_open_notional_usd', '?')} "
+            f"equity={occupancy.get('aggregate_equity_usd', '?')}")
+    sizing = accrual.get("sizing") or {}
+    if sizing:
+        parts.append(
+            f"sizing=notional:{sizing.get('trade_notional_usd', '?')} "
+            f"lev:{sizing.get('leverage', '?')} atr:{sizing.get('atr_4h', '?')}")
+    replacement = accrual.get("replacement")
+    if replacement:
+        parts.append(
+            f"replacement=rotate:{replacement.get('should_rotate')} "
+            f"evict:{replacement.get('evict_coin')} "
+            f"roe:{replacement.get('evict_roe_pct')} "
+            f"reason:{field(replacement.get('reason'), 'none')}")
+    elif accrual.get("replacement_error"):
+        parts.append(f"replacement_error={field(accrual['replacement_error'], 'unknown')}")
+    else:
+        parts.append("replacement=none")
+    daily = accrual.get("daily") or {}
+    if daily:
+        parts.append(
+            f"daily=pnl:{daily.get('daily_pnl', '?')} "
+            f"peak:{daily.get('peak_daily_pnl', '?')} "
+            f"halt:{daily.get('halt_remaining_min', '?')} "
+            f"armed:{daily.get('halt_armed_day', '?')} "
+            f"kill:{daily.get('kill_threshold_usd', '?')} "
+            f"suspect:{daily.get('last_read_suspect', False)}")
+    parts.append(f"rotation_retry={accrual.get('rotation_retry', False)}")
+    parts.append("— NOT executing")
+    message = _shadow_log_text(" ".join(parts), "accrual")
+    if len(message) > 9000:
+        message = message[:9000] + " … [truncated]"
+    logger.warning(message)
+
+
+def _flush_deferred_signal_warmup(fn):
+    """Flush legacy markers left by non-armed paths on public exits.
+
+    Accrual-armed markers are removed by the implementation and are never
+    left for this wrapper to launch on a blocked or exceptional exit.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            analysis = args[0] if args else kwargs.get("analysis")
+            if isinstance(analysis, dict):
+                _resume_deferred_workers(analysis)
+    return wrapper
+
+
+def maybe_execute(
+        analysis: Dict[str, Any], _rotation_retry: bool = False,
+        _decision_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Execute an analysis through risk gates and into the market.
 
     `_rotation_retry` is set on the single self-retry after capital rotation
     closed a weak position to free room — it blocks a second rotation so we can
-    never loop.
+    never loop. `_runner_shadow_probe` is an internal nested, read-only full-gate
+    evaluation for a runner-rejected candidate; it can never place an order or
+    perform a rotation.
     """
-    config = read_agent_config()
+    _runner_shadow_probe = _decision_context is not None
+    accrual_model_marker = None
+    accrual_shadow_marker = None
+    if _runner_shadow_probe:
+        # A nested probe never launches workers, even if its analysis copy
+        # inherited the outer deferral marker.
+        analysis.pop("_deferred_model_signal_warmup", None)
+        analysis.pop("_deferred_shadow_warmup", None)
+    else:
+        # Remove deferred markers before any config/read/early-return path can
+        # reach the public finally-flush.  Non-armed callers restore them below;
+        # accrual-armed callers hold them locally until the runner decides.
+        accrual_model_marker = analysis.pop("_deferred_model_signal_warmup", None)
+        accrual_shadow_marker = analysis.pop("_deferred_shadow_warmup", None)
+    probe_context = (_decision_context
+                     if isinstance(_decision_context, dict) else {})
+    _probe_config = probe_context.get("config")
+    decision_profile_snapshot = None
+    decision_signal_snapshot = None
+    decision_primary_profile = None
+    if _runner_shadow_probe:
+        # Never fall back to a fresh config read for a nested probe.  Besides
+        # avoiding duplicate I/O, this makes a missing handoff fail closed
+        # instead of accidentally turning the probe into a live admission.
+        if not isinstance(_probe_config, dict):
+            probe_context["error"] = "missing_or_invalid_config_snapshot"
+            config = {}
+        else:
+            # One decision must use one config snapshot, including seat gate bars.
+            config = dict(_probe_config)
+        decision_profile_snapshot = probe_context.get("profile_snapshot")
+        profile_snapshot_error = _validate_decision_profile_snapshot(
+            decision_profile_snapshot)
+        if profile_snapshot_error:
+            probe_context["error"] = profile_snapshot_error
+        decision_signal_snapshot = probe_context.get("signal_snapshot")
+        if not isinstance(decision_signal_snapshot, dict):
+            probe_context["error"] = "missing_decision_signal_snapshot"
+        if "last_trade_time" not in probe_context:
+            probe_context["error"] = "missing_cooldown_snapshot"
+        if "loss_cooldown_remaining_min" not in probe_context:
+            probe_context["error"] = "missing_loss_cooldown_snapshot"
+        if "loss_cooldown_allowed" not in probe_context:
+            probe_context["error"] = "missing_loss_cooldown_outcome"
+    else:
+        config = read_agent_config()
     if not isinstance(config, dict):
         config = {}
     mode = str(config.get("mode", "OFF")).upper()
+    _accrual_armed_outer = (
+        not _runner_shadow_probe
+        and _runner_shadow_accrual_requested(config, outer_mode=mode))
+    if not _runner_shadow_probe and not _accrual_armed_outer:
+        # Preserve the legacy non-armed handoff and config-flip reconciliation.
+        if isinstance(accrual_model_marker, dict):
+            analysis["_deferred_model_signal_warmup"] = accrual_model_marker
+        if isinstance(accrual_shadow_marker, dict):
+            analysis["_deferred_shadow_warmup"] = accrual_shadow_marker
+    deferred = (
+        accrual_model_marker if _accrual_armed_outer
+        else analysis.get("_deferred_model_signal_warmup")
+    )
+    if isinstance(deferred, dict):
+        # Reconcile every loop/executor config flip.  If accrual is now off,
+        # resume only the model workers immediately; the ordinary shadow launch
+        # below will use this executor config at its legacy location.
+        authority_read_failed = bool(deferred.get("authority_read_failed"))
+        deferred["runtime_config"] = dict(config)
+        if authority_read_failed:
+            # A transient loop read failure may have recorded false enablement
+            # for a startup-disabled worker.  The executor's successful read is
+            # newer authority; re-resolve against it plus the startup config.
+            deferred["config"] = dict(config)
+            deferred["model_enabled"] = None
+        deferred.pop("authority_read_failed", None)
+        if not _accrual_armed_outer:
+            _resume_deferred_model_signal_warmup(
+                analysis, include_shadow=False)
+    worker_guard_error = None
+    if (_accrual_armed_outer
+            and not accrual_model_marker
+            and analysis.get("_runner_shadow_model_workers_launched")):
+        # A hot flip from loop-OFF to executor-ON cannot retroactively defer
+        # already-launched workers.  Refuse the nested probe honestly rather
+        # than letting it inherit caches those workers may have warmed.
+        worker_guard_error = "model_workers_already_launched"
 
-    if mode == "OFF":
-        return {
-            "executed": False, "mode": mode,
-            "analysis_id": analysis["id"], "reason": "mode_off",
-        }
-    shadow_mode = mode == "SHADOW"
+    if _runner_shadow_probe:
+        outer_mode = mode
+        if probe_context.get("error"):
+            return {
+                "executed": False, "mode": "SHADOW",
+                "analysis_id": analysis["id"],
+                "reason": f"runner_shadow_probe_error ({probe_context['error']})",
+            }
+        if not _runner_shadow_accrual_enabled(config, outer_mode=outer_mode):
+            probe_context["error"] = "invalid_config_snapshot"
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": "runner_shadow_probe_error (invalid_config_snapshot)",
+            }
+        # The accrual is explicitly a shadow counterfactual even when the
+        # outer admission was LIVE.  Never let that outer mode reach an order.
+        mode = "SHADOW"
+        shadow_mode = True
+    else:
+        shadow_mode = mode == "SHADOW"
+        if mode == "OFF":
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"], "reason": "mode_off",
+            }
+
+    if _runner_shadow_probe:
+        probe_context.setdefault("rotation_retry", bool(_rotation_retry))
 
     # Fail closed on a malformed dsl_exit block BEFORE any order can be placed
     # (independent review deleg_7b772f90): bool("false")-style truthiness used to
@@ -1328,8 +2903,51 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # news WOULD say about this candidate, to validate them forward before any is
     # allowed to gate entries. Fire-and-forget on a daemon thread so it can NEVER
     # add latency or amplify the execute hot path. Gated + hot-read reversible.
+    # Capture the nested signal/market handoff before any worker can be
+    # resumed.  Accrual-armed workers remain deferred until the runner outcome;
+    # non-armed callers retain their legacy launch location below.
+    if not _runner_shadow_probe:
+        probe_context = None
+        snapshot_error = worker_guard_error
+        pre_run_handoff = None
+        early_signal_cache_raw = None
+        if worker_guard_error is not None:
+            decision_signal_snapshot = {}
+        elif _accrual_armed_outer:
+            try:
+                early_signal_cache_raw = _capture_decision_signal_cache_raw(
+                    analysis.get("coin") or "unknown")
+                # Freeze market caches before workers can warm candle/regime
+                # stores, but do not perform an account API read until the
+                # runner boundary is known to be reachable.
+                pre_run_handoff = _capture_runner_shadow_handoff(
+                    analysis, {}, {}, capture_account=False)
+            except Exception as _snapshot_e:
+                snapshot_error = f"{type(_snapshot_e).__name__}: {_snapshot_e}"
+                decision_signal_snapshot = {}
+                analysis.pop("_decision_profile_snapshot", None)
+                analysis.pop("_decision_signal_snapshot", None)
+
+    shadow_dispatched = False
+    if not _runner_shadow_probe and not _accrual_armed_outer:
+        if isinstance(analysis.get("_deferred_shadow_warmup"), dict):
+            try:
+                analysis["_deferred_shadow_warmup"]["config"] = dict(config)
+                _resume_deferred_shadow_warmup(analysis)
+                shadow_dispatched = True
+            except Exception as _warmup_e:
+                logger.debug(f"[warmup] deferred shadow dispatch failed: {_warmup_e}")
     _shadow_cfg = config.get("shadow_signals") or {}
-    if bool(_shadow_cfg.get("enabled", False)):
+    if _accrual_armed_outer:
+        # A direct executor caller has no loop marker.  Create the same handoff
+        # locally so a runner-pass decision can launch shadow exactly once after
+        # the authoritative decision; a blocked decision discards it.
+        if accrual_shadow_marker is None:
+            accrual_shadow_marker = {}
+        accrual_shadow_marker["config"] = dict(config)
+    elif (not _runner_shadow_probe
+            and bool(_shadow_cfg.get("enabled", False))
+            and not shadow_dispatched):
         try:
             from hermes_trader.agents.shadow_signals import run_shadow_async
             run_shadow_async(analysis["coin"], analysis.get("side", "long"), _shadow_cfg)
@@ -1356,17 +2974,44 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _enf = None
     _base_override_composite = float(config.get("force_execute_composite", 40))
     override_composite = _base_override_composite
-    try:
-        from hermes_trader.agents.shadow_signals import enforce_signals
-        _enf = enforce_signals(analysis["coin"], "long", config)
-        if _enf and _enf.boost:
-            _delta = float((config.get("signal_enforcement") or {}).get("boost_bar_delta", 4))
-            override_composite = max(0.0, _base_override_composite - _delta)
-            logger.info(f"[executor] signal BOOST on {analysis['coin']}: "
-                        f"override bar {_base_override_composite:.0f}→{override_composite:.0f} "
-                        f"({_enf.boost_reason})")
-    except Exception as _enf_e:
-        logger.debug(f"[executor] signal enforcement failed (non-fatal): {_enf_e}")
+    if _runner_shadow_probe:
+        # Reuse the outer admission's enforcement result and effective boost
+        # bar; do not call enforce_signals a second time in the nested path.
+        _enf = probe_context.get("enforcement")
+        try:
+            override_composite = float(
+                probe_context.get("override_composite", _base_override_composite))
+        except (TypeError, ValueError, OverflowError):
+            override_composite = _base_override_composite
+    if not _runner_shadow_probe:
+        # The outer admission already resolved signal enforcement. Repeating it
+        # in the nested probe could duplicate cache work or shadow side effects.
+        try:
+            from hermes_trader.agents.shadow_signals import enforce_signals
+            _enf = enforce_signals(analysis["coin"], "long", config)
+            if _enf and _enf.boost:
+                _delta = float((config.get("signal_enforcement") or {}).get("boost_bar_delta", 4))
+                override_composite = max(0.0, _base_override_composite - _delta)
+                logger.info(f"[executor] signal BOOST on {analysis['coin']}: "
+                            f"override bar {_base_override_composite:.0f}→{override_composite:.0f} "
+                            f"({_enf.boost_reason})")
+        except Exception as _enf_e:
+            logger.debug(f"[executor] signal enforcement failed (non-fatal): {_enf_e}")
+            if _accrual_armed_outer:
+                snapshot_error = (
+                    f"signal_enforcement: {type(_enf_e).__name__}: {_enf_e}")
+        if _accrual_armed_outer and snapshot_error is None:
+            # A failed/malformed enforcement observation is not a no-opinion
+            # gate input.  Keep the authoritative runner rejection, but do not
+            # claim a complete nested gate evaluation from a missing snapshot.
+            required_enforcement = ("veto", "boost", "veto_reason", "boost_reason")
+            if (_enf is None
+                    or not all(hasattr(_enf, key) for key in required_enforcement)
+                    or type(_enf.veto) is not bool
+                    or type(_enf.boost) is not bool
+                    or not isinstance(_enf.veto_reason, str)
+                    or not isinstance(_enf.boost_reason, str)):
+                snapshot_error = "invalid signal enforcement snapshot"
     override_min_slow_burn = int(config.get("force_execute_slow_burn_count", 2))
     # whale_force_execute gates whether a whale signal alone can upgrade a PASS.
     whale_fired = bool(analysis.get("whale_signal")) and bool(config.get("whale_force_execute", False))
@@ -1501,8 +3146,26 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # general bar (the third `min_ai_confidence` consumer) would upgrade the
         # override to e.g. 0.60 while the gate blocks at the profile's
         # entry_min_confidence 0.65 — silently killing the bucket this protects.
+        # The structural floor is needed before the runner gate.  Pre-resolve
+        # only the primary profile for an accrual-armed outer decision; the
+        # full snapshot remains later, after this override has set side=LONG.
+        _profile_snapshot = probe_context.get("profile_snapshot") \
+            if _runner_shadow_probe else analysis.get("_decision_profile_snapshot")
+        if isinstance(_profile_snapshot, dict):
+            _primary_profile = _profile_snapshot.get("primary_profile", {}) or {}
+            decision_primary_profile = _primary_profile
+        elif not _runner_shadow_probe and _runner_shadow_accrual_requested(
+                config, outer_mode=mode):
+            if decision_primary_profile is None:
+                _primary_model = str(analysis.get("primary_model") or "")
+                decision_primary_profile = (
+                    read_model_profile_for_model(_primary_model) or {}
+                    if _primary_model else {})
+            _primary_profile = decision_primary_profile
+        else:
+            _primary_profile = None
         _conf_floor, _conf_floor_src = _override_conf_floor(
-            config, str(analysis.get("primary_model") or ""))
+            config, str(analysis.get("primary_model") or ""), _primary_profile)
         logger.info(
             f"[executor] Structural override on {analysis['coin']}: "
             f"AI PASS but {trigger} → upgrading to LONG conf {_conf_floor:.2f} "
@@ -1541,8 +3204,24 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # not the quality filter that happened to run first (2026-08-26 ZEC: the
     # 180min cooldown was armed but the log read runner_gate_blocked, which
     # looked like the cooldown "wasn't working" — it was, just masked).
-    _lc_remaining = memory.loss_cooldown_remaining_min(analysis["coin"])
-    if _lc_remaining > 0:
+    # The outer admission already enforced loss cooldown before the runner
+    # gate. The nested probe must not repeat its reads or shadow accrual line.
+    if _runner_shadow_probe:
+        _lc_remaining = float(probe_context["loss_cooldown_remaining_min"])
+    else:
+        _lc_remaining = memory.loss_cooldown_remaining_min(analysis["coin"])
+    # The outer admission already enforced this preflight.  The nested value is
+    # carried for the accrual; an explicitly blocked outer outcome is reported
+    # as a pre-gate refusal rather than being silently discarded.
+    if _runner_shadow_probe and not probe_context.get("loss_cooldown_allowed", False):
+        reason = (f"loss_cooldown ({analysis['coin']} closed at a loss recently — "
+                  f"{_lc_remaining:.0f}min remaining)")
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"], "reason": reason,
+            "blocked_by": [reason],
+        }
+    if _lc_remaining > 0 and not _runner_shadow_probe:
         # Momentum-continuation re-entry: if the name has reclaimed above where it
         # stopped us (resumed uptrend, strong composite), bypass the anti-revenge
         # cooldown — that's a run we got shaken out of, not a falling knife.
@@ -1570,42 +3249,292 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # One tape-age observation per decision, shared by runner and classic.
     # Keep the handoff on the decision dict so existing two-argument runner
     # gate mocks/callers remain compatible.
-    _tape_age_cache: Dict[str, Any] = {}
+    _prior_tape_cache = analysis.get("_tape_age_cache")
+    if _runner_shadow_probe:
+        # Never consume the outer dict by shallow alias: the runner may mutate
+        # it after its own observation.  The handoff is an independent copy.
+        _prior_tape_cache = probe_context.get("tape_age_cache")
+        _tape_age_cache: Dict[str, Any] = (
+            copy.deepcopy(_prior_tape_cache)
+            if isinstance(_prior_tape_cache, dict) else {}
+        )
+    else:
+        _tape_age_cache: Dict[str, Any] = (
+            _prior_tape_cache if isinstance(_prior_tape_cache, dict) else {}
+        )
     analysis["_tape_age_cache"] = _tape_age_cache
+    # Fallback for a runner path that does not perform a tape-age read.  The
+    # runner records its own observation separately below.
+    _pre_run_tape_age_cache = copy.deepcopy(_tape_age_cache)
     _sidestep_bypasses_runner = (
         bool(analysis.get("sidestep_override"))
         and bool(_runner_cfg.get("bypass_sidestep_overrides", False))
     )
-    if not _sidestep_bypasses_runner:
+    runner_block = ""
+    runner_shadow_accrual = None
+    if _runner_shadow_probe:
+        # The outer admission already evaluated the runner. Skip it here but
+        # retain the shared tape-age handoff for the classic GateContext.
+        runner_block = ""
+    elif not _sidestep_bypasses_runner:
+        # Probe-only markers must never change the authoritative runner's
+        # runtime config, profile reads, or lazy signal ingestion.
+        analysis.pop("_decision_profile_snapshot", None)
+        analysis.pop("_decision_signal_snapshot", None)
+        if worker_guard_error is not None:
+            # Keep the outer result telemetry snapshot-only on this guarded
+            # accrual boundary; no nested probe is allowed to inherit workers.
+            decision_signal_snapshot = {}
+        elif _accrual_armed_outer and snapshot_error is None:
+            try:
+                if not isinstance(early_signal_cache_raw, dict):
+                    raise ValueError("missing pre-worker signal cache snapshot")
+                decision_profile_snapshot = _resolve_decision_snapshot(
+                    analysis, config,
+                    cached_primary_profile=decision_primary_profile)
+                if not isinstance(decision_profile_snapshot, dict):
+                    raise ValueError("missing resolved decision snapshot")
+                decision_signal_snapshot = {}
+                _cache_only_decision_snapshot(
+                    decision_signal_snapshot,
+                    analysis.get("coin") or "unknown",
+                    analysis.get("side", "long") or "long",
+                    decision_profile_snapshot["config"],
+                    cache_raw=early_signal_cache_raw)
+                # Add the account observation only at the runner boundary;
+                # reuse the pre-worker market/cache snapshot captured above.
+                pre_run_handoff = _capture_runner_shadow_handoff(
+                    analysis, decision_profile_snapshot, decision_signal_snapshot,
+                    market_handoff=pre_run_handoff["market_cache_snapshot"],
+                    capture_account=True)
+            except Exception as _snapshot_e:
+                # Resolving an observation must not displace the runner's own
+                # authoritative decision.  Record the failure instead of probing.
+                snapshot_error = f"{type(_snapshot_e).__name__}: {_snapshot_e}"
+                decision_profile_snapshot = None
+                # A failed observation must not leak probe-resolved profile or
+                # signal markers into the authoritative runner call.
+                analysis.pop("_decision_profile_snapshot", None)
+                analysis.pop("_decision_signal_snapshot", None)
+                # Keep a decision-local cache-only snapshot.  The legacy
+                # attachment branch would otherwise issue fresh synchronous
+                # signal reads after the authoritative runner rejection.
+                decision_signal_snapshot = {}
         try:
-            runner_block = _runner_entry_block_reason(analysis, config)
+            from hermes_trader.client.hl_client import _decision_occupancy_scope
+            initial_occupancy = None
+            if isinstance(pre_run_handoff, dict):
+                initial_cache = pre_run_handoff.get("market_cache_snapshot")
+                if isinstance(initial_cache, dict):
+                    initial_occupancy = initial_cache.get("ledger_open_with_lane")
+            with _decision_occupancy_scope(initial_occupancy) as _occupancy_snapshot:
+                runner_block = _runner_entry_block_reason(analysis, config)
+            if runner_block and _runner_shadow_accrual_enabled(config, outer_mode=mode):
+                if snapshot_error is not None:
+                    error_context = dict(pre_run_handoff or {})
+                    error_context.update({
+                        "error": snapshot_error,
+                        "rotation_retry": bool(_rotation_retry),
+                    })
+                    runner_shadow_accrual = _runner_shadow_probe_record(
+                        {
+                            "executed": False, "mode": "SHADOW",
+                            "analysis_id": analysis["id"],
+                            "reason": f"runner_shadow_probe_error ({snapshot_error})",
+                        }, error_context, analysis)
+                    runner_shadow_accrual["status"] = "error"
+                else:
+                    if pre_run_handoff is None:
+                        raise ValueError("missing pre-runner shadow handoff")
+                    # Hand off the already-computed admission context.  The
+                    # cooldown floor is read once here and consumed by the
+                    # nested classic gate rather than read a second time.
+                    probe_context = dict(pre_run_handoff)
+                    captured_cache = probe_context.get("market_cache_snapshot") or {}
+                    probe_context.update({
+                        "enforcement": _enf,
+                        "override_composite": override_composite,
+                        "loss_cooldown_remaining_min": _lc_remaining,
+                        "loss_cooldown_allowed": True,
+                        "tape_age_cache": copy.deepcopy(
+                            analysis.get("_decision_tape_age_snapshot")
+                            if isinstance(analysis.get("_decision_tape_age_snapshot"), dict)
+                            else _pre_run_tape_age_cache),
+                        "rotation_retry": bool(_rotation_retry),
+                        "ledger_open_with_lane": copy.deepcopy(
+                            captured_cache.get("ledger_open_with_lane", {})),
+                    })
+                    probe_context["profile_snapshot"] = decision_profile_snapshot
+                    probe_context["signal_snapshot"] = decision_signal_snapshot
+                    probe_context["config"] = decision_profile_snapshot["config"]
+                    cache_snapshot = probe_context.get("market_cache_snapshot")
+                    if isinstance(cache_snapshot, dict):
+                        # Keep the captured cache intact; only refresh the
+                        # decision-local market/account references.
+                        cache_snapshot["decision_market"] = copy.deepcopy(
+                            probe_context["market_snapshot"])
+                        cache_snapshot["account_state"] = copy.deepcopy(
+                            probe_context["account_snapshot"])
+                    try:
+                        if not isinstance(decision_profile_snapshot, dict):
+                            raise ValueError("missing resolved decision snapshot")
+                        if not isinstance(decision_signal_snapshot, dict):
+                            raise ValueError("missing decision signal snapshot")
+                        if "last_trade_time" not in probe_context \
+                                or not isinstance(probe_context.get("cooldown_floor_ts_by_coin"), dict):
+                            raise ValueError("missing pre-run cooldown snapshot")
+                        probe = _run_runner_shadow_probe(
+                            dict(analysis), probe_context, _rotation_retry)
+                        if not isinstance(probe, dict):
+                            raise TypeError("probe returned a non-dict result")
+                        if probe.get("executed"):
+                            raise AssertionError("probe_execution_guard_failed")
+                        if isinstance(probe.get("runner_shadow_accrual"), dict):
+                            runner_shadow_accrual = probe["runner_shadow_accrual"]
+                        else:
+                            runner_shadow_accrual = _runner_shadow_probe_record(
+                                probe, probe_context, analysis)
+                    except Exception as _probe_e:
+                        # Accrual is observational: a broken probe can never
+                        # change the already-decided live runner rejection.
+                        error_context = dict(probe_context or {})
+                        error_context["error"] = f"{type(_probe_e).__name__}: {_probe_e}"
+                        runner_shadow_accrual = _runner_shadow_probe_record(
+                            {
+                                "executed": False, "mode": mode,
+                                "analysis_id": analysis["id"],
+                                "reason": f"runner_shadow_probe_error ({_probe_e})",
+                            }, error_context, analysis)
+                        runner_shadow_accrual["status"] = "error"
+        except Exception as _setup_e:
+            # Cache handoff/setup failures are observational too.  Once the
+            # runner has returned a block, preserve that authoritative result
+            # and attach an honest error accrual instead of escaping maybe_execute.
+            if not runner_block:
+                raise
+            error_context = dict(probe_context or {})
+            error_context["error"] = f"{type(_setup_e).__name__}: {_setup_e}"
+            runner_shadow_accrual = _runner_shadow_probe_record(
+                {
+                    "executed": False, "mode": mode,
+                    "analysis_id": analysis["id"],
+                    "reason": f"runner_shadow_probe_error ({_setup_e})",
+                }, error_context, analysis)
+            runner_shadow_accrual["status"] = "error"
         finally:
             analysis.pop("_tape_age_cache", None)
+            analysis.pop("_decision_tape_age_snapshot", None)
+            analysis.pop("_decision_profile_snapshot", None)
+            analysis.pop("_decision_signal_snapshot", None)
+            analysis.pop("_runner_shadow_model_workers_launched", None)
+        if not runner_block:
+            # The resolved profile/config and pre-run observations are exclusively
+            # for a possible nested probe.  A runner-pass decision returns to the
+            # legacy ordinary path rather than changing its downstream reads.
+            decision_profile_snapshot = None
+            decision_signal_snapshot = None
+            pre_run_handoff = None
+            if not _runner_shadow_probe:
+                # No nested probe remains on this path.  Restart deferred workers
+                # before downstream gates so runner-pass behavior does not inherit
+                # a delayed-worker cache state.
+                if _accrual_armed_outer:
+                    # These markers were held locally throughout the runner
+                    # decision.  Restore them only now, after a pass/bypass, and
+                    # consume them immediately so the public finally-flush is a
+                    # no-op rather than a second launch.
+                    if isinstance(accrual_model_marker, dict):
+                        analysis["_deferred_model_signal_warmup"] = accrual_model_marker
+                    if isinstance(accrual_shadow_marker, dict):
+                        analysis["_deferred_shadow_warmup"] = accrual_shadow_marker
+                _resume_deferred_workers(analysis)
         if runner_block:
+            # An accrual-armed rejection discards deferred workers along with
+            # the private runner handoffs.  A defensive deferral created after
+            # a loop config-read failure is resumed on ordinary paths instead.
+            if _accrual_armed_outer:
+                analysis.pop("_deferred_model_signal_warmup", None)
+                analysis.pop("_deferred_shadow_warmup", None)
             coin = analysis.get("coin") or "unknown"
             side = analysis.get("side", "long") or "long"
             result = {
                 "executed": False, "mode": mode,
                 "analysis_id": analysis["id"], "reason": runner_block,
             }
-            _attach_chronos_to_result(result, coin, side)
-            _attach_chronos3_to_result(result, coin, side, config)
-            _attach_timesfm_to_result(result, coin, side)
-            _attach_tirex_to_result(result, coin, side)
-            _attach_tirex2_to_result(result, coin, side)
-            _attach_timestral_to_result(result, coin, side)
-            _attach_expert_select_to_result(result, coin, side)
+            if runner_shadow_accrual is not None:
+                try:
+                    runner_shadow_accrual = _authoritative_runner_shadow_accrual(
+                        runner_shadow_accrual, analysis, runner_block, _rotation_retry)
+                except Exception as _record_e:
+                    # A malformed probe record must never displace the live
+                    # runner rejection, even if validation itself is broken.
+                    runner_shadow_accrual = {
+                        "status": "error", "gate_evaluated": False,
+                        "gate_results": {}, "blocked_by": [], "mode": "SHADOW",
+                        "analysis_id": analysis["id"],
+                        "runner_reason": runner_block,
+                        "rotation_retry": bool(_rotation_retry),
+                        "error": (
+                            f"invalid_accrual_record: "
+                            f"{type(_record_e).__name__}: {_record_e}"),
+                    }
+                result["runner_rejected_shadow_accrual"] = runner_shadow_accrual
+            if isinstance(decision_signal_snapshot, dict):
+                try:
+                    # Once the probe has run, the outer result is telemetry:
+                    # reuse completed entries but never read a fresh signal
+                    # after the authoritative runner verdict.
+                    _attach_runner_rejected_signals(
+                        result, coin, side,
+                        (decision_profile_snapshot["config"]
+                         if isinstance(decision_profile_snapshot, dict) else config),
+                        decision_signal_snapshot,
+                        allow_read=runner_shadow_accrual is None)
+                except Exception as _signal_attach_e:
+                    # Optional telemetry must never displace the authoritative
+                    # runner rejection (including an import failure).
+                    logger.debug(
+                        f"[executor] runner-rejected signal attachment failed: {_signal_attach_e}")
+            else:
+                try:
+                    _attach_chronos_to_result(result, coin, side)
+                    _attach_chronos3_to_result(result, coin, side, config)
+                    _attach_timesfm_to_result(result, coin, side)
+                    _attach_tirex_to_result(result, coin, side)
+                    _attach_tirex2_to_result(result, coin, side)
+                    _attach_timestral_to_result(result, coin, side)
+                    _attach_expert_select_to_result(result, coin, side)
+                except Exception as _signal_attach_e:
+                    logger.debug(
+                        f"[executor] runner-rejected legacy signal attachment failed: {_signal_attach_e}")
+            if runner_shadow_accrual is not None:
+                try:
+                    _emit_runner_shadow_accrual(
+                        analysis, runner_block, runner_shadow_accrual)
+                except Exception as _emit_e:
+                    # Observation must never displace the authoritative runner
+                    # rejection, even if a logging backend fails.
+                    logger.warning(
+                        f"[executor] runner-rejected accrual emission failed: {_emit_e}")
             return result
 
     # Sidestep bypasses the runner; either way the temporary handoff key is
-    # gone before any later early return or ledger snapshot.
-    analysis.pop("_tape_age_cache", None)
+    # gone before any later early return or ledger snapshot. A nested probe
+    # keeps it until GateContext construction so runner/classic share one read.
+    if not _runner_shadow_probe:
+        analysis.pop("_tape_age_cache", None)
+        analysis.pop("_decision_tape_age_snapshot", None)
+        # Resume warm-up only after the authoritative runner has passed (or
+        # been bypassed).  This is before ordinary gate-side/attachment reads.
+        _resume_deferred_shadow_warmup(analysis)
+        _resume_deferred_model_signal_warmup(analysis)
 
     # Decision-voice entry trap-veto (clef-gate scope Change 2) — same site
     # and same forensics path as the runner gate; shadow_mode logs the
     # would-be-block and lets the trade through (decision_voice.py observer
     # must be armed for this to ever see a trap scalar; fail-open without it).
-    dv_block = _dv_trap_veto_reason(analysis, config)
+    dv_block = _dv_trap_veto_reason(
+        analysis, config, profile_snapshot=decision_profile_snapshot)
     if dv_block:
         coin = analysis.get("coin") or "unknown"
         side = analysis.get("side", "long") or "long"
@@ -1613,18 +3542,30 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "executed": False, "mode": mode,
             "analysis_id": analysis["id"], "reason": dv_block,
         }
-        _attach_chronos_to_result(result, coin, side)
-        _attach_chronos3_to_result(result, coin, side, config)
-        _attach_timesfm_to_result(result, coin, side)
-        _attach_tirex_to_result(result, coin, side)
-        _attach_tirex2_to_result(result, coin, side)
-        _attach_timestral_to_result(result, coin, side)
-        _attach_expert_select_to_result(result, coin, side)
+        if not _runner_shadow_probe:
+            if isinstance(decision_signal_snapshot, dict):
+                _attach_result_signals(
+                    result, coin, side, config, decision_signal_snapshot)
+            else:
+                _attach_chronos_to_result(result, coin, side)
+                _attach_chronos3_to_result(result, coin, side, config)
+                _attach_timesfm_to_result(result, coin, side)
+                _attach_tirex_to_result(result, coin, side)
+                _attach_tirex2_to_result(result, coin, side)
+                _attach_timestral_to_result(result, coin, side)
+                _attach_expert_select_to_result(result, coin, side)
         return result
 
-    # Idempotency: don't double-execute
+    # Idempotency: don't double-execute.  The nested probe consumes the
+    # recent-trade snapshot captured before the authoritative runner.
+    if _runner_shadow_probe:
+        recent_trades = probe_context.get("recent_trades")
+        if not isinstance(recent_trades, list):
+            raise ValueError("missing pre-run recent-trade snapshot")
+    else:
+        recent_trades = memory.get_recent_trades(100)
     already = next(
-        (t for t in memory.get_recent_trades(100)
+        (t for t in recent_trades
          if t.get("analysis_id") == analysis["id"] and t.get("size_usd", 0) > 0),
         None,
     )
@@ -1635,7 +3576,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "order_id": already.get("order_id"),
         }
 
-    user = resolve_user_address()
+    user = (probe_context.get("user") if _runner_shadow_probe
+            else resolve_user_address())
 
     # HIP-3 dex-balance preflight: dexes are separate clearinghouses, so
     # refuse cleanly when the target dex truly has no funds. Distinguish a
@@ -1643,7 +3585,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # so account aggregation does not start another marketd ladder; a valid
     # zero-equity response retains the legacy retries instead.
     coin_for_dex_check = analysis["coin"]
-    if ":" in coin_for_dex_check:
+    if ":" in coin_for_dex_check and not _runner_shadow_probe:
         dex_name = coin_for_dex_check.split(":", 1)[0]
         from hermes_trader.client.hl_client import (
             _http_post, _parse_dex_clearinghouse_state)
@@ -1704,7 +3646,14 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _target_dex = analysis["coin"].split(":", 1)[0] if ":" in analysis["coin"] else ""
 
     def _read_state() -> tuple[dict, float, float]:
-        st = fetch_account_state(user, include_hip3=True) or {}
+        if _runner_shadow_probe:
+            st = probe_context.get("account_snapshot")
+            if not isinstance(st, dict):
+                raise TypeError("account state snapshot is not an object")
+        else:
+            st = fetch_account_state(user, include_hip3=True) or {}
+        if _runner_shadow_probe and not isinstance(st, dict):
+            raise TypeError("account state is not an object")
         logger.info(f"[executor] raw account state: equity={st.get('equity')!r} main_equity={st.get('main_equity')!r} available={st.get('available')!r} spot_usdc={st.get('spot_usdc')!r}")
         deq = st.get("dex_equity") or {}
         dav = st.get("dex_available") or {}
@@ -1725,12 +3674,18 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # For unified accounts: spot USDC is shared margin for perps.
         # If perp equity is 0 but we have spot USDC, treat it as available.
         spot_usdc = float(st.get("spot_usdc", 0) or 0)
-        if eq == 0.0 and spot_usdc > 0:
+        if eq == 0.0 and spot_usdc > 0 and not (
+                _runner_shadow_probe and _target_dex):
             logger.info(f"[executor] Unified account detected — using spot_usdc={spot_usdc:.2f} as equity")
             eq = spot_usdc
             av = max(av, spot_usdc)
 
         logger.info(f"[executor] resolved equity={eq:.2f} available={av:.2f} target_dex={_target_dex or 'main'}")
+        if _runner_shadow_probe:
+            for label, value in (("equity", eq), ("available", av),
+                                 ("spot USDC", spot_usdc)):
+                if not math.isfinite(value):
+                    raise ValueError(f"{label} is not finite")
         return st, eq, av
 
     def _target_read_failed(state: dict) -> bool:
@@ -1750,7 +3705,43 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "analysis_id": analysis["id"],
             "reason": "equity_unavailable (invalid aggregate account state)",
         }
-    for _attempt in range(2):
+    if _runner_shadow_probe and _target_dex:
+        # The aggregate read already contains the target clearinghouse.  Use
+        # its dex breakdown for the preflight instead of issuing the legacy
+        # second clearinghouseState POST.  Missing/failed and valid zero are
+        # deliberately different outcomes.
+        deq = state.get("dex_equity") or {}
+        dav = state.get("dex_available") or {}
+        failed_dexes = state.get("failed_dexes") or set()
+        queried_dexes = state.get("queried_dexes")
+        if (not isinstance(deq, dict) or not isinstance(dav, dict)
+                or _target_dex in failed_dexes
+                or (queried_dexes is not None
+                    and _target_dex not in queried_dexes)
+                or _target_dex not in deq or _target_dex not in dav):
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": f"equity_unavailable (dex preflight failed: {_target_dex})",
+            }
+        try:
+            dex_value = float(deq[_target_dex])
+        except (TypeError, ValueError, OverflowError):
+            dex_value = 0.0
+        if not math.isfinite(dex_value) or dex_value < 1.0:
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": (
+                    f"hip3_dex_underfunded ({_target_dex}: ${dex_value:.2f}). "
+                    f"Transfer USDC to '{_target_dex}' via the HL frontend."
+                ),
+            }
+    # A nested probe has exactly one account view.  Repeating a zero-equity read
+    # from that same snapshot cannot recover a transient value, so disable
+    # retries; the ordinary outer path retains its legacy two retries.
+    for _attempt in range(
+            0 if _runner_shadow_probe else 2):
         # A genuine zero-equity response may be transient, so retain the
         # legacy retries. A failed target/main read has already exhausted the
         # marketd ladder; do not multiply that ladder through more reads.
@@ -1786,7 +3777,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # resolution; fall back to aggregate only on a degraded/missing breakdown (equity<=0).
     # (Upstream 729be391cac3.) `agg_equity` stays for the aggregate exposure/gross caps.
     size_equity = float(equity) if (equity or 0) > 0 else agg_equity
-    if equity <= 0 and shadow_mode:
+    if equity <= 0 and shadow_mode and not _runner_shadow_probe:
         # Shadow stack (t_0070017c; audit deleg_32900028 finding 1): the
         # throwaway account reads equity/available == 0 BY DESIGN (that's the
         # never-funded fence). Returning equity_unavailable HERE — before gate
@@ -1814,7 +3805,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         return {
             "executed": False, "mode": mode,
             "analysis_id": analysis["id"],
-            "reason": "equity_unavailable (live account state returned 0 after retries)",
+            "reason": (
+                "equity_unavailable (nested account snapshot returned 0; no retries)"
+                if _runner_shadow_probe else
+                "equity_unavailable (live account state returned 0 after retries)"
+            ),
         }
 
     # Free-margin floor: leave headroom for maintenance + slippage so HL
@@ -1833,8 +3828,20 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # `equity` (which is kept main-only for margin sizing). Using main-only here
     # poisoned daily_pnl/peak vs the heartbeat's aggregate — it read ~$30 low and
     # spuriously fired the daily give-back breaker (saw day $24 vs true $54).
-    memory.track_daily_pnl(agg_equity)
-    daily_pnl = memory.get_daily_pnl()
+    if _runner_shadow_probe:
+        # Compute the same daily arithmetic on a copy. The real singleton must
+        # not be advanced by a candidate the live runner already rejected.
+        _daily = _daily_snapshot_for_probe(agg_equity)
+        daily_pnl = _daily["daily_pnl"]
+        peak_daily_pnl = _daily["peak_daily_pnl"]
+        _probe_halt_remaining = _daily["halt_remaining_min"]
+        _probe_halt_armed_day = _daily["halt_armed_day"]
+    else:
+        memory.track_daily_pnl(agg_equity)
+        daily_pnl = memory.get_daily_pnl()
+        peak_daily_pnl = memory.peak_daily_pnl()
+        _probe_halt_remaining = None
+        _probe_halt_armed_day = ""
 
     # Daily-halt timer policy (pairs with daily_loss_kill_switch): arm when
     # the day breaches the equity-relative kill threshold; clear early when
@@ -1845,12 +3852,47 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     from hermes_trader.agents.risk_gates import effective_daily_kill_usd
     from datetime import datetime as _dt_halt, timezone as _tz_halt
     _kill_thr = effective_daily_kill_usd(config, agg_equity)
+    if _runner_shadow_probe and _daily.get("last_read_suspect"):
+        # AgentMemory rejected this equity reading as implausible.  Its old
+        # daily PnL is therefore not a valid gate input, and arming/clearing a
+        # halt from it would manufacture a counterfactual state transition.
+        probe_context["daily"] = {
+            "daily_pnl": daily_pnl,
+            "peak_daily_pnl": peak_daily_pnl,
+            "halt_remaining_min": float(_probe_halt_remaining or 0.0),
+            "halt_armed_day": _probe_halt_armed_day,
+            "kill_threshold_usd": _kill_thr,
+            "last_read_suspect": True,
+            "aggregate_equity_usd": agg_equity,
+        }
+        probe_context["error"] = "suspect_equity_read"
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"],
+            "reason": "runner_shadow_probe_error (suspect equity read; daily PnL unavailable)",
+        }
+    _probe_halt_effective = (
+        float(_probe_halt_remaining or 0.0) if _runner_shadow_probe else None)
     if _kill_thr > 0:
         _halt_cfg = config.get("daily_loss_halt") or {}
         _halt_min = float(_halt_cfg.get("halt_min", 360) or 360)
         _rel_band = float(_halt_cfg.get("release_band_pct", 0.5) or 0.5)
         _today_utc = _dt_halt.now(_tz_halt.utc).strftime("%Y-%m-%d")
-        if daily_pnl <= -_kill_thr:
+        if _runner_shadow_probe:
+            # Mirror arm/clear as pure context arithmetic. In particular, an
+            # early release must not leave a stale active halt in the probe,
+            # but the probe must never write the live halt timer itself.
+            _probe_halt_effective = float(_probe_halt_remaining or 0.0)
+            if daily_pnl <= -_kill_thr:
+                if _probe_halt_effective <= 0:
+                    _probe_halt_effective = _halt_min
+                    _probe_halt_armed_day = _today_utc
+            elif (_probe_halt_effective > 0
+                    and _probe_halt_armed_day == _today_utc
+                    and daily_pnl > -_kill_thr * _rel_band):
+                _probe_halt_effective = 0.0
+                _probe_halt_armed_day = ""
+        elif daily_pnl <= -_kill_thr:
             if memory.daily_halt_remaining_min() <= 0:
                 memory.arm_daily_halt(_halt_min, utc_day=_today_utc)
                 logger.warning(
@@ -1863,6 +3905,20 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             memory.clear_daily_halt()
             logger.info(f"[executor] daily loss halt CLEARED early: day PnL recovered "
                         f"to ${daily_pnl:.2f} (release band -${_kill_thr * _rel_band:.2f})")
+
+    if _runner_shadow_probe:
+        # The gate must see the same detached daily/halt values as the accrual;
+        # never ask risk_gates to read the real singleton's halt timer.
+        probe_context["daily"] = {
+            "daily_pnl": daily_pnl,
+            "peak_daily_pnl": peak_daily_pnl,
+            "halt_remaining_min": float(_probe_halt_effective or 0.0),
+            "halt_armed_day": (_probe_halt_armed_day
+                               if float(_probe_halt_effective or 0.0) > 0 else ""),
+            "kill_threshold_usd": _kill_thr,
+            "last_read_suspect": bool(_daily.get("last_read_suspect", False)),
+            "aggregate_equity_usd": agg_equity,
+        }
 
     positions = [
         {
@@ -1881,21 +3937,44 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # re-entry even when the API momentarily forgets it. (Skipping a trade costs
     # $0; a silent pyramid does not.)
     _live_coins = {p["coin"] for p in positions}
-    for _coin, _side in active_position_coins().items():
-        if _coin not in _live_coins:
-            logger.warning(
-                f"[executor] {_coin} tracked by DSL but absent from live account "
-                f"read — treating as held (re-entry backstop)")
-            positions.append({"coin": _coin, "side": _side, "size_usd": 0})
+    if not _runner_shadow_probe:
+        for _coin, _side in active_position_coins().items():
+            if _coin not in _live_coins:
+                logger.warning(
+                    f"[executor] {_coin} tracked by DSL but absent from live account "
+                    f"read — treating as held (re-entry backstop)")
+                positions.append({"coin": _coin, "side": _side, "size_usd": 0})
+
+    if _runner_shadow_probe:
+        # Use the same account-derived position list for occupancy and
+        # GateContext.  Do not mix in the separate live DSL registry here;
+        # that registry is an ordinary-path re-entry backstop only.
+        probe_context["occupancy"] = {
+            "position_count": len(positions),
+            "total_open_notional_usd": total_open_notional,
+            "aggregate_equity_usd": agg_equity,
+            "funding_equity_usd": size_equity,
+            "available_margin_usd": available,
+        }
 
     # `tp_px` / `stop_px` are fallbacks for bracket calculation when ATR
     # is unavailable; the executor uses a fresh live mid as entry.
     tp_px = analysis.get("tp_px")
     stop_px = analysis.get("stop_px")
 
+    market_context = (
+        probe_context if _runner_shadow_probe else
+        None)
+
     try:
-        _max_lev = get_max_leverage(analysis["coin"])
+        if market_context is not None:
+            _max_lev = _probe_market_int(
+                market_context, "max_leverage", analysis["coin"], positive=True)
+        else:
+            _max_lev = get_max_leverage(analysis["coin"])
     except Exception as _mle:
+        if _runner_shadow_probe:
+            raise
         # Refuse rather than guess. get_max_leverage raises when the meta is
         # unusable (e.g. a partial cache entry missing maxLeverage); defaulting
         # to 1x here would open a position at a third of the intended leverage,
@@ -1934,9 +4013,16 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         try:
             _sl_mult = float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT))
             if mid_price <= 0:
-                mid_price = get_hl_price(analysis["coin"])
+                if market_context is not None:
+                    mid_price = _probe_market_number(
+                        market_context, "mid_price", analysis["coin"], positive=True)
+                else:
+                    mid_price = get_hl_price(analysis["coin"])
             if atr <= 0:
-                atr = get_hl_atr("4h", 14, analysis["coin"])
+                if market_context is not None:
+                    atr = _probe_atr_4h(market_context, analysis["coin"])
+                else:
+                    atr = get_hl_atr("4h", 14, analysis["coin"])
             if mid_price > 0:
                 _atr_frac = (_sl_mult * atr / mid_price) if atr > 0 else 0.0
                 # CA-12 (t_fd8e13ed) + review F5 (deleg_fcd078ec): the resting SL is
@@ -1963,16 +4049,28 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                         f"(book={analysis.get('strategy_book') or 'main'})")
                     leverage = _lev_liq
         except Exception as _liq_e:
+            if _runner_shadow_probe:
+                raise
             logger.debug(f"[executor] liq-bound lookup failed for {analysis['coin']}: {_liq_e}")
 
     if _atr_sizing_enabled:
         coin = analysis["coin"]
-        mid_price = get_hl_price(coin)
+        if mid_price <= 0:
+            if market_context is not None:
+                mid_price = _probe_market_number(
+                    market_context, "mid_price", coin, positive=True)
+            else:
+                mid_price = get_hl_price(coin)
         if mid_price <= 0:
             return {"executed": False, "mode": mode, "analysis_id": analysis["id"],
                     "reason": f"invalid_price_for_{coin}"}
-        atr = get_hl_atr("4h", 14, coin)
         if atr <= 0:
+            if market_context is not None:
+                atr = _probe_atr_4h(market_context, coin)
+            else:
+                atr = get_hl_atr("4h", 14, coin)
+        if atr <= 0 and not _runner_shadow_probe:
+            # Preserve the legacy transient-ATR retry outside the nested probe.
             atr = get_hl_atr("4h", 14, coin)
         if atr <= 0:
             return {
@@ -2081,7 +4179,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 entry_px=mid_price,
                 sl_atr_mult=float(config.get("sl_atr_mult", _DEFAULT_SL_ATR_MULT)),
                 max_trade_notional_usd=_cap,
-                coin_max_leverage=get_max_leverage(coin),
+                coin_max_leverage=(
+                    _max_lev if _runner_shadow_probe else get_max_leverage(coin)),
                 # FINAL leverage (config ∩ exchange max ∩ liq-bound cap) so the
                 # sized notional can't exceed the leverage actually set on HL.
                 config_max_leverage=leverage,
@@ -2127,12 +4226,21 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # brackets all believe a smaller position exists than the one actually sent.
     coin = analysis["coin"]
     if mid_price <= 0:
-        mid_price = get_hl_price(coin)
+        if market_context is not None:
+            mid_price = _probe_market_number(
+                market_context, "mid_price", coin, positive=True)
+        else:
+            mid_price = get_hl_price(coin)
         if mid_price <= 0:
             return {"executed": False, "mode": mode, "analysis_id": analysis["id"],
                     "reason": f"invalid_price_for_{coin}"}
     try:
-        min_notional = min_entry_notional_usd(coin, mid_price)
+        if market_context is not None:
+            sz_decimals = _probe_market_int(
+                market_context, "sz_decimals", coin, maximum=18)
+            min_notional = _probe_min_order_size(mid_price, sz_decimals) * mid_price
+        else:
+            min_notional = min_entry_notional_usd(coin, mid_price)
         if min_notional > 0 and trade_notional < min_notional:
             # Entries dropped at this floor are forfeited EV, not saved risk —
             # when the intent merely falls SHORT of the floor, round UP to it;
@@ -2153,8 +4261,14 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                                f"${trade_notional:.2f}, HL minimum after precision "
                                f"${min_notional:.2f})"),
                 }
-        size_in_coin = entry_size_for_notional(coin, trade_notional, mid_price)
+        if market_context is not None:
+            size_in_coin = _probe_entry_size(
+                trade_notional, mid_price, sz_decimals)
+        else:
+            size_in_coin = entry_size_for_notional(coin, trade_notional, mid_price)
     except Exception as e:
+        if _runner_shadow_probe:
+            raise
         return {
             "executed": False, "mode": mode,
             "analysis_id": analysis["id"],
@@ -2172,6 +4286,16 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             f"[executor] normalized entry size {coin}: target ${trade_notional:.2f} "
             f"→ {size_in_coin:g} coin (${normalized_notional:.2f})")
     trade_notional = normalized_notional
+    if _runner_shadow_probe:
+        probe_context["sizing"] = {
+            "trade_notional_usd": trade_notional,
+            "size_in_coin": size_in_coin,
+            "leverage": leverage,
+            "atr_4h": atr,
+            "mid_price": mid_price,
+            "funding_equity_usd": size_equity,
+            "notional_cap_usd": _notional_cap,
+        }
 
     # Cooldown must measure against the NEWEST trade on this coin: the ledger is
     # chronological, so `next()` over recent_trades would pick the OLDEST —
@@ -2181,7 +4305,12 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # at the newest close too, so exiting a long hold no longer leaves a
     # zero-breathing-room re-entry window (open fills still count, ACE legs
     # behave unchanged).
-    last_trade_time = memory.cooldown_floor_ts_by_coin().get(analysis["coin"])
+    if _runner_shadow_probe:
+        if "last_trade_time" not in probe_context:
+            raise ValueError("missing cooldown snapshot for nested gate")
+        last_trade_time = probe_context["last_trade_time"]
+    else:
+        last_trade_time = memory.cooldown_floor_ts_by_coin().get(analysis["coin"])
 
     # News blackout: stand down only on GENUINELY adverse news. The AI judges
     # the recent (last 48h) headlines and emits news_risk; only "negative"
@@ -2222,7 +4351,16 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # signal (disabled / no candles / inference failure) carries no usable
     # values → the gates then simply have no opinion.
     try:
-        _csig = get_chronos_signal_sync(analysis["coin"], trade_side)
+        if isinstance(decision_signal_snapshot, dict):
+            _csig, _signal_error = _decision_signal_read(
+                decision_signal_snapshot, "chronos", get_chronos_signal_sync,
+                analysis["coin"], trade_side, allow_read=not _runner_shadow_probe,
+                enabled=(_decision_signal_family_enabled(config, "chronos")
+                         if _runner_shadow_probe else None))
+            if _signal_error:
+                raise RuntimeError(_signal_error)
+        else:
+            _csig = get_chronos_signal_sync(analysis["coin"], trade_side)
         _chronos_med = _csig.median_pct if _csig else None
         # p10-p90 spread, % vs last close — same sync read. Fed to the
         # tail_spread_comparator (log-only, plan D4). The ratio-aware deadband
@@ -2234,6 +4372,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _chronos_q10p = _csig.q10_path_pct if _csig else None
         _chronos_q90p = _csig.q90_path_pct if _csig else None
     except Exception as _pe:
+        if _runner_shadow_probe:
+            # A required nested signal read is part of the gate verdict.  The
+            # probe boundary will turn this into an honest accrual error; the
+            # legacy live path retains its fail-open no-opinion behavior.
+            raise
         logger.debug(f"[executor] chronos sync read failed for {analysis['coin']}: {_pe}")
         _chronos_med = None
         _chronos_spread = None
@@ -2249,7 +4392,16 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     if (config.get("timesfm_signal") or {}).get("enabled", False):
         try:
             from hermes_trader.agents.timesfm_signal import get_timesfm_signal_sync as _ts
-            _tsig = _ts(analysis["coin"], trade_side)
+            if isinstance(decision_signal_snapshot, dict):
+                _tsig, _signal_error = _decision_signal_read(
+                    decision_signal_snapshot, "timesfm", _ts,
+                    analysis["coin"], trade_side, allow_read=not _runner_shadow_probe,
+                    enabled=(_decision_signal_family_enabled(config, "timesfm")
+                             if _runner_shadow_probe else None))
+                if _signal_error:
+                    raise RuntimeError(_signal_error)
+            else:
+                _tsig = _ts(analysis["coin"], trade_side)
             _timesfm_q10p = _tsig.q10_path_pct if _tsig else None
             _timesfm_q90p = _tsig.q90_path_pct if _tsig else None
             # TimesFM median for the timesfm_mismatch mirror gate — same warm
@@ -2257,6 +4409,8 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             # signals → the gate has no opinion and passes.
             _timesfm_med = _tsig.median_pct if _tsig else None
         except Exception as _te:
+            if _runner_shadow_probe:
+                raise
             logger.debug(f"[executor] timesfm gate-side read failed for {analysis['coin']}: {_te}")
     # Gate-side TiRex 1.1 read for tirex_tail_trigger_gate: same warm sync
     # pattern as chronos/timesfm above (shares the 300s per-coin cache with
@@ -2267,10 +4421,21 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     if (config.get("tirex_signal") or {}).get("enabled", False):
         try:
             from hermes_trader.agents.tirex_signal import get_tirex_signal_sync as _txs
-            _txsig = _txs(analysis["coin"], trade_side)
+            if isinstance(decision_signal_snapshot, dict):
+                _txsig, _signal_error = _decision_signal_read(
+                    decision_signal_snapshot, "tirex", _txs,
+                    analysis["coin"], trade_side, allow_read=not _runner_shadow_probe,
+                    enabled=(_decision_signal_family_enabled(config, "tirex")
+                             if _runner_shadow_probe else None))
+                if _signal_error:
+                    raise RuntimeError(_signal_error)
+            else:
+                _txsig = _txs(analysis["coin"], trade_side)
             _tirex_q10p = _txsig.q10_path_pct if _txsig else None
             _tirex_q90p = _txsig.q90_path_pct if _txsig else None
         except Exception as _xe:
+            if _runner_shadow_probe:
+                raise
             logger.debug(f"[executor] tirex gate-side read failed for {analysis['coin']}: {_xe}")
     # Gate-side Timestral-209M read for timestral_tail_trigger_gate: same
     # warm sync pattern (shares the 300s per-coin cache with the loop fire +
@@ -2280,10 +4445,21 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     if (config.get("timestral_signal") or {}).get("enabled", False):
         try:
             from hermes_trader.agents.timestral_signal import get_timestral_signal_sync as _tms
-            _tmssig = _tms(analysis["coin"], trade_side)
+            if isinstance(decision_signal_snapshot, dict):
+                _tmssig, _signal_error = _decision_signal_read(
+                    decision_signal_snapshot, "timestral", _tms,
+                    analysis["coin"], trade_side, allow_read=not _runner_shadow_probe,
+                    enabled=(_decision_signal_family_enabled(config, "timestral")
+                             if _runner_shadow_probe else None))
+                if _signal_error:
+                    raise RuntimeError(_signal_error)
+            else:
+                _tmssig = _tms(analysis["coin"], trade_side)
             _tms_q10p = _tmssig.q10_path_pct if _tmssig else None
             _tms_q90p = _tmssig.q90_path_pct if _tmssig else None
         except Exception as _tme:
+            if _runner_shadow_probe:
+                raise
             logger.debug(f"[executor] timestral gate-side read failed for {analysis['coin']}: {_tme}")
     # Gate-side Chronos-3 read for chronos3_tail_trigger_gate: same warm sync
     # pattern (shares the 300s per-coin cache with the loop fire + trade-result
@@ -2294,12 +4470,23 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     _chronos3_med = _chronos3_spread = _chronos3_q10p = _chronos3_q90p = None
     if _as_enabled((config.get("chronos3_signal") or {}).get("enabled", False)):
         try:
-            _c3sig = get_chronos3_signal_sync(analysis["coin"], trade_side)
+            if isinstance(decision_signal_snapshot, dict):
+                _c3sig, _signal_error = _decision_signal_read(
+                    decision_signal_snapshot, "chronos3", get_chronos3_signal_sync,
+                    analysis["coin"], trade_side, allow_read=not _runner_shadow_probe,
+                    enabled=(_decision_signal_family_enabled(config, "chronos3")
+                             if _runner_shadow_probe else None))
+                if _signal_error:
+                    raise RuntimeError(_signal_error)
+            else:
+                _c3sig = get_chronos3_signal_sync(analysis["coin"], trade_side)
             _chronos3_med = _c3sig.median_pct if _c3sig else None
             _chronos3_spread = _c3sig.spread_pct if _c3sig else None
             _chronos3_q10p = _c3sig.q10_path_pct if _c3sig else None
             _chronos3_q90p = _c3sig.q90_path_pct if _c3sig else None
         except Exception as _c3e:
+            if _runner_shadow_probe:
+                raise
             logger.debug(f"[executor] chronos3 gate-side read failed for {analysis['coin']}: {_c3e}")
     # A/B duelist verdict at entry (research.py's `duelist_at_entry` snapshot):
     # LONG / SHORT / PASS, or None when the duelist is disabled /
@@ -2318,7 +4505,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         current_positions=positions,
         trade_notional_usd=trade_notional,
         daily_pnl=daily_pnl,
-        market_volume_24h_usd=_get_market_volume_24h(analysis["coin"]),
+        market_volume_24h_usd=(
+            _probe_market_number(
+                market_context, "market_volume_24h_usd", analysis["coin"])
+            if market_context is not None else
+            _get_market_volume_24h(analysis["coin"])),
         coin=analysis["coin"],
         trade_side=trade_side,
         has_binary_news_risk=has_binary_news,
@@ -2347,7 +4538,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # whale_regime_bypass gates whether a whale signal can bypass the
         # counter-regime gate. Missing config fails closed.
         whale_signal_fired=bool(analysis.get("whale_signal")) and bool(config.get("whale_regime_bypass", False)),
-        peak_daily_pnl=memory.peak_daily_pnl(),
+        peak_daily_pnl=peak_daily_pnl,
         chronos_median_pct=_chronos_med,
         chronos_spread_pct=_chronos_spread,
         chronos_q10_path_pct=_chronos_q10p,
@@ -2384,6 +4575,18 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         # timesfm_tail_trigger_gate's lane-scoped block (B.49, 2026-10-27).
         entry_class=analysis.get("_entry_class"),
     )
+    if _runner_shadow_probe:
+        # risk_gates uses this optional pure value instead of reading memory's
+        # real halt timer.  Normal admissions leave the attribute unset.
+        ctx.daily_halt_remaining_min = float(_probe_halt_effective or 0.0)
+    if _runner_shadow_probe:
+        # Nested mode must never fall back to legacy live readers, even when
+        # the outer handoff was malformed.
+        ctx.require_config_snapshot = True
+    if isinstance(decision_profile_snapshot, dict):
+        ctx.decision_profile_snapshot = decision_profile_snapshot
+    if isinstance(decision_signal_snapshot, dict):
+        ctx.decision_signal_snapshot = decision_signal_snapshot
     ctx.tape_age_h = _tape_age_cache.get("value")
     ctx.tape_age_h_loaded = bool(_tape_age_cache.get("loaded", False))
 
@@ -2393,9 +4596,71 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # Reads the persistent candlestore (zero API weight), fail-open, and the
     # return value is discarded BY CONTRACT: nothing here blocks, tags, or
     # feeds a decision. Promotion decision belongs to the board card.
-    log_chase_shadow(analysis["coin"], trade_side, config)
+    if not _runner_shadow_probe:
+        # This is a separate shadow accrual with its own cache/error state.  Do
+        # not dispatch it again from the runner-rejected observation.
+        log_chase_shadow(analysis["coin"], trade_side, config)
 
     gate_output = eval_all_gates(ctx, config, last_trade_time)
+    if _runner_shadow_probe:
+        probe_context["gate_output"] = gate_output
+        gate_validation_error = _runner_gate_output_error(
+            gate_output, allow_runner_entry_gate=True)
+        if gate_validation_error:
+            probe_context["error"] = gate_validation_error
+            probe_context["gate_results"] = (
+                gate_output.get("results") if isinstance(gate_output, dict) else {})
+            probe_context["blocked_by"] = (
+                gate_output.get("block_reasons")
+                if isinstance(gate_output, dict)
+                and isinstance(gate_output.get("block_reasons"), list) else [])
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "reason": f"runner_shadow_probe_gate_validation_failed ({gate_validation_error})",
+                "gate_results": probe_context["gate_results"],
+                "blocked_by": probe_context["blocked_by"],
+            }
+        probe_context["gate_evaluated"] = True
+        probe_context["gate_results"] = gate_output["results"]
+        probe_context["blocked_by"] = gate_output["block_reasons"]
+
+        # Stop the nested admission here.  In particular, do not enter the
+        # normal post-gate telemetry, rotation, or live execution tail.  The
+        # only replacement work below is the pure decision function.
+        if gate_output["blocked"]:
+            try:
+                _replacement = _capital_rotation_decision(
+                    analysis, config, gate_output["block_reasons"], state,
+                    trade_ts=probe_context.get("latest_trade_ts_by_coin"),
+                    require_snapshot=True)
+                probe_context["replacement"] = (
+                    _rotation_decision_dict(_replacement) or {
+                        "should_rotate": False,
+                        "evict_coin": None,
+                        "evict_roe_pct": None,
+                        "reason": "capital_rotation disabled",
+                    })
+            except Exception as _replacement_e:
+                probe_context["replacement_error"] = (
+                    f"{type(_replacement_e).__name__}: {_replacement_e}")
+            return {
+                "executed": False, "mode": mode,
+                "analysis_id": analysis["id"],
+                "blocked": True,
+                "block_reasons": gate_output["block_reasons"],
+                "blocked_by": gate_output["block_reasons"],
+                "gate_results": gate_output["results"],
+            }
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis["id"],
+            "blocked": False,
+            "block_reasons": [],
+            "reason": "shadow_mode_would_execute",
+            "gate_results": gate_output["results"],
+            "size_usd": trade_notional,
+        }
 
     # Clause-cohort ledger tag (t_38fa6d3a): when the dedicated clause slot
     # budget is ARMED for the clause that admitted this entry at the CLASSIC
@@ -2815,7 +5080,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # logging helper is read-only and cannot turn the live block into an admit.
     _log_counter_regime_shadow_admissions(
         analysis, trade_side, gate_output, config,
-        str(getattr(ctx, "primary_model", "") or ""))
+        str(getattr(ctx, "primary_model", "") or ""),
+        profile=(decision_profile_snapshot.get("primary_profile", {}) or {})
+        if isinstance(decision_profile_snapshot, dict) else None)
 
     if gate_output["blocked"]:
         # ── Capital-rotation (Phase-1 lever) — SHADOW by default ─────────────
@@ -2863,14 +5130,21 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                         # it never bypasses a real veto. _rotation_retry=True blocks a
                         # second rotation so this can't loop.
                         logger.warning(f"[rotation][LIVE] {_d.reason} — closing {_d.evict_coin}")
+                        _guard_runner_shadow_probe(
+                            _runner_shadow_probe, "rotation_close")
                         _cr = close_position_market(_d.evict_coin, "rotation_evict")
                         if _cr.get("ok"):
                             logger.warning(f"[rotation][LIVE] evicted {_d.evict_coin} "
                                            f"(rl {_cr.get('realized_pnl_pct')}%) → retrying {analysis['coin']}")
+                            _guard_runner_shadow_probe(
+                                _runner_shadow_probe, "rotation_retry")
                             return maybe_execute(analysis, _rotation_retry=True)
                         logger.warning(f"[rotation][LIVE] evict {_d.evict_coin} failed "
                                        f"({_cr.get('error')}) — no rotation")
         except Exception as _e:
+            if _runner_shadow_probe:
+                probe_context["error"] = f"{type(_e).__name__}: {_e}"
+                probe_context["replacement_error"] = str(_e)
             logger.warning(f"[rotation] eval failed (non-fatal): {_e}")
 
         # Don't write blocked attempts to memory._trades — the cooldown gate
@@ -2884,13 +5158,18 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "blocked_by": gate_output["block_reasons"],
             "gate_results": gate_output["results"],
         }
-        _attach_chronos_to_result(result, coin, side)
-        _attach_chronos3_to_result(result, coin, side, config)
-        _attach_timesfm_to_result(result, coin, side)
-        _attach_tirex_to_result(result, coin, side)
-        _attach_tirex2_to_result(result, coin, side)
-        _attach_timestral_to_result(result, coin, side)
-        _attach_expert_select_to_result(result, coin, side)
+        if not _runner_shadow_probe:
+            if isinstance(decision_signal_snapshot, dict):
+                _attach_result_signals(
+                    result, coin, side, config, decision_signal_snapshot)
+            else:
+                _attach_chronos_to_result(result, coin, side)
+                _attach_chronos3_to_result(result, coin, side, config)
+                _attach_timesfm_to_result(result, coin, side)
+                _attach_tirex_to_result(result, coin, side)
+                _attach_tirex2_to_result(result, coin, side)
+                _attach_timestral_to_result(result, coin, side)
+                _attach_expert_select_to_result(result, coin, side)
         return result
 
     if shadow_mode:
@@ -2902,14 +5181,24 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
             "gate_results": gate_output["results"],
             "size_usd": trade_notional,
         }
-        _attach_chronos_to_result(_res, coin, _side)
-        _attach_chronos3_to_result(_res, coin, _side, config)
-        _attach_timesfm_to_result(_res, coin, _side)
-        _attach_tirex_to_result(_res, coin, _side)
-        _attach_tirex2_to_result(_res, coin, _side)
-        _attach_timestral_to_result(_res, coin, _side)
-        _attach_expert_select_to_result(_res, coin, _side)
+        if not _runner_shadow_probe:
+            if isinstance(decision_signal_snapshot, dict):
+                _attach_result_signals(
+                    _res, coin, _side, config, decision_signal_snapshot)
+            else:
+                _attach_chronos_to_result(_res, coin, _side)
+                _attach_chronos3_to_result(_res, coin, _side, config)
+                _attach_timesfm_to_result(_res, coin, _side)
+                _attach_tirex_to_result(_res, coin, _side)
+                _attach_tirex2_to_result(_res, coin, _side)
+                _attach_timestral_to_result(_res, coin, _side)
+                _attach_expert_select_to_result(_res, coin, _side)
         return _res
+
+    if _runner_shadow_probe:
+        # Defense in depth: the post-gate probe return above is the normal
+        # exit.  Never let a future branch change reach this live tail.
+        _guard_runner_shadow_probe(True, "live execution tail")
 
     if not os.environ.get("HYPERLIQUID_PRIVATE_KEY"):
         return {
@@ -2922,7 +5211,11 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
 
     # Fetch live mid if legacy sizing did not already need it for ATR sizing.
     if mid_price <= 0:
-        mid_price = get_hl_price(coin)
+        if market_context is not None:
+            mid_price = _probe_market_number(
+                market_context, "mid_price", coin, positive=True)
+        else:
+            mid_price = get_hl_price(coin)
         if mid_price <= 0:
             return {"executed": False, "mode": mode, "analysis_id": analysis["id"],
                     "reason": f"invalid_price_for_{coin}"}
@@ -2930,8 +5223,16 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     position_notional = trade_notional
 
     if atr <= 0:
-        atr = get_hl_atr("4h", 14, coin)
-        if atr <= 0:
+        if market_context is not None:
+            try:
+                atr = _probe_atr_4h(market_context, coin)
+            except Exception:
+                if _runner_shadow_probe:
+                    raise
+                atr = get_hl_atr("4h", 14, coin)
+        else:
+            atr = get_hl_atr("4h", 14, coin)
+        if atr <= 0 and market_context is None:
             atr = get_hl_atr("4h", 14, coin)
         if atr <= 0:
             return {
@@ -2939,7 +5240,9 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 "reason": f"no_atr_no_stop ({coin}: insufficient candle history to size a stop)",
             }
 
+    _guard_runner_shadow_probe(_runner_shadow_probe, "set_leverage")
     set_leverage(coin, leverage)
+    _guard_runner_shadow_probe(_runner_shadow_probe, "place_hl_order")
     order_res = place_hl_order(is_buy, size_in_coin, mid_price, coin)
 
     if not order_res.get("ok"):
@@ -3048,6 +5351,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         _sl_basis_plan, _sl_pct_plan = _sl_basis_eff, None
 
     _entry_ts = int(time.time() * 1000)
+    _guard_runner_shadow_probe(_runner_shadow_probe, "memory_record_trade")
     memory.record_trade({
         "id": str(uuid.uuid4()),
         "analysis_id": analysis["id"],
@@ -3061,6 +5365,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     # Append-only ledger (separate from operational memory)
     try:
         _sl_mult = float(config.get("sl_atr_mult", 1.5))
+        _guard_runner_shadow_probe(_runner_shadow_probe, "ledger_record_open")
         record_open(
             coin=coin,
             side=trade_side,
@@ -3120,6 +5425,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
                 _funding_hr = _r if _r == _r else None  # NaN guard
         except Exception:
             _funding_hr = None
+        _guard_runner_shadow_probe(_runner_shadow_probe, "memory_record_entry_context")
         memory.record_entry_context(coin, trade_side, {
             "entry_time": _entry_ts,
             "arrival_mid": _arr_mid,
@@ -3164,6 +5470,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     sl_missing = False
     sl_info: Dict[str, Any] = {"sl_px": 0.0, "sl_pct": 0.0, "sl_basis": "none"}
     if size_in_coin > 0:
+        _guard_runner_shadow_probe(_runner_shadow_probe, "backup_stop")
         sl_info = place_backup_stop(
             coin=coin, is_buy=is_buy, size_in_coin=size_in_coin, entry_px=entry_px,
             atr=atr, sl_atr_mult=sl_atr_mult, policy=policy, leverage=leverage,
@@ -3212,6 +5519,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
     if atr > 0 and size_in_coin > 0 and 0 < tp_scale_fraction <= 1.0:
         tp_px_trig = entry_px + atr * TP_ATR_MULT if is_buy else entry_px - atr * TP_ATR_MULT
         tp_size = size_in_coin * tp_scale_fraction
+        _guard_runner_shadow_probe(_runner_shadow_probe, "tp_trigger_order")
         tp_res = place_hl_trigger_order(is_buy, tp_size, tp_px_trig, "tp", coin)
         if tp_res.get("ok"):
             logger.info(f"[executor] Placed TP scale-out {tp_scale_fraction:.0%} "
@@ -3229,6 +5537,7 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         final_sl = stop_px
 
     # Register DSL tracking AFTER we know the server-side levels.
+    _guard_runner_shadow_probe(_runner_shadow_probe, "dsl_register_position")
     register_position(coin, trade_side, entry_px, policy=policy, leverage=leverage,
                       entry_atr_pct=entry_atr_pct)
     logger.info(f"[executor] Registered DSL exit for {coin} {trade_side} @ {entry_px} ({leverage}x)")
@@ -3256,14 +5565,27 @@ def maybe_execute(analysis: Dict[str, Any], _rotation_retry: bool = False) -> Di
         "sl_basis": sl_info.get("sl_basis"),
         "sl_stop_pct": round(float(sl_info.get("sl_pct") or 0.0), 4),
     }
-    _attach_chronos_to_result(result, coin, trade_side)
-    _attach_chronos3_to_result(result, coin, trade_side, config)
-    _attach_timesfm_to_result(result, coin, trade_side)
-    _attach_tirex_to_result(result, coin, trade_side)
-    _attach_tirex2_to_result(result, coin, trade_side)
-    _attach_timestral_to_result(result, coin, trade_side)
-    _attach_expert_select_to_result(result, coin, trade_side)
+    if not _runner_shadow_probe:
+        if isinstance(decision_signal_snapshot, dict):
+            _attach_result_signals(
+                result, coin, trade_side, config, decision_signal_snapshot)
+        else:
+            _attach_chronos_to_result(result, coin, trade_side)
+            _attach_chronos3_to_result(result, coin, trade_side, config)
+            _attach_timesfm_to_result(result, coin, trade_side)
+            _attach_tirex_to_result(result, coin, trade_side)
+            _attach_tirex2_to_result(result, coin, trade_side)
+            _attach_timestral_to_result(result, coin, trade_side)
+            _attach_expert_select_to_result(result, coin, trade_side)
     return result
+
+
+# Keep the raw implementation available to the nested read-only probe.  The
+# public function retains the legacy serialization and coin-cache scopes plus
+# deferred-worker flushing; source-level callers still see maybe_execute itself.
+_maybe_execute_impl = maybe_execute
+maybe_execute = _serialized(
+    _with_decision_coin_cache(_flush_deferred_signal_warmup(maybe_execute)))
 
 
 def monitor_exits(mids: Dict[str, float]) -> List[Dict[str, Any]]:
@@ -3526,6 +5848,9 @@ def route_verdict(analysis: Dict[str, Any], *, execute_fn=None, close_fn=None) -
     close_fn = close_fn or close_position_market
     verdict = (analysis.get("verdict") or "").upper()
     coin = analysis.get("coin")
+    if verdict == "CLOSE" and _deferred_route_warmup_required(analysis):
+        # CLOSE never reaches the executor runner; warm before close-time reads.
+        _resume_deferred_workers(analysis)
 
     # ── Decision-voice close voice (B.50, t_af6dfa45) ──────────────────
     # The DV observer answers close_now on every scan of a HELD coin; when
@@ -3546,6 +5871,10 @@ def route_verdict(analysis: Dict[str, Any], *, execute_fn=None, close_fn=None) -
     # the dv voice fires at its first *permitted* veto, not the last.
     _dvf = analysis.get("dv_close_fire")
     if isinstance(_dvf, dict) and _dvf and coin and verdict != "CLOSE":
+        if verdict in ("PASS", "VETO") and _deferred_route_warmup_required(analysis):
+            # This early CLOSE return never reaches the executor or the later
+            # no-action warm-up, so consume the handoff before close-time reads.
+            _resume_deferred_workers(analysis)
         _reason = (
             f"dv_close: close_now {float(_dvf.get('close_now', 0)):.2f} >= "
             f"{float(_dvf.get('threshold', 0)):.2f}, age {_dvf.get('age', 'n/a')}, "
@@ -3669,6 +5998,10 @@ def route_verdict(analysis: Dict[str, Any], *, execute_fn=None, close_fn=None) -
             if isinstance(_res, dict):
                 _attach_llm_context_to_result(_res, analysis)
             return {"action": "execute", "verdict": "PASS", "result": _res}
+        if _deferred_route_warmup_required(analysis):
+            # No executor will consume this marker on the no-action branch.
+            # Launch before the synchronous forecast/attachment reads below.
+            _resume_deferred_workers(analysis)
         # PASS/VETO have no implied direction; show median forecast with
         # alignment for both sides.
         try:
@@ -3883,7 +6216,16 @@ def _late_chase_corroboration(analysis: Dict[str, Any], config: Dict[str, Any],
     # Chronos alignment — median sign vs side AND outside its own band; None
     # median, error, or a NEUTRAL (in-the-band) read = no vote.
     try:
-        sig = get_chronos_signal_sync(analysis.get("coin") or "unknown", side)
+        _signal_snapshot = analysis.get("_decision_signal_snapshot")
+        if isinstance(_signal_snapshot, dict):
+            sig, _signal_error = _decision_signal_read(
+                _signal_snapshot, "chronos", get_chronos_signal_sync,
+                analysis.get("coin") or "unknown", side)
+            if _signal_error:
+                raise RuntimeError(_signal_error)
+        else:
+            sig = get_chronos_signal_sync(
+                analysis.get("coin") or "unknown", side)
         m = sig.median_pct if sig.median_pct is not None else None
         if not sig.error and m is not None:
             aligned = (m > 0) if side == "long" else (m < 0)
@@ -3904,7 +6246,15 @@ def _late_chase_corroboration(analysis: Dict[str, Any], config: Dict[str, Any],
     if (config.get("timesfm_signal") or {}).get("enabled", False):
         try:
             from hermes_trader.agents.timesfm_signal import get_timesfm_signal_sync
-            tsig = get_timesfm_signal_sync(analysis.get("coin") or "unknown", side)
+            if isinstance(_signal_snapshot, dict):
+                tsig, _signal_error = _decision_signal_read(
+                    _signal_snapshot, "timesfm", get_timesfm_signal_sync,
+                    analysis.get("coin") or "unknown", side)
+                if _signal_error:
+                    raise RuntimeError(_signal_error)
+            else:
+                tsig = get_timesfm_signal_sync(
+                    analysis.get("coin") or "unknown", side)
             tm = tsig.median_pct if tsig.median_pct is not None else None
             if not tsig.error and tm is not None:
                 aligned = (tm > 0) if side == "long" else (tm < 0)
@@ -4393,8 +6743,16 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
     # cohort_admissions and allow_shorts survive). Unprofiled seat = the
     # config block byte-identical. Distinct from the entry_min_* seat bars
     # below (sub-floor admission), which stay keyed to the ANSWERING model.
-    gate = seat_gate_cfg(config, "runner_entry_gate",
-                         str(analysis.get("primary_model") or ""), {}) or {}
+    _profile_snapshot = analysis.get("_decision_profile_snapshot")
+    if isinstance(_profile_snapshot, dict) and isinstance(
+            _profile_snapshot.get("config"), dict):
+        # The resolved snapshot is authoritative for every runner/late-chase
+        # read, not just the first runner_entry_gate lookup.
+        config = _profile_snapshot["config"]
+        gate = config.get("runner_entry_gate") or {}
+    else:
+        gate = seat_gate_cfg(config, "runner_entry_gate",
+                             str(analysis.get("primary_model") or ""), {}) or {}
     if not bool(gate.get("enabled", False)):
         return ""
 
@@ -4421,7 +6779,9 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
     # profile-free) and a nameless seat never reads one at all. Resolution is
     # by ANSWERING model key — the profile FILE name may differ (e.g.
     # pplx-decider-27b.json holds "model": "pplx-decider").
-    seat_prof: Optional[Dict[str, Any]] = None
+    seat_prof: Optional[Dict[str, Any]] = (
+        _profile_snapshot.get("primary_profile", {})
+        if isinstance(_profile_snapshot, dict) else None)
 
     def _seat_bar(key: str) -> Optional[float]:
         nonlocal seat_prof
@@ -4721,6 +7081,13 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                 # classic GateContext; this is one read per admission attempt.
                 _cache["loaded"] = True
                 _cache["value"] = _taage_age
+            if _runner_shadow_accrual_requested(
+                    config, outer_mode=str(config.get("mode", "OFF")).upper()):
+                # Freeze the runner's own observation before any later mutation
+                # of analysis['_tape_age_cache'] can affect the nested probe.
+                analysis["_decision_tape_age_snapshot"] = copy.deepcopy(
+                    _cache if isinstance(_cache, dict)
+                    else {"loaded": True, "value": _taage_age})
             if _taage_age is None:
                 pass  # data gap -> no opinion (fail-open)
             elif _taage_age < _taage_min:
@@ -4818,7 +7185,12 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
             # it (mild-tape and crowded-mover vetoes now precede it).
             _pm = str(analysis.get("primary_model") or "").strip()
             if _pm:
-                _clause = (read_model_profile_for_model(_pm) or {}).get("state_admission")
+                if isinstance(_profile_snapshot, dict):
+                    _clause = (_profile_snapshot.get("primary_profile", {}) or {}).get(
+                        "state_admission")
+                else:
+                    _clause = (read_model_profile_for_model(_pm) or {}).get(
+                        "state_admission")
                 if analysis.get("_lane_tag") == "state_admission":
                     # Re-decide the clause tag on EVERY attempt: a rotation
                     # retry / manual re-run reuses this analysis dict, and a
@@ -4861,7 +7233,12 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
                     # Short-side quality gate (t_860f95f8): cache-first sync
                     # reads (same wrappers the post-gate attach uses, so the
                     # compute is not extra cost — see inject_state_quality).
-                    _ca = inject_state_quality(_ca, str(coin or ""), str(side))
+                    # The accrual runner and nested classic gates must use the
+                    # same resolved config.  Ordinary callers retain the
+                    # legacy static-config fallback in inject_state_quality.
+                    _quality_cfg = config if isinstance(_profile_snapshot, dict) else None
+                    _ca = inject_state_quality(
+                        _ca, str(coin or ""), str(side), cfg=_quality_cfg)
                 if isinstance(_clause, dict) and isinstance(
                         _clause.get("short"), dict) and isinstance(
                         _clause["short"].get("tape_state"), dict):
@@ -5403,7 +7780,9 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
     return ""
 
 
-def _dv_trap_veto_reason(analysis: Dict[str, Any], config: Dict[str, Any]) -> str:
+def _dv_trap_veto_reason(
+        analysis: Dict[str, Any], config: Dict[str, Any],
+        profile_snapshot: Optional[Dict[str, Any]] = None) -> str:
     """Decision-voice entry trap-veto (clef-gate scope Change 2).
 
     The Clef-family decision voice (decision_voice.py, /v1/systemone) answers
@@ -5433,8 +7812,13 @@ def _dv_trap_veto_reason(analysis: Dict[str, Any], config: Dict[str, Any]) -> st
         gate = (config.get("decision_voice_gate") or {})
         if not bool(gate.get("enabled", False)):
             return ""
-        from hermes_trader.agents.decision_voice import dv_gate_block
-        tv = dv_gate_block("trap_veto", config)
+        if isinstance(profile_snapshot, dict):
+            slot = profile_snapshot.get("decision_voice_slot")
+            block = slot.get("trap_veto") if isinstance(slot, dict) else None
+            tv = block if isinstance(block, dict) else {}
+        else:
+            from hermes_trader.agents.decision_voice import dv_gate_block
+            tv = dv_gate_block("trap_veto", config)
         dv = analysis.get("decision_voice_at_entry") or {}
         trap = dv.get("trap")
         if trap is None:

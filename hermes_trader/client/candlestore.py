@@ -45,6 +45,17 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
+
+def _refuse_decision_store_access() -> None:
+    """Keep persistent candle state untouched during decision snapshots."""
+    from hermes_trader.client import hl_client
+    if (hl_client._candle_read_only()
+            or hl_client._decision_snapshot_capture_active()
+            or hl_client._decision_account_capture_active()):
+        raise hl_client.SnapshotOnlyMarketError(
+            "persistent candle store access is forbidden in a decision snapshot scope")
+
+
 DB_NAME = "candles.db"
 
 # Bar duration per interval, ms. (Mirrors hl_client._MS_PER_CANDLE; kept local
@@ -158,6 +169,7 @@ class CandleStore:
     """
 
     def __init__(self, dir_path: str) -> None:
+        _refuse_decision_store_access()
         os.makedirs(dir_path, exist_ok=True)
         self.path = os.path.join(dir_path, DB_NAME)
         self._lock = threading.RLock()
@@ -193,6 +205,7 @@ class CandleStore:
         be persisted. Rows are immutable: an existing (coin,interval,t) is
         never overwritten (a stored bar is by definition already closed).
         """
+        _refuse_decision_store_access()
         dur = MS_PER_INTERVAL.get(interval, 300_000)
         now_ms = int(time.time() * 1000) if now_ms is None else now_ms
 
@@ -369,6 +382,7 @@ class CandleStore:
 
     def mark_empty(self, coin: str, interval: str,
                    now_ms: Optional[int] = None) -> None:
+        _refuse_decision_store_access()
         now_ms = int(time.time() * 1000) if now_ms is None else now_ms
         with self._lock:
             self._con.execute(
@@ -390,6 +404,7 @@ class CandleStore:
     def prune_hard_caps(self, now_ms: int,
                         prune_max_days: Dict[str, float]) -> int:
         """Hard per-interval day caps (e.g. 1m@7d) — runs every cycle."""
+        _refuse_decision_store_access()
         removed = 0
         with self._lock:
             for iv, days in (prune_max_days or {}).items():
@@ -408,6 +423,7 @@ class CandleStore:
         one tier before spilling into the next, <= batch_rows deleted per
         call (the trickle re-enters next cycle if still over).
         """
+        _refuse_decision_store_access()
         if self.est_bytes() <= max_bytes:
             return 0
         removed = 0
@@ -456,6 +472,7 @@ _store_path: Optional[str] = None
 
 def get_store() -> Optional[CandleStore]:
     """Store singleton for HERMES_CANDLESTORE_DIR; None when unset."""
+    _refuse_decision_store_access()
     global _store, _store_path
     d = store_dir()
     if d is None:
@@ -471,6 +488,7 @@ def get_store() -> Optional[CandleStore]:
 
 def reset_store() -> None:
     """Close + drop the singleton (tests; env changes)."""
+    _refuse_decision_store_access()
     global _store, _store_path
     with _store_lock:
         if _store is not None:
@@ -494,6 +512,7 @@ def harvest(coin: str, interval: str, candles: Iterable[Any],
     returns exactly what it always returned). Fail-open with a once-warned
     error: a broken store must never affect a live scan.
     """
+    _refuse_decision_store_access()
     try:
         if not enabled() or not _cfg().get("harvest", True):
             return

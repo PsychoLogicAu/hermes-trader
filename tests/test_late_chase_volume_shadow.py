@@ -29,9 +29,13 @@ def _mk_candles(n, vol):
 
 @pytest.fixture(autouse=True)
 def _reset_throttle(monkeypatch):
+    original_fetch = executor.fetch_hl_candles
     executor._LC_VA_LAST.clear()
     yield
     executor._LC_VA_LAST.clear()
+    # The tests temporarily replace this module global and some clean up with
+    # `del`; restore the real imported function so later tests stay isolated.
+    executor.fetch_hl_candles = original_fetch
 
 
 def _gate(**over):

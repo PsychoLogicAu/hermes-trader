@@ -51,16 +51,47 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from hermes_trader.client.hl_client import _http_post
+from hermes_trader.client.hl_client import (
+    _http_post, _decision_account_capture_active,
+    _decision_snapshot_capture_active, _candle_read_only,
+)
 
 logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path.home() / ".hermes" / "universe_cache"
-_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+if not (_decision_account_capture_active()
+        or _decision_snapshot_capture_active()
+        or _candle_read_only()):
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
 _UNIVERSE_CACHE_PATH = _CACHE_DIR / "meta.json"
 _SPOT_CACHE_PATH = _CACHE_DIR / "spot_meta.json"
 _PERP_DEXS_CACHE_PATH = _CACHE_DIR / "perp_dexs.json"
 _CACHE_TTL_SECS = 86_400  # 24 hours
+
+
+def _snapshot_universe_active() -> bool:
+    return bool(
+        _decision_account_capture_active()
+        or _decision_snapshot_capture_active()
+        or _candle_read_only())
+
+
+def _snapshot_cache_required(path: Path, label: str) -> Any:
+    """Read one fresh cache or fail without HTTP/persistent writes."""
+    cache = _load_json_cached(path, _CACHE_TTL_SECS)
+    if cache is None:
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(f"{label} snapshot is missing or stale")
+    return cache
+
+
+def _snapshot_meta_pair(path: Path, label: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    cache = _snapshot_cache_required(path, label)
+    if not (isinstance(cache, (tuple, list)) and len(cache) >= 2
+            and isinstance(cache[0], dict) and isinstance(cache[1], dict)):
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(f"{label} snapshot has an invalid shape")
+    return cache[0], cache[1]
 
 
 def _load_json_cached(path: Path, ttl_secs: int) -> Optional[Any]:
@@ -75,7 +106,10 @@ def _load_json_cached(path: Path, ttl_secs: int) -> Optional[Any]:
 
 
 def _save_json_cached(path: Path, data: Any) -> None:
-    """Save JSON to a cache file."""
+    """Save JSON to a cache file, never while a decision snapshot is active."""
+    if _snapshot_universe_active():
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(f"persistent universe cache write is forbidden: {path}")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, 'w') as f:
@@ -91,6 +125,8 @@ def _fetch_perp_meta(force_refresh: bool = False) -> Tuple[Dict[str, Any], Dict[
     - meta_dict: coin -> {name, maxLeverage, szDecimals, ...}
     - asset_ctx_dict: coin -> {dayNtlVlm, openInterest, funding, ...}
     """
+    if _snapshot_universe_active():
+        return _snapshot_meta_pair(_UNIVERSE_CACHE_PATH, "perp universe metadata")
     cache = _load_json_cached(_UNIVERSE_CACHE_PATH, _CACHE_TTL_SECS) if not force_refresh else None
     if cache is None:
         data = _http_post("/info", {"type": "metaAndAssetCtxs"})
@@ -129,6 +165,16 @@ def list_hip3_dexes(force_refresh: bool = False) -> List[str]:
     First entry of /info?perpDexs is null (the main HL perp dex); the rest
     are HIP-3 sub-dexes. Cached for 24h.
     """
+    if _snapshot_universe_active():
+        # The executor's one account handoff may read clearinghouse state, but
+        # it may not refresh persistent universe metadata or write a cache.
+        cache = _snapshot_cache_required(_PERP_DEXS_CACHE_PATH, "HIP-3 dex metadata")
+        if (not isinstance(cache, list) or not cache
+                or any(not isinstance(d, str) or not d for d in cache)):
+            from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+            raise SnapshotOnlyMarketError(
+                "HIP-3 dex metadata snapshot is missing or stale")
+        return list(cache)
     cache = _load_json_cached(_PERP_DEXS_CACHE_PATH, _CACHE_TTL_SECS) if not force_refresh else None
     if cache is not None:
         return cache
@@ -141,6 +187,8 @@ def list_hip3_dexes(force_refresh: bool = False) -> List[str]:
 def _fetch_hip3_meta(dex: str, force_refresh: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Fetch one HIP-3 perpDex universe + asset contexts, shape-compatible with `_fetch_perp_meta`."""
     cache_path = _CACHE_DIR / f"meta_{dex}.json"
+    if _snapshot_universe_active():
+        return _snapshot_meta_pair(cache_path, f"HIP-3 {dex} universe metadata")
     cache = _load_json_cached(cache_path, _CACHE_TTL_SECS) if not force_refresh else None
     if cache is not None:
         return cache[0], cache[1]
@@ -173,6 +221,8 @@ def _fetch_spot_meta(force_refresh: bool = False) -> Tuple[Dict[str, Any], Dict[
     Returns (meta_dict, asset_ctx_dict) for spot assets.
     Spot coin names are prefixed with '@' internally — we strip that.
     """
+    if _snapshot_universe_active():
+        return _snapshot_meta_pair(_SPOT_CACHE_PATH, "spot universe metadata")
     cache = _load_json_cached(_SPOT_CACHE_PATH, _CACHE_TTL_SECS) if not force_refresh else None
     if cache is None:
         data = _http_post("/info", {"type": "spotMetaAndAssetCtxs"})

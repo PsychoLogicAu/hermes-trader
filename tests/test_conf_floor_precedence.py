@@ -103,6 +103,48 @@ def test_malformed_or_out_of_range_values_fall_through(seat_dir):
             == (0.65, "general"))
 
 
+@pytest.mark.parametrize("raw", [False, True, float("nan"), float("inf"), 10**400])
+def test_malformed_general_confidence_floor_falls_through(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+
+
+@pytest.mark.parametrize("raw", [
+    config_store.JsonUnderflowFloat("1e-999"),
+    "1e-999", "-1e-999", "1e-324",
+])
+def test_underflow_confidence_floor_falls_through(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+
+
+@pytest.mark.parametrize("raw", [0.0, "0.0", "0e-999", "-0.0"])
+def test_explicit_zero_confidence_floor_remains_gate_off(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.0, "general")
+
+
+@pytest.mark.parametrize("raw", [
+    "0e-9999999999999999999", "0e+9999999999999999999",
+])
+def test_extreme_zero_string_keeps_ordinary_resolver_fallback(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+
+
+def test_numeric_zero_general_confidence_floor_remains_gate_off():
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": 0.0}, "long", "") == (0.0, "general")
+
+
+def test_boolean_profile_confidence_floor_falls_through():
+    floor, source = executor._profile_conf_floor(
+        {"min_ai_confidence": 0.8}, "long", "seat",
+        {"entry_min_confidence": True},
+        general_key="min_ai_confidence", default_general=0.8)
+    assert (floor, source) == (0.8, "general")
+
+
 def test_unknown_side_uses_general(seat_dir):
     _write_profile(seat_dir, "seat-x.json", model="seat-x",
                    entry_min_short_confidence=0.60)
@@ -258,3 +300,61 @@ def test_structural_override_floor_uses_the_seat_long_bar(seat_dir):
     assert executor._override_conf_floor(cfg, "no-such-seat") == (0.60, "general")
     # nothing configured at all: the old hardcoded default survives
     assert executor._override_conf_floor({}, "no-such-seat") == (0.70, "general")
+
+
+def test_confidence_underflow_survives_config_write_read(tmp_path, monkeypatch):
+    """A write/read round-trip must not turn a nonzero bar into gate-off zero."""
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(tmp_path / "agent.json"))
+    raw = json.loads(
+        '{"min_ai_confidence":1e-999,"aligned_min_conf":-1e-999,'
+        '"gate_bars":{"min_ai_confidence":1e-999,'
+        '"runner_entry_gate":{"min_short_confidence":1e-999}},'
+        '"primary_profile":{"entry_min_confidence":1e-999},'
+        '"abstention_veto_gate":{"max_confidence":1e-999}}',
+        parse_float=config_store.parse_json_float,
+    )
+    config_store.write_agent_config(raw)
+    loaded = config_store.read_agent_config()
+
+    def lexeme(value):
+        return (value.lexeme if isinstance(value, config_store.JsonUnderflowFloat)
+                else value)
+
+    assert lexeme(loaded["min_ai_confidence"]) == "1e-999"
+    assert lexeme(loaded["aligned_min_conf"]) == "-1e-999"
+    assert lexeme(loaded["gate_bars"]["min_ai_confidence"]) == "1e-999"
+    assert lexeme(loaded["gate_bars"]["runner_entry_gate"]["min_short_confidence"]) == "1e-999"
+    assert lexeme(loaded["primary_profile"]["entry_min_confidence"]) == "1e-999"
+    # The abstention maximum is intentionally outside the lossless floor set.
+    assert type(loaded["abstention_veto_gate"]["max_confidence"]) is float
+    assert loaded["abstention_veto_gate"]["max_confidence"] == 0.0
+    assert config_store.effective_conf_floor(loaded, "long", "") == (0.8, "general")
+
+
+@pytest.mark.parametrize("raw", [
+    "１e-999", "١e-999", "０.５", " 0.65 ", "+0.65", ".65", "01",
+])
+def test_non_json_confidence_floor_strings_fall_through(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+    floor, source = executor._profile_conf_floor(
+        {"min_ai_confidence": 0.8}, "long", "seat",
+        {"entry_min_confidence": raw},
+        general_key="min_ai_confidence", default_general=0.8)
+    assert (floor, source) == (0.8, "general")
+
+
+def test_unicode_underflow_detection_is_not_ascii_only():
+    assert config_store.is_nonzero_underflow("１e-999")
+    assert config_store.is_nonzero_underflow("١e-999")
+    assert not config_store.is_nonzero_underflow("０.５")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("0.65", 0.65), ("0", 0.0), ("0.0", 0.0),
+    ("-0.0", 0.0), ("0e-999", 0.0),
+])
+def test_shared_confidence_parser_preserves_json_zero_and_decimal(raw, expected):
+    assert config_store.parse_confidence_floor(raw) == expected
+    if expected == 0.0:
+        assert config_store.parse_confidence_floor(raw, allow_zero=False) is None

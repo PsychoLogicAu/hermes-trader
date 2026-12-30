@@ -7,6 +7,8 @@ import logging
 import math
 import os
 import re
+import unicodedata
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -25,10 +27,11 @@ def is_json_number_lexeme(lexeme: str) -> bool:
 class JsonUnderflowFloat(float):
     """Float-compatible sentinel for a nonzero JSON number that underflowed.
 
-    The original lexeme lets the new neutral gate distinguish a tiny malformed
-    bar from an explicit numeric zero. Unrelated config consumers retain normal
-    float behavior; config_jsonable serializes only the new neutral keys as
-    lossless strings and converts unrelated sentinels back to plain floats.
+    The original lexeme lets the new neutral and confidence-floor gates
+    distinguish a tiny malformed bar from an explicit numeric zero. Unrelated
+    config consumers retain normal float behavior; config_jsonable serializes
+    lossless source text only for those keys and converts unrelated sentinels
+    back to plain floats.
     """
 
     lexeme: str
@@ -47,6 +50,84 @@ class JsonUnderflowFloat(float):
         return self.lexeme
 
 
+def is_nonzero_underflow(raw: Any) -> bool:
+    """Identify numeric values or lexemes that float() turns into zero."""
+    if isinstance(raw, JsonUnderflowFloat):
+        return True
+    if not isinstance(raw, str):
+        return False
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if value != 0.0:
+        return False
+    significand = raw.strip().lower().split("e", 1)[0]
+    # Python's float() accepts Unicode decimal digits.  Inspect their numeric
+    # values too, rather than treating only ASCII 1-9 as a nonzero significand.
+    for char in significand:
+        if char.isdecimal() and unicodedata.decimal(char) != 0:
+            return True
+    return False
+
+
+def _json_number_zero_significand(raw: str) -> bool:
+    """Whether an exact JSON-number lexeme has a mathematical-zero mantissa."""
+    significand = raw.lower().split("e", 1)[0]
+    return not any(
+        char.isdecimal() and unicodedata.decimal(char) != 0
+        for char in significand
+    )
+
+
+def parse_confidence_floor(
+        raw: Any, *, allow_zero: bool = True,
+        strict_snapshot: bool = False) -> Any:
+    """Parse a finite confidence floor in [0, 1], or return ``None``.
+
+    Strings must be exact ASCII JSON-number lexemes.  In particular, Python-only
+    forms such as padded whitespace, a leading plus, ``.65``, and Unicode digits
+    are malformed rather than alternate spellings accepted by ``float()``.
+    Booleans, non-finite values, overflow, and nonzero underflow are rejected;
+    mathematical zero remains available to callers that intentionally allow it.
+    ``strict_snapshot`` additionally accepts zero-significand lexemes whose
+    extreme exponent Decimal cannot represent, without changing ordinary
+    resolver/profile fallback behavior.
+    """
+    if isinstance(raw, bool) or isinstance(raw, JsonUnderflowFloat):
+        return None
+    if isinstance(raw, str):
+        if not raw.isascii() or not is_json_number_lexeme(raw):
+            return None
+        if strict_snapshot and _json_number_zero_significand(raw):
+            # Decimal rejects exponents outside its context even when the
+            # significand is mathematically zero.  Handle that case lexically,
+            # preserving the sign of explicit negative zero.
+            value = -0.0 if raw.startswith("-") else 0.0
+        else:
+            try:
+                decimal_value = Decimal(raw)
+                value = float(decimal_value)
+            except (InvalidOperation, TypeError, ValueError, OverflowError):
+                return None
+            if not decimal_value.is_finite():
+                return None
+            if value == 0.0 and decimal_value != 0:
+                return None
+    elif isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        return None
+    if value == 0.0 and not allow_zero:
+        return None
+    return value
+
+
 _NEUTRAL_ALIASES = {
     "neutralCrowdedWithMinConf": "neutral_crowded_with_min_conf",
     "neutralCrowdedWithShadow": "neutral_crowded_with_shadow",
@@ -55,6 +136,29 @@ _NEUTRAL_CONFIG_KEYS = {
     "neutral_crowded_with_min_conf", "neutral_crowded_with_shadow",
     *_NEUTRAL_ALIASES,
 }
+# These keys feed a minimum-confidence floor through the resolver, aligned
+# override, runner/profile overlays, or a nested gate-bar container.  Preserve
+# their source text so a write/read round-trip cannot turn an underflowed
+# nonzero bar into the documented numeric-zero gate-off value.
+_CONFIDENCE_FLOOR_KEYS = frozenset({
+    "min_ai_confidence", "minAiConfidence",
+    "aligned_min_conf", "alignedMinConf",
+    "min_confidence", "minConfidence", "min_conf", "minConf",
+    "min_long_confidence", "minLongConfidence",
+    "min_short_confidence", "minShortConfidence",
+    "entry_min_confidence", "entryMinConfidence",
+    "entry_min_short_confidence", "entryMinShortConfidence",
+    "counter_regime_min_conf", "counterRegimeMinConf",
+    "crowded_with_min_conf", "crowdedWithMinConf",
+    "bypass_low_volume_min_conf", "bypassLowVolumeMinConf",
+    "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
+    "neutral_low_conf_max", "neutralLowConfMax",
+})
+# Cohort admission values are confidence floors keyed by "<model>/<tag>".
+# Preserve their source text as well; the map itself is not a scalar floor.
+_LOSSLESS_CONFIG_KEYS = (
+    _NEUTRAL_CONFIG_KEYS | _CONFIDENCE_FLOOR_KEYS | {"cohort_admissions"}
+)
 _NEUTRAL_CONFLICT = "<conflicting neutral config aliases>"
 
 
@@ -66,6 +170,11 @@ def canonical_config_key(key: Any) -> Any:
 def is_neutral_config_key(key: Any) -> bool:
     """Return whether *key* is a lossless neutral-crowd config alias."""
     return isinstance(key, str) and key in _NEUTRAL_CONFIG_KEYS
+
+
+def is_lossless_config_key(key: Any) -> bool:
+    """Return whether a config key requires lossless numeric source text."""
+    return isinstance(key, str) and key in _LOSSLESS_CONFIG_KEYS
 
 
 _ALIAS_INVALID = object()
@@ -170,20 +279,25 @@ def canonicalize_neutral_keys(config: Any) -> Any:
 def config_jsonable(value: Any, key: Any = None) -> Any:
     """Make config JSON-safe without changing unrelated numeric semantics.
 
-    Neutral scalar values retain underflow/non-finite source text as strings;
-    unrelated underflow sentinels become ordinary floats again. Dict keys are
-    canonicalized so aliases cannot survive as duplicate effective settings.
+    Lossless neutral/confidence scalar values retain underflow/non-finite
+    source text as strings; unrelated underflow sentinels become ordinary
+    floats again. Dict keys are canonicalized so aliases cannot survive as
+    duplicate effective settings.
     """
     if isinstance(value, JsonUnderflowFloat):
-        return value.lexeme if is_neutral_config_key(key) else float(value)
-    if (isinstance(value, float) and is_neutral_config_key(key)
+        return (value.lexeme if is_lossless_config_key(key)
+                else float(value))
+    if (isinstance(value, float) and is_lossless_config_key(key)
             and not math.isfinite(value)):
         return str(value)
     if isinstance(value, dict):
         normalized = canonicalize_neutral_keys(value)
         return {
             config_jsonable(item_key): config_jsonable(
-                item, key if is_neutral_config_key(key) else item_key
+                item,
+                key if (
+                    is_neutral_config_key(key) or key == "cohort_admissions"
+                ) else item_key,
             )
             for item_key, item in normalized.items()
         }
@@ -460,15 +574,7 @@ def effective_conf_floor(
     side" is expressed by deleting the key, not by setting 0.
     """
     def _num(raw: Any, allow_zero: bool = False) -> Any:
-        try:
-            val = float(raw)
-        except (TypeError, ValueError):
-            return None
-        if val < 0.0 or val > 1.0:
-            return None
-        if val == 0.0 and not allow_zero:
-            return None
-        return val
+        return parse_confidence_floor(raw, allow_zero=allow_zero)
 
     side_l = str(side or "").strip().lower()
 
