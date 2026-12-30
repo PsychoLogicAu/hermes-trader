@@ -87,6 +87,17 @@ def test_partial_close_updates_size_not_entry():
     assert t.size == 5.0 and t.entry_px == 50.0 and t.peak_px == 60.0
 
 
+@pytest.mark.parametrize("old_size,new_size,expected", [
+    (1.0, 0.995, False),
+    (1.0, 0.994, True),
+    (0.003, 0.002985, False),
+    (0.006, 0.00597, False),
+    (0.003, 0.002984, True),
+])
+def test_position_shrink_boundary_is_decimal_exact(old_size, new_size, expected):
+    assert dsl_exit.is_position_shrink(old_size, new_size) is expected
+
+
 def test_legacy_unknown_size_adopted_without_entry_refresh():
     t = _track("DOGE", "long", 0.1, 0.0)   # size 0 = pre-fix state file
     dsl_exit.rehydrate_from_exchange([_pos("DOGE", 1000, 0.099)])

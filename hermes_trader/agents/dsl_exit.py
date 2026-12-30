@@ -34,11 +34,33 @@ import os
 import threading
 import time
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_trader.agents.risk_gates import _shadow_finite_float
 
 logger = logging.getLogger(__name__)
+
+_POSITION_SHRINK_FACTOR = Decimal("0.995")
+
+
+def is_position_shrink(old_size: Any, new_size: Any) -> bool:
+    """Return whether a positive size shrank by strictly more than 0.5%.
+
+    Decimal operands make the exact 0.995 boundary independent of binary-float
+    multiplication rounding.  Non-numeric, non-finite, and non-positive inputs
+    are not shrink evidence.
+    """
+    try:
+        old = Decimal(str(old_size))
+        new = Decimal(str(new_size))
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return False
+    if (not old.is_finite() or not new.is_finite()
+            or old <= 0 or new <= 0):
+        return False
+    return new < old * _POSITION_SHRINK_FACTOR
+
 
 # Persist tracker state so a daemon restart doesn't lose peak/floor ratchets.
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1270,7 +1292,7 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                         f"[dsl] {key} position ADD detected ({old_size:g} -> {live_sz:g}): "
                         f"entry basis refreshed {old_entry} -> {entry} (exchange avg); "
                         f"floors now run off the true basis")
-                elif live_sz < t.size * 0.995:
+                elif is_position_shrink(t.size, live_sz):
                     # partial close / TP scale-out — size shrinks, basis unchanged
                     # Capture the delta BEFORE overwriting so the caller can book
                     # the banked half (exchange-side TP trigger fills run with no

@@ -464,16 +464,19 @@ def test_preclose_invalid_tracker_size_never_books_scale_out(
     assert [r["event"] for r in _rows(ledger_file)] == ["CLOSE"]
 
 
-@pytest.mark.parametrize("szi,expected_events,expected_calls", [
-    ("-0.995", ["CLOSE"], 0),
-    ("-0.994", ["SCALE_OUT", "CLOSE"], 1),
+@pytest.mark.parametrize("tracker_size,szi,expected_events,expected_calls", [
+    (1.0, "-0.995", ["CLOSE"], 0),
+    (1.0, "-0.994", ["SCALE_OUT", "CLOSE"], 1),
+    (0.003, "-0.002985", ["CLOSE"], 0),
+    (0.006, "-0.00597", ["CLOSE"], 0),
+    (0.003, "-0.002984", ["SCALE_OUT", "CLOSE"], 1),
 ])
 def test_preclose_shrink_threshold_is_strict(
-        fakes, ledger_file, szi, expected_events, expected_calls):
+        fakes, ledger_file, tracker_size, szi, expected_events, expected_calls):
     global _ORDER_RESULT
     _ORDER_RESULT = {"ok": True, "avg_px": 7.3084,
                      "total_sz": abs(float(szi)), "order_id": "boundary"}
-    _tracker(coin="UNI", side="short", entry_px=6.9493, size=1.0,
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=tracker_size,
              leverage=5)
     fakes.states.append(_pos_state(coin="UNI", szi=szi, entry_px="6.9493"))
 

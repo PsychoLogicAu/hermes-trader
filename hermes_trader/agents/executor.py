@@ -8079,7 +8079,7 @@ def _settle_preclose_scale_out(coin: str, side: str, exchange_szi: float,
             return []
         old_size = tracker_size
         new_size = abs(exchange_size)
-        if new_size <= 0 or not new_size < old_size * 0.995:
+        if new_size <= 0 or not dsl_exit.is_position_shrink(old_size, new_size):
             return []
         size_delta = old_size - new_size
         if not math.isfinite(size_delta) or size_delta <= 0:
