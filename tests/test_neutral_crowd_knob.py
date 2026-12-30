@@ -10,7 +10,9 @@ import pytest
 
 from hermes_trader.agents import hyperfeed, market_regime
 from hermes_trader.agents import risk_gates as rg
+from hermes_trader.agents.config_store import JsonUnderflowFloat
 from hermes_trader.agents.risk_gates import GateContext, market_regime_gate
+from hermes_trader.client.hl_client import SnapshotOnlyMarketError
 
 
 def _ctx(confidence=0.54, trade_side="short", coin="ENA", composite_score=0.0):
@@ -1131,3 +1133,79 @@ def test_nonfinite_shadow_warns_and_defaults_to_shadow(monkeypatch, caplog):
     assert any("neutral_crowded_with_shadow" in record.getMessage()
                and "malformed" in record.getMessage()
                for record in caplog.records)
+
+
+@pytest.mark.parametrize("raw", [
+    None, "junk", float("nan"), float("inf"), True, -0.1,
+    "-1e-999", "-1e-324", "1e-999",
+    "1e-9999999999999999999", "-1e-9999999999999999999",
+    JsonUnderflowFloat("1e-999"),
+])
+def test_strict_snapshot_rejects_malformed_neutral_bar(raw):
+    with pytest.raises(SnapshotOnlyMarketError):
+        rg._normalize_strict_nested_confidence_config(
+            {"neutral_crowded_with_min_conf": raw})
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (0.72, 0.72), ("0.72", 0.72), (0.0, 0.0), ("0e-999", 0.0),
+])
+def test_strict_snapshot_normalizes_neutral_bar(raw, expected):
+    normalized = rg._normalize_strict_nested_confidence_config(
+        {"neutral_crowded_with_min_conf": raw})
+    assert normalized["neutral_crowded_with_min_conf"] == expected
+
+
+def test_strict_snapshot_canonicalizes_neutral_aliases():
+    normalized = rg._normalize_strict_nested_confidence_config({
+        "neutralCrowdedWithMinConf": "0.72",
+        "neutralCrowdedWithShadow": False,
+    })
+    assert normalized == {
+        "neutral_crowded_with_min_conf": 0.72,
+        "neutral_crowded_with_shadow": False,
+    }
+
+
+@pytest.mark.parametrize("config", [
+    {"neutral_crowded_with_min_conf": 0.5,
+     "neutralCrowdedWithMinConf": 0.72},
+    {"neutral_crowded_with_shadow": False,
+     "neutralCrowdedWithShadow": True},
+])
+def test_strict_snapshot_rejects_neutral_alias_conflicts(config):
+    with pytest.raises(SnapshotOnlyMarketError, match="alias conflict"):
+        rg._normalize_strict_nested_confidence_config(config)
+
+
+@pytest.mark.parametrize("raw", [
+    None, "not-a-bool", 0, 1, float("nan"), JsonUnderflowFloat("1e-999"),
+])
+def test_strict_snapshot_rejects_malformed_neutral_shadow(raw):
+    with pytest.raises(SnapshotOnlyMarketError):
+        rg._normalize_strict_nested_confidence_config({
+            "neutral_crowded_with_min_conf": 0.72,
+            "neutral_crowded_with_shadow": raw,
+        })
+
+
+def test_strict_snapshot_neutral_absence_stays_absent():
+    assert rg._normalize_strict_nested_confidence_config({}) == {}
+
+
+@pytest.mark.parametrize("config", [
+    {"neutral_crowded_with_min_conf": None},
+    {"neutral_crowded_with_min_conf": 0.72,
+     "neutral_crowded_with_shadow": "not-a-bool"},
+])
+def test_strict_eval_rejects_neutral_config_before_gate(config):
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": config,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+    }
+    ctx.decision_signal_snapshot = {}
+    with pytest.raises(SnapshotOnlyMarketError):
+        rg.eval_all_gates(ctx, config={})

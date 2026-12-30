@@ -42,6 +42,7 @@ _STRICT_NESTED_CONFIDENCE_KEYS = frozenset({
     "bypass_low_volume_min_conf", "bypassLowVolumeMinConf",
     "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
     "neutral_low_conf_max", "neutralLowConfMax",
+    "neutral_crowded_with_min_conf", "neutralCrowdedWithMinConf",
 })
 _STRICT_CONFIDENCE_ALIASES = {
     "minConf": "min_conf",
@@ -51,6 +52,13 @@ _STRICT_CONFIDENCE_ALIASES = {
     "confBar": "conf_bar",
     "escapeMinConf": "escape_min_conf",
     "neutralLowConfMax": "neutral_low_conf_max",
+    "neutralCrowdedWithMinConf": "neutral_crowded_with_min_conf",
+}
+_STRICT_NESTED_BOOLEAN_KEYS = frozenset({
+    "neutral_crowded_with_shadow", "neutralCrowdedWithShadow",
+})
+_STRICT_NESTED_BOOLEAN_ALIASES = {
+    "neutralCrowdedWithShadow": "neutral_crowded_with_shadow",
 }
 
 
@@ -63,6 +71,15 @@ def _strict_nested_confidence_bar(raw: Any, key: str) -> float:
         raise SnapshotOnlyMarketError(
             f"nested snapshot confidence bar {key} is invalid")
     return value
+
+
+def _strict_nested_boolean(raw: Any, key: str) -> bool:
+    """Require a JSON boolean instead of legacy truthiness coercion."""
+    if not isinstance(raw, bool):
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(
+            f"nested snapshot boolean {key} is invalid")
+    return raw
 
 
 def _normalize_strict_nested_confidence_config(value: Any) -> Any:
@@ -88,6 +105,18 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
                             f"nested snapshot confidence alias conflict: {key}")
                     continue
                 normalized[canonical] = parsed
+            elif key in _STRICT_NESTED_BOOLEAN_ALIASES:
+                parsed = _strict_nested_boolean(item, key)
+                canonical = _STRICT_NESTED_BOOLEAN_ALIASES[key]
+                if canonical in value:
+                    canonical_value = _strict_nested_boolean(
+                        value[canonical], canonical)
+                    if canonical_value != parsed:
+                        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                        raise SnapshotOnlyMarketError(
+                            f"nested snapshot boolean alias conflict: {key}")
+                    continue
+                normalized[canonical] = parsed
             elif key == "cohort_admissions":
                 if not isinstance(item, dict):
                     from hermes_trader.client.hl_client import SnapshotOnlyMarketError
@@ -100,6 +129,8 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
                 }
             elif key in _STRICT_NESTED_CONFIDENCE_KEYS:
                 normalized[key] = _strict_nested_confidence_bar(item, key)
+            elif key in _STRICT_NESTED_BOOLEAN_KEYS:
+                normalized[key] = _strict_nested_boolean(item, key)
             else:
                 normalized[key] = _normalize_strict_nested_confidence_config(item)
         return normalized
