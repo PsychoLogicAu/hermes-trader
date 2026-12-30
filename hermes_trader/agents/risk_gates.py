@@ -5762,6 +5762,8 @@ def eval_all_gates(
         if not isinstance(getattr(ctx, "decision_signal_snapshot", None), dict):
             raise ValueError("nested gate evaluation requires a decision signal snapshot")
         if profile_snapshot.get("_raw_neutral_provenance_required"):
+            if config:
+                _validate_raw_neutral_provenance(config)
             _require_raw_neutral_provenance(profile_snapshot)
             if config:
                 _require_raw_neutral_provenance(config)

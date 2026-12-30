@@ -26,6 +26,7 @@ from hermes_trader.agents.config_store import (
     copy_config_preserving_raw_neutral,
     effective_conf_floor,
     inherit_raw_neutral_provenance,
+    merge_raw_neutral_provenance,
     is_neutral_config_key,
     parse_confidence_floor,
     read_agent_config,
@@ -1554,6 +1555,11 @@ def _profile_gate_bars(
         return config
     out = canonicalize_neutral_keys(
         copy_config_preserving_raw_neutral(config))
+    overlay = copy_config_preserving_raw_neutral(bars)
+    for key in list(overlay):
+        if canonical_config_key(key) == "tape_age_gate":
+            overlay.pop(key, None)
+    nested_keys = set()
     for key, bar in bars.items():
         key = canonical_config_key(key)
         if key == "tape_age_gate":
@@ -1564,9 +1570,13 @@ def _profile_gate_bars(
         if is_neutral_config_key(key):
             bar = canonicalize_neutral_keys(bar)
         base = out.get(key)
-        out[key] = ({**base, **bar}
-                    if isinstance(base, dict) and isinstance(bar, dict) else bar)
-    return out
+        if isinstance(base, dict) and isinstance(bar, dict):
+            out[key] = {**base, **bar}
+            nested_keys.add(key)
+        else:
+            out[key] = bar
+    return merge_raw_neutral_provenance(
+        out, config, overlay, nested_keys=nested_keys)
 
 
 def _profile_conf_floor(
@@ -1925,7 +1935,8 @@ def _resolve_decision_snapshot(
     resolved = _profile_gate_bars(
         config, primary_model, primary_profile) if primary_model else copy_config_preserving_raw_neutral(config)
     resolved = copy_config_preserving_raw_neutral(resolved or {})
-    resolved = inherit_raw_neutral_provenance(resolved, config)
+    if getattr(resolved, "_raw_neutral", None) is None:
+        resolved = inherit_raw_neutral_provenance(resolved, config)
     floor, floor_source = _profile_conf_floor(
         resolved, analysis.get("side", "long") or "long", primary_model,
         primary_profile, general_key="min_ai_confidence", default_general=0.8)
@@ -1946,12 +1957,12 @@ def _resolve_decision_snapshot(
         decision_voice_slot = copy_config_preserving_raw_neutral(
             profile_files[filename])
         decision_voice_slot.update({
-            key: value for key, value in raw_decision_voice_slot.items()
-            if key != "model_profile"
+            k: v for k, v in raw_decision_voice_slot.items()
+            if k != "model_profile"
         })
-        if not getattr(decision_voice_slot, "_raw_neutral", None):
-            decision_voice_slot = inherit_raw_neutral_provenance(
-                decision_voice_slot, raw_decision_voice_slot)
+        decision_voice_slot = merge_raw_neutral_provenance(
+            decision_voice_slot, profile_files[filename],
+            raw_decision_voice_slot)
     elif raw_decision_voice_slot is not None or bool(
             (config.get("decision_voice_gate") or {}).get("enabled", False)):
         decision_voice_slot = resolve_model_slot(raw_decision_voice_slot)

@@ -9,7 +9,7 @@ import os
 import re
 import unicodedata
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +213,76 @@ def inherit_raw_neutral_provenance(target: Any, source: Any) -> Any:
     if raw is None or not isinstance(target, dict):
         return target
     return _RawNeutralConfig(target, raw_neutral=raw)
+
+
+_MISSING = object()
+
+
+def _copy_raw_neutral_value(value: Any, source: Any, allow_plain: bool) -> Any:
+    """Copy one winning value without retaining the loser's raw metadata."""
+    if not isinstance(value, dict) or not isinstance(source, dict):
+        return value
+    raw = getattr(source, "_raw_neutral", None)
+    if raw is None:
+        if not allow_plain:
+            return dict(value)
+        raw = _raw_neutral_values(source)
+    out = _RawNeutralConfig(value, raw_neutral=raw)
+    for key, item in value.items():
+        if key in source:
+            out[key] = _copy_raw_neutral_value(
+                item, source[key], allow_plain)
+    return out
+
+
+def merge_raw_neutral_provenance(
+        target: Any, base: Any, overlay: Any, *,
+        nested_keys: Iterable[str] = ()) -> Any:
+    """Merge raw metadata with the same precedence as a config overlay.
+
+    ``target`` is the already-merged ordinary mapping.  Exact keys in
+    ``overlay`` win; ``nested_keys`` names values merged as ``{**base, **bar}``.
+    Thus a valid inline override does not inherit a losing profile's malformed
+    raw value, while valid profile-only overlays retain their raw provenance.
+    """
+    if not isinstance(target, dict):
+        return target
+    base = base if isinstance(base, dict) else {}
+    overlay = overlay if isinstance(overlay, dict) else {}
+    target_raw = getattr(target, "_raw_neutral", None)
+    base_raw = getattr(base, "_raw_neutral", None)
+    overlay_raw = getattr(overlay, "_raw_neutral", None)
+    has_raw = (target_raw is not None or base_raw is not None
+               or overlay_raw is not None)
+    nested_keys = frozenset(nested_keys)
+    if not has_raw:
+        return target
+
+    raw = dict(target_raw or {})
+    for source, source_raw in ((base, base_raw), (overlay, overlay_raw)):
+        if source_raw is None:
+            source_raw = _raw_neutral_values(source)
+        raw.update(source_raw)
+    if target_raw is None:
+        for key in _NEUTRAL_CONFIG_KEYS:
+            if key in target and key not in raw:
+                raw[key] = target[key]
+
+    out = _RawNeutralConfig(target, raw_neutral=raw)
+    for key, item in target.items():
+        base_item = base.get(key, _MISSING)
+        overlay_item = overlay.get(key, _MISSING)
+        if (key in nested_keys and isinstance(base_item, dict)
+                and isinstance(overlay_item, dict)):
+            out[key] = merge_raw_neutral_provenance(
+                item, base_item, overlay_item)
+        elif overlay_item is not _MISSING:
+            out[key] = _copy_raw_neutral_value(
+                item, overlay_item, has_raw)
+        elif base_item is not _MISSING:
+            out[key] = _copy_raw_neutral_value(
+                item, base_item, has_raw)
+    return out
 
 
 def canonical_config_key(key: Any) -> Any:
@@ -498,9 +568,7 @@ def resolve_model_slot(slot: Any) -> Any:
     profile = read_model_profile(slot.get("model_profile") or "")
     merged = copy_config_preserving_raw_neutral(profile)
     merged.update(inline)
-    if not getattr(merged, "_raw_neutral", None):
-        merged = inherit_raw_neutral_provenance(merged, slot)
-    return merged
+    return merge_raw_neutral_provenance(merged, profile, slot)
 
 
 def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, Any]:
@@ -543,11 +611,16 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
     if not isinstance(bars, dict) or not bars:
         return config
     out = canonicalize_neutral_keys(copy_config_preserving_raw_neutral(config))
+    nested_keys = set()
 
     # Tape-age SHORT quality bar is a global entry filter (owner ruling
     # 2026-12-17/18): seat-profile gate_bars must not override/loosen it
     # (reviewer adversarial probe 2026-12-18). Ignore that key loudly.
     _PROTECTED_SEAT_GATE_BARS = frozenset({"tape_age_gate"})
+    overlay = copy_config_preserving_raw_neutral(bars)
+    for key in list(overlay):
+        if canonical_config_key(key) in _PROTECTED_SEAT_GATE_BARS:
+            overlay.pop(key, None)
     for key, bar in bars.items():
         key = canonical_config_key(key)
         if key in _PROTECTED_SEAT_GATE_BARS:
@@ -561,9 +634,11 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
         base = out.get(key)
         if isinstance(base, dict) and isinstance(bar, dict):
             out[key] = {**base, **bar}
+            nested_keys.add(key)
         else:
             out[key] = bar
-    return out
+    return merge_raw_neutral_provenance(
+        out, config, overlay, nested_keys=nested_keys)
 
 
 def seat_gate_cfg(config: Dict[str, Any], key: str, model_name: str,

@@ -4283,3 +4283,50 @@ def test_maybe_execute_preserves_decision_voice_profile_provenance(
     assert "neutralCrowdedWithShadow" in seen["eval_error"][1]
     assert result["runner_rejected_shadow_accrual"]["status"] == "error"
     assert not forbidden_calls
+
+
+def test_resolver_profile_only_neutral_overlay_reaches_preflight(
+        monkeypatch, tmp_path):
+    from hermes_trader.agents import (
+        config_store, executor as ex, risk_gates as rg,
+    )
+
+    config_path = tmp_path / "agent.json"
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "seat.json").write_text(json.dumps({
+        "model": "seat",
+        "gate_bars": {
+            "neutral_crowded_with_min_conf": 0.72,
+            "neutral_crowded_with_shadow": False,
+        },
+    }))
+    config_path.write_text(json.dumps({
+        "mode": "shadow", "min_ai_confidence": 0.8,
+    }))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
+    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(profiles))
+
+    snapshot = ex._resolve_decision_snapshot(
+        {"side": "long", "primary_model": "seat", "duelist_at_entry": {}},
+        config_store.read_agent_config(),
+    )
+    assert snapshot["config"]["neutral_crowded_with_min_conf"] == 0.72
+    assert snapshot["config"]["neutral_crowded_with_shadow"] is False
+    assert snapshot["config"]._raw_neutral == {
+        "neutral_crowded_with_min_conf": 0.72,
+        "neutral_crowded_with_shadow": False,
+    }
+
+    class PreflightReached(Exception):
+        pass
+
+    def preflight_reached(*args, **kwargs):
+        raise PreflightReached("PREFLIGHT_REACHED")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    ctx = _snapshot_state_ctx({}, confidence=0.70)
+    ctx.decision_profile_snapshot = snapshot
+    ctx.decision_signal_snapshot = {}
+    with pytest.raises(PreflightReached, match="PREFLIGHT_REACHED"):
+        rg.eval_all_gates(ctx, config=snapshot["config"])

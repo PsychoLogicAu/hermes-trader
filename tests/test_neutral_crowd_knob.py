@@ -1284,3 +1284,72 @@ def test_strict_eval_rejects_flattened_provenance_required_snapshot(
     monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
     with pytest.raises(SnapshotOnlyMarketError, match="provenance"):
         rg.eval_all_gates(ctx, config=local_config)
+
+
+def test_strict_eval_rejects_divergent_local_raw_neutral(monkeypatch):
+    from hermes_trader.agents import config_store
+
+    snapshot_config = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": False,
+    })
+    local_config = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": True,
+        "neutralCrowdedWithShadow": None,
+    })
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": snapshot_config,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+        "_raw_neutral_provenance_required": True,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached before local raw validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match="neutralCrowdedWithShadow"):
+        rg.eval_all_gates(ctx, config=local_config)
+
+
+def test_raw_neutral_merge_uses_winning_inline_values(monkeypatch):
+    from hermes_trader.agents import config_store
+
+    profile = config_store._wrap_raw_neutral({
+        "gate_bars": {"neutralCrowdedWithShadow": None},
+    })
+    monkeypatch.setattr(config_store, "read_model_profile", lambda name: profile)
+    valid_inline = config_store._wrap_raw_neutral({
+        "model_profile": "seat",
+        "gate_bars": {"neutralCrowdedWithShadow": True},
+    })
+    resolved = config_store.resolve_model_slot(valid_inline)
+    rg._validate_raw_neutral_provenance(resolved)
+    rg._require_raw_neutral_provenance(resolved)
+    assert resolved["gate_bars"]["neutralCrowdedWithShadow"] is True
+    assert resolved["gate_bars"]._raw_neutral == {
+        "neutralCrowdedWithShadow": True,
+    }
+
+    removed_inline = config_store._wrap_raw_neutral({
+        "model_profile": "seat", "gate_bars": {},
+    })
+    resolved = config_store.resolve_model_slot(removed_inline)
+    rg._validate_raw_neutral_provenance(resolved)
+    rg._require_raw_neutral_provenance(resolved)
+    assert resolved["gate_bars"] == {}
+
+    for key in ("neutral_crowded_with_shadow", "neutralCrowdedWithShadow"):
+        top_profile = config_store._wrap_raw_neutral({key: None})
+        monkeypatch.setattr(
+            config_store, "read_model_profile", lambda name, p=top_profile: p)
+        top_inline = config_store._wrap_raw_neutral({
+            "model_profile": "seat", key: True,
+        })
+        resolved = config_store.resolve_model_slot(top_inline)
+        rg._validate_raw_neutral_provenance(resolved)
+        rg._require_raw_neutral_provenance(resolved)
+        assert resolved[key] is True
+        assert resolved._raw_neutral[key] is True
