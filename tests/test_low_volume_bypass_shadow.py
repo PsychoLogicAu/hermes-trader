@@ -117,7 +117,7 @@ def test_key_true_hip3_uses_hip3_floor_in_both_reason_and_accrual(caplog):
     assert "vol $4.00M below floor $5.00M" in shadow[0]
 
 
-def test_ordinary_roundtrip_sentinel_errors_match_parent(
+def test_ordinary_roundtrip_sentinel_errors_match_legacy_baseline(
         tmp_path, monkeypatch):
     from hermes_trader.agents import config_store
 
