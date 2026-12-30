@@ -311,3 +311,14 @@ def test_wiring_single_site_and_marker_unique():
     assert src.count("disarm_cf_log_lines(") == 2      # def + the one ARM-SKIP site
     assert src.count('disarm_probe=p["probe"]') == 1    # the one probe call site
     assert src.count("def tape_state_arms(") == 1       # seam lives in one function
+
+
+@pytest.mark.parametrize("bad", [True, float("nan"), float("inf"), "banana"])
+def test_strict_snapshot_rejects_invalid_disarm_thresholds(bad):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    cfg = dict(LIVE_TAPE, disarm_above_pct=None,
+               disarm_hard_above_pct=bad)
+    with pytest.raises(SnapshotOnlyMarketError):
+        state_admission(_analysis(), _clause(cfg, shadow=False), True,
+                        strict_snapshot=True)

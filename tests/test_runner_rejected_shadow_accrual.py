@@ -3580,3 +3580,96 @@ def test_malformed_enforcement_is_error_without_gate_evaluation(monkeypatch):
     assert "signal_enforcement" in record["error"]
     assert gate_calls == []
     assert captured == {}
+
+
+def test_strict_state_admission_requires_confidence():
+    from hermes_trader.agents import risk_gates
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    with pytest.raises(SnapshotOnlyMarketError):
+        risk_gates.state_admission(
+            {"side": "long", "btc_drift_24h": 1.0},
+            {"shadow": False, "long": {"btc24_max_pct": 2.0}},
+            True, strict_snapshot=True)
+
+
+def test_incomplete_snapshot_context_requires_confidence():
+    from hermes_trader.client.hl_client import (
+        SnapshotOnlyMarketError, _read_only_candle_scope,
+    )
+
+    ctx = _snapshot_state_ctx(
+        {"shadow": False, "long": {"btc24_max_pct": 2.0}}, side="long")
+    del ctx.confidence
+    snapshot = {"tape_cache": ({"drift": 1.0, "net6h": 0.0}, time.time())}
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        with pytest.raises(SnapshotOnlyMarketError):
+            _call_snapshot_state(ctx)
+
+
+@pytest.mark.parametrize("clause,side,tape", [
+    ({"shadow": False, "long": {"btc24_max_pct": 2.0}}, "long",
+     {"drift": True, "net6h": 0.0}),
+    ({"shadow": False, "long": {"btc24_max_pct": 2.0}}, "long",
+     {"drift": "banana", "net6h": 0.0}),
+    ({"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "net6h_recovery_max_pct": 2.0}}, "short",
+     {"drift": -1.5, "net6h": True}),
+    ({"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "net6h_recovery_max_pct": 2.0}}, "short",
+     {"drift": -1.5, "net6h": "banana"}),
+    ({"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "net6h_recovery_max_pct": 2.0}}, "short",
+     {"drift": -1.5, "net6h": float("nan")}),
+])
+def test_snapshot_ingestion_rejects_invalid_present_values(clause, side, tape):
+    from hermes_trader.client.hl_client import (
+        SnapshotOnlyMarketError, _read_only_candle_scope,
+    )
+
+    ctx = _snapshot_state_ctx(clause, side=side)
+    snapshot = {"tape_cache": (tape, time.time())}
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        with pytest.raises(SnapshotOnlyMarketError):
+            _call_snapshot_state(ctx)
+
+
+def test_snapshot_missing_recovery_leg_remains_inert():
+    from hermes_trader.client.hl_client import _read_only_candle_scope
+
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "net6h_recovery_max_pct": 2.0,
+    }}
+    ctx = _snapshot_state_ctx(clause, side="short")
+    snapshot = {"tape_cache": ({"drift": -1.5}, time.time())}
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        result, _ = _call_snapshot_state(ctx)
+    assert result["pass"] is True
+
+
+@pytest.mark.parametrize("bad", [True, float("nan"), "banana"])
+def test_snapshot_quality_rejects_invalid_signal_values(bad):
+    from hermes_trader.agents import risk_gates
+    from hermes_trader.client.hl_client import (
+        SnapshotOnlyMarketError, _read_only_candle_scope,
+    )
+
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "quality": {"max_expert_spread_pct": 5.0},
+    }}
+    ctx = _snapshot_state_ctx(clause, side="short")
+    ctx.decision_signal_snapshot = {
+        "expert": SimpleNamespace(spread_pct=bad, error=None),
+    }
+    config = {"runner_entry_gate": {"allow_shorts": True},
+              "expert_select": {"enabled": True}}
+    original = {"pass": False, "reason": "original confidence block"}
+    snapshot = {"tape_cache": ({"drift": -1.5, "net6h": 0.0}, time.time())}
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        with pytest.raises(SnapshotOnlyMarketError):
+            risk_gates._state_conf_admission(ctx, config, original, 0.65)

@@ -913,6 +913,16 @@ def _state_admission_snapshot_number(value: Any, label: str) -> float:
     return number
 
 
+def _state_admission_snapshot_input(value: Any, label: str) -> float:
+    """Validate a raw snapshot producer value without coercing it to a gap."""
+    try:
+        return _state_admission_snapshot_number(value, label)
+    except ValueError as exc:
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} snapshot is malformed") from exc
+
+
 def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                     allow_shorts: bool, *, strict_snapshot: bool = False):
     """Model-profile state-admission clause (kanban t_1999904f, 2026-10-17;
@@ -951,14 +961,15 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
               recovery ceiling on the injected ``btc_net_6h`` read — the
               band/arm clocks lag a V-bottom recovery, so once the 6h leg
               has climbed strictly above the ceiling the rescue is refused
-              (RECOVERY-SKIP). Key absent / read missing / malformed =
-              inert (byte-identical prior behavior).
+              (RECOVERY-SKIP). Key absent / read missing / malformed = inert
+              on the ordinary path; strict snapshot ingestion rejects present
+              invalid values.
 
     ``btc_drift_24h`` (%, lookback — the SAME cached 5m-candle BTC read the
     quiet_tape gate consumes) is injected by the CALLERS: the executor
     copies it from ``_late_chase_tape_read()``, the classic gate fetches
-    ``market_regime.btc_tape_activity()``. No tape read = inert (a data
-    gap can never trigger a rescue — fail-open to the normal block).
+    ``market_regime.btc_tape_activity()``. No tape read = inert on the ordinary
+    path; strict snapshot evaluation reports a missing required drift read.
 
     Applied at BOTH conf gates — the runner gate (executor) and the classic
     confidence gate below — because either alone re-blocks what the other
@@ -1010,7 +1021,7 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
 
     try:
         if strict_snapshot:
-            conf = _number(analysis.get("confidence", 0), "confidence")
+            conf = _number(analysis.get("confidence"), "confidence")
         else:
             conf = float(analysis.get("confidence", 0) or 0)
         if side == "long":
@@ -1096,6 +1107,19 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # crossing evidence, so no-history/malformed = ARM-SKIP (the
             # stamp stays fail-open because it is log-only; a gate is not).
             if _tapecfg is not None and bool(_tapecfg.get("require_arm", False)):
+                if strict_snapshot:
+                    # Validate every numeric arm/disarm input before float()
+                    # can turn bool/NaN/inf into a comparison that disarms the
+                    # protective gate.  None disables an optional disarm leg.
+                    for _key in (
+                            "deep_arm_pct", "deep_arm_clock_h",
+                            "shallow_arm_pct", "shallow_arm_clock_h",
+                            "disarm_above_pct", "disarm_hard_above_pct",
+                            "disarm_confirm_bars"):
+                        _raw = _tapecfg.get(_key)
+                        if _raw is not None:
+                            _state_admission_snapshot_input(
+                                _raw, f"tape_state.{_key}")
                 _arms = tape_state_arms(analysis.get("btc_history_1h"), _tapecfg, band_max=_mx)
                 if not isinstance(_arms, dict) or not (_arms["deep"]["active"] or _arms["shallow"]["active"]):
                     # t_0c635008 (2026-11-25): the refusal stands — but the 11-07..25
@@ -4917,10 +4941,12 @@ def _prepare_state_admission_snapshot(
     base = {
         "coin": getattr(ctx, "coin", "") or "",
         "side": side,
-        "confidence": getattr(ctx, "confidence", 0),
+        "confidence": getattr(ctx, "confidence", None),
         "daily_move_pct": getattr(ctx, "daily_move_pct", None),
         "daily_mover_fired": bool(getattr(ctx, "daily_mover_fired", False)),
     }
+    # Confidence is required snapshot context, not a legacy zero fallback.
+    _state_admission_snapshot_input(base.get("confidence"), "confidence")
 
     def _shadow_for(sub_block=None):
         sub = sub_block if isinstance(sub_block, dict) else {}
@@ -4989,25 +5015,18 @@ def _prepare_state_admission_snapshot(
     tape = market_regime.btc_tape_activity()
 
     _sa = dict(base)
-    # Preserve the legacy drift coercion: float() admits NaN/-inf on LONG and
-    # lets the SHORT band comparison produce TAPE-SKIP.  The finite-float
-    # guard is intentionally not applied to this input.
-    try:
-        _sa["btc_drift_24h"] = (
-            float(tape["drift"])
-            if isinstance(tape, dict) and tape.get("drift") is not None else None)
-    except (TypeError, ValueError):
-        _sa["btc_drift_24h"] = None
-    try:
-        # Match the ordinary classic call-site ingestion, which is the path
-        # this nested evaluation replaces.  In particular, bool remains inert;
-        # non-finite and oversized values retain the legacy float behavior.
-        _sa["btc_net_6h"] = (
-            float(tape["net6h"])
-            if isinstance(tape, dict) and tape.get("net6h") is not None
-            and not isinstance(tape.get("net6h"), bool) else None)
-    except (TypeError, ValueError):
-        _sa["btc_net_6h"] = None
+    # Validate raw producer values before any legacy float coercion.  A present
+    # boolean/malformed/non-finite value is an error, not a missing-data gap;
+    # an actually absent leg remains None for the clause's documented inert
+    # recovery behavior.
+    raw_drift = tape.get("drift") if isinstance(tape, dict) else None
+    _sa["btc_drift_24h"] = (
+        _state_admission_snapshot_input(raw_drift, "btc_drift_24h")
+        if raw_drift is not None else None)
+    raw_net6h = tape.get("net6h") if isinstance(tape, dict) else None
+    _sa["btc_net_6h"] = (
+        _state_admission_snapshot_input(raw_net6h, "btc_net_6h")
+        if raw_net6h is not None else None)
     if side == "long":
         # LONG has no quality/history consumers in the pure clause.
         ctx._state_admission_snapshot_analysis = _sa
@@ -5098,9 +5117,10 @@ def _prepare_state_admission_snapshot(
         out["_require_decision_signal_snapshot"] = True
         for limit_key, signal_key, output_key in selected_quality:
             try:
-                # Match the pure loop's conversion before requiring this leg's
-                # cache entry.  A malformed limit is inert, not a cold-cache
-                # probe error; bool/infinity/NaN retain legacy float semantics.
+                # Staging conversion only decides whether to read the next
+                # leg.  An unparseable limit remains an inert clause skip;
+                # final strict evaluation validates the raw limit and rejects
+                # boolean/non-finite values instead of retaining float coercion.
                 float(quality[limit_key])
             except (TypeError, ValueError, OverflowError):
                 ctx._state_admission_snapshot_skip = (
@@ -5126,17 +5146,25 @@ def _prepare_state_admission_snapshot(
                 if signal_key == "expert":
                     spread = getattr(sig, "spread_pct", None)
                     if spread is not None:
-                        value = float(spread)
+                        value = _state_admission_snapshot_input(
+                            spread, "expert_spread_pct")
                 elif signal_key == "chronos":
                     tail_cfg = config.get("chronos_tail_trigger_gate") or {}
                     steps = int(tail_cfg.get("window_steps", 6) or 6)
                     path = getattr(sig, "q90_path_pct", None)
                     if path and len(path) >= steps:
-                        value = round(max(path[:steps]) * 10) / 10
+                        path_values = [
+                            _state_admission_snapshot_input(
+                                item, "chronos_tail_pct")
+                            for item in path[:steps]
+                        ]
+                        value = round(max(path_values) * 10) / 10
                 else:
                     median = getattr(sig, "median_pct", None)
                     if median is not None:
-                        value = round(float(median) * 10) / 10
+                        value = round(
+                            _state_admission_snapshot_input(
+                                median, "tirex_median_pct") * 10) / 10
             if value is None:
                 # The pure helper stops at this missing leg; later legs are
                 # unreachable and must not be fanned out eagerly.
