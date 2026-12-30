@@ -462,3 +462,79 @@ def test_stale_close_empty_leverage_uses_legacy_default(ledger_file):
     assert settled[0]["leverage"] == 1
     assert len(_read(ledger_file)) == 1
     assert _read(ledger_file)[0]["leverage"] == 1
+
+
+def test_failed_close_append_replays_persisted_evidence(monkeypatch, tmp_path,
+                                                         ledger_file):
+    from hermes_trader import stale_close_settle as settle_mod
+
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("ZETA", "long", 0.0394, leverage=3)
+    position = [{"position": {"coin": "ZETA", "szi": "9241.7",
+                              "entryPx": "0.0394", "leverage": {"value": 3}}}]
+    assert dsl_exit.rehydrate_from_exchange(position) == []
+    tracker = dsl_exit._active_positions["ZETA_long"]
+    assert tracker.size == pytest.approx(9241.7)
+    tracker.entry_time = time.time() - 1500
+    dsl_exit._save_state()
+
+    records = dsl_exit.rehydrate_from_exchange([])
+    assert len(records) == 1
+    assert "ZETA_long" not in dsl_exit._active_positions
+    assert dsl_exit._pending_reconciliations
+
+    real_book_close = settle_mod._book_close
+    attempts = {"count": 0}
+
+    def fail_first_append(*args, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return False
+        return real_book_close(*args, **kwargs)
+
+    monkeypatch.setattr(settle_mod, "_book_close", fail_first_append)
+    memory = FakeMemory()
+    fills = [_fill(ts=time.time() - 30)]
+    call_kwargs = {
+        "fetch_fills": lambda: fills,
+        "memory": memory,
+        "read_agent_config": lambda: {},
+    }
+    assert settle_mod.settle_stale_closes(records, **call_kwargs) == []
+    assert attempts["count"] == 1
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert memory.closes == []
+    assert dsl_exit._pending_reconciliations
+
+    # A process restart reloads the journal rather than the deleted tracker.
+    dsl_exit._loaded_from_disk = False
+    replayed = dsl_exit.rehydrate_from_exchange([])
+    assert len(replayed) == 1
+    settled = settle_mod.settle_stale_closes(replayed, **call_kwargs)
+    assert len(settled) == 1
+    rows = _read(ledger_file)
+    assert len(rows) == 1 and rows[0]["event"] == "CLOSE"
+    assert rows[0]["size_coin"] == pytest.approx(9241.7)
+    assert rows[0]["fill_ts_ms"] > 0
+    assert not dsl_exit._pending_reconciliations
+    assert "ZETA_long" not in dsl_exit._active_positions
+
+
+def test_journal_write_failure_preserves_stale_tracker(monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("ZETA", "long", 0.0394, leverage=3)
+    tracker.size = 9241.7
+    dsl_exit._save_state()
+    monkeypatch.setattr(dsl_exit, "_save_state", lambda: False)
+
+    assert dsl_exit.rehydrate_from_exchange([]) == []
+    assert dsl_exit._active_positions["ZETA_long"].size == pytest.approx(9241.7)
+    assert not dsl_exit._pending_reconciliations

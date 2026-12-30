@@ -132,14 +132,43 @@ def _entry_time_seconds(rec: Dict[str, Any]) -> Optional[float]:
 
 
 def _fill_list(value: Any) -> Optional[List[Dict[str, Any]]]:
-    """Accept only a fill sequence; malformed responses cannot trigger estimates."""
+    """Accept only a fill sequence; malformed responses cannot trigger estimates.
+
+    ``None`` is a present response value, not an empty fill list.  Treating it
+    as empty would turn a malformed endpoint response into permission to book
+    a mid-price estimate.
+    """
     if value is None:
-        return []
+        return None
     if not isinstance(value, (list, tuple)):
         return None
     if any(not isinstance(fill, dict) for fill in value):
         return None
     return list(value)
+
+
+def _fill_sizes_reconcile(fills: List[Dict[str, Any]], expected: Any) -> bool:
+    """Reconcile actual fill sizes without a broad absolute epsilon.
+
+    The comparison uses the original numeric lexemes where possible.  A
+    fixed 1e-6 tolerance is unsafe for micro-positions: it can accept a fill
+    for half the requested size.  Only float-rounding-scale differences are
+    tolerated, relative to the expected size with a tiny absolute floor.
+    """
+    expected_id = _numeric_identity(expected)
+    if expected_id is None or expected_id <= 0:
+        return False
+    total = Decimal(0)
+    try:
+        for fill in fills:
+            value = _numeric_identity(fill.get("sz"))
+            if value is None or value <= 0:
+                return False
+            total += value
+        tolerance = max(Decimal("1e-12"), abs(expected_id) * Decimal("1e-9"))
+        return abs(total - expected_id) <= tolerance
+    except (ArithmeticError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _validate_ledger_jsonl() -> None:
@@ -178,6 +207,23 @@ def _validate_ledger_jsonl() -> None:
             if event in {"CLOSE", "SCALE_OUT"}:
                 if _positive_float(row.get("exit_px")) is None:
                     raise ValueError(f"ledger row {line_no} has invalid exit_px")
+            if event == "OPEN":
+                # An OPEN is settlement evidence only when its complete
+                # position/notional/leverage identity is present.  In
+                # particular, {"event": "OPEN"} must never authorize an append.
+                if _positive_float(row.get("notional_usd")) is None:
+                    raise ValueError(f"ledger row {line_no} is incomplete: notional_usd")
+                if _positive_leverage(row.get("leverage")) is None:
+                    raise ValueError(f"ledger row {line_no} is incomplete: leverage")
+            if event == "CLOSE":
+                for field in ("notional_usd", "realized_pnl_pct",
+                              "realized_pnl_usd", "spot_pct", "leverage"):
+                    if _finite_float(row.get(field)) is None:
+                        raise ValueError(f"ledger row {line_no} is incomplete: {field}")
+                if _positive_float(row.get("notional_usd")) is None:
+                    raise ValueError(f"ledger row {line_no} has non-positive notional_usd")
+                if _positive_leverage(row.get("leverage")) is None:
+                    raise ValueError(f"ledger row {line_no} has invalid leverage")
             if event == "SCALE_OUT":
                 if _positive_float(row.get("size_coin")) is None:
                     raise ValueError(f"ledger row {line_no} has invalid size_coin")
@@ -329,17 +375,15 @@ def _compute_record(rec: Dict[str, float], fills: List[Dict[str, Any]]) -> Dict[
         # Legacy tracker that never synced a size: use the total closed size,
         # but only after every fill has passed the strict numeric checks.
         size = fill_total
-    else:
+    elif not _fill_sizes_reconcile(fills, size):
         # A partial fill is not a full-position close.  Reconcile the summed
         # fill evidence to the dropped tracker size with only a narrow
-        # floating-point tolerance; otherwise fail closed.
-        size_tol = max(1e-6, abs(size) * 1e-9)
-        if abs(fill_total - size) > size_tol:
-            logger.warning(
-                f"[stale-settle] {rec.get('coin')}_{side}: fill size sum "
-                f"{fill_total:g} does not reconcile to tracker size {size:g}"
-            )
-            return None
+        # float-rounding tolerance; otherwise fail closed.
+        logger.warning(
+            f"[stale-settle] {rec.get('coin')}_{side}: fill size sum "
+            f"{fill_total:g} does not reconcile to tracker size {size:g}"
+        )
+        return None
     notional = round(size * entry_px, 4)
 
     spot_pct = ((exit_px - entry_px) if side == "long"
@@ -365,6 +409,7 @@ def _compute_record(rec: Dict[str, float], fills: List[Dict[str, Any]]) -> Dict[
             "side": side,
             "entry_px": entry_px,
             "exit_px": exit_px,
+            "size_coin": size,
             "notional_usd": notional or None,
             "realized_pnl_pct": realized_pct,
             "realized_pnl_usd": net_usd,
@@ -378,12 +423,12 @@ def _compute_record(rec: Dict[str, float], fills: List[Dict[str, Any]]) -> Dict[
         }
     except (ArithmeticError, TypeError, ValueError, OverflowError, OSError):
         return None
-    for field in ("entry_px", "exit_px", "notional_usd", "realized_pnl_pct",
-                  "realized_pnl_usd", "spot_pct"):
+    for field in ("entry_px", "exit_px", "size_coin", "notional_usd",
+                  "realized_pnl_pct", "realized_pnl_usd", "spot_pct"):
         value = _finite_float(record.get(field))
         if value is None:
             return None
-        if field in ("entry_px", "exit_px", "notional_usd") and value <= 0:
+        if field in ("entry_px", "exit_px", "size_coin", "notional_usd") and value <= 0:
             return None
     if record["hold_minutes"] is not None and _finite_float(record["hold_minutes"]) is None:
         return None
@@ -411,6 +456,11 @@ def _book_close(outcome, computed: Dict[str, Any], n_fills: int) -> bool:
             fee_usd=computed.get("fee_usd"),
             exit_reason=exit_reason,
             exit_type="exchange_close",
+            size_coin=computed.get("size_coin"),
+            # A single fill has a stable fill identity.  Split fills use the
+            # final fill timestamp plus aggregate size as the retry identity.
+            fill_ts_ms=(computed.get("exit_ts_ms") if n_fills == 1 else None),
+            exit_ts_ms=computed.get("exit_ts_ms"),
         )
     except Exception as e:
         logger.warning(f"[stale-settle] ledger record_close failed for "
@@ -439,6 +489,17 @@ def _book_close(outcome, computed: Dict[str, Any], n_fills: int) -> bool:
         logger.warning(f"[stale-settle] outcome-store record failed for "
                        f"{computed['coin']}: {e}")
     return True
+
+
+def _acknowledge_reconciliation(rec: Dict[str, Any]) -> bool:
+    """Acknowledge journaled evidence after a durable close is present."""
+    try:
+        from hermes_trader.agents import dsl_exit
+        return dsl_exit.acknowledge_reconciliation(rec)
+    except Exception as e:
+        logger.warning(f"[stale-settle] reconciliation acknowledgement failed "
+                       f"for {rec.get('coin', 'unknown')}: {e}")
+        return False
 
 
 def _arm_loss_cooldown(memory, read_agent_config, coin: str,
@@ -597,6 +658,7 @@ def settle_stale_closes(stale_recs: List[Dict[str, Any]], *,
                         f"[stale-settle] {coin}_{side} closing fill already "
                         f"booked by the executor close path — skipping "
                         f"(B.36 double-book guard)")
+                    _acknowledge_reconciliation(rec)
                     continue
             except Exception as _dg_e:  # guard must never break settlement
                 logger.warning(f"[stale-settle] dedupe guard failed for "
@@ -620,6 +682,10 @@ def settle_stale_closes(stale_recs: List[Dict[str, Any]], *,
                 logger.warning(f"[stale-settle] {coin}_{side} CLOSE was not "
                                "durably booked; skipping outcome/cooldown updates")
                 continue
+            if not _acknowledge_reconciliation(rec):
+                logger.warning(
+                    f"[stale-settle] {coin}_{side} CLOSE is durable but its "
+                    "retry journal could not be acknowledged")
             logger.warning(
                 f"[stale-settle] booked CLOSE for stale-dropped {coin}_{side}: "
                 f"exit {computed['exit_px']} @ {computed['exit_iso']} "
@@ -664,10 +730,12 @@ def settle_stale_closes(stale_recs: List[Dict[str, Any]], *,
 # worst case we under-report exactly like before the fix, never double-book:
 # SCALE_OUT is not a CLOSE, so no reconciler can match it against an OPEN).
 
-SCALE_OUT_SIZE_TOL = 0.05
-# Absolute floor on the size-match window: coin sizes carry float noise
-# (0.12 - 0.06 = 0.060000000000000005) far above pure-epsilon comparisons.
-SCALE_OUT_SIZE_EPS = 1e-6
+# Only float-rounding noise is acceptable.  The old 5% window accepted a
+# genuinely partial fill as a complete scale-out, and the old 1e-6 absolute
+# floor accepted micro-partial fills.  Keep a tiny floor for subnormal float
+# arithmetic while reconciling the original decimal lexemes as well.
+SCALE_OUT_SIZE_TOL = 1e-9
+SCALE_OUT_SIZE_EPS = 1e-12
 
 
 def _compute_scale_out(rec: Dict[str, Any], fills: List[Dict[str, Any]],
@@ -956,7 +1024,7 @@ def _scale_out_tracker_parts(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     entry_time = dsl_exit._position_finite_float_or_zero(rec.get("entry_time", 0))
     if (old_size is None or new_size is None or delta is None
             or old_size <= new_size or delta <= 0
-            or abs((old_size - new_size) - delta) > max(1e-6, delta * 1e-9)
+            or abs((old_size - new_size) - delta) > max(1e-12, delta * 1e-9)
             or entry_px is None or entry_px <= 0 or leverage is None
             or entry_time is None or entry_time < 0):
         return None
@@ -1091,6 +1159,11 @@ def settle_scale_outs(scale_recs: List[Dict[str, Any]], *,
                     logger.warning("[scale-out] malformed userFills response; no fallback")
                     fills_valid = False
         if not fills_valid:
+            # Rehydrate may already have adopted the new size.  A malformed
+            # response is not settlement evidence; restore every affected
+            # tracker so the next reconciliation can regenerate and retry it.
+            for rec in scale_recs:
+                _restore_scale_out_tracker(rec)
             return []
         settled: List[Dict[str, Any]] = []
         for rec in scale_recs:
@@ -1148,6 +1221,10 @@ def settle_scale_outs(scale_recs: List[Dict[str, Any]], *,
             # row already existed, this also prevents a retry loop after a
             # process restart; if the append failed, the old size was restored.
             _adopt_scale_out_tracker(rec)
+            if not _acknowledge_reconciliation(rec):
+                logger.warning(
+                    f"[scale-out] {computed['coin']}_{computed['side']} is durable "
+                    "but its retry journal could not be acknowledged")
             if already_booked:
                 # Preserve the legacy API: only newly appended rows are
                 # returned, while an existing durable row still lets the

@@ -17,6 +17,8 @@ ledger.py import time, so it must be set here, before collection.
 import os
 import tempfile
 
+import pytest
+
 _tmp = tempfile.mkdtemp(prefix="hermes-test-state-")
 # Force (not setdefault): even if the dev shell exports these, tests must use
 # disposable paths.
@@ -59,3 +61,18 @@ os.environ.pop("LLM_DUEL_MODEL", None)
 # would fire a real /v1/systemone call.
 os.environ.pop("LLM_DV_BASE_URL", None)
 os.environ.pop("LLM_DV_API_KEY", None)
+
+
+@pytest.fixture(autouse=True)
+def _reset_pending_reconciliation_journal():
+    """Keep the durable reconciliation journal isolated between test cases."""
+    from hermes_trader.agents import dsl_exit
+
+    def reset():
+        with dsl_exit._registry_lock:
+            dsl_exit._pending_reconciliations.clear()
+            dsl_exit._pending_state_invalid = False
+
+    reset()
+    yield
+    reset()

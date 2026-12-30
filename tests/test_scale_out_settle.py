@@ -383,3 +383,62 @@ def test_scale_out_empty_leverage_uses_legacy_default(ledger_file):
     assert settled[0]["leverage"] == 1
     assert len(_read(ledger_file)) == 1
     assert _read(ledger_file)[0]["leverage"] == 1
+
+
+def test_failed_scale_out_append_replays_persisted_evidence(monkeypatch, tmp_path,
+                                                              ledger_file):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("TAO", "long", 278.35, leverage=5)
+    tracker.size = 0.12
+    dsl_exit._save_state()
+    position = [{"position": {"coin": "TAO", "szi": "0.06",
+                              "entryPx": "278.35", "leverage": {"value": 5}}}]
+    records = dsl_exit.rehydrate_from_exchange(position)
+    scales = [rec for rec in records if rec.get("kind") == "scale_out"]
+    assert len(scales) == 1
+    tracker = dsl_exit._active_positions["TAO_long"]
+    assert tracker.size == pytest.approx(0.06)
+    assert dsl_exit._pending_reconciliations
+
+    real_record_scale_out = ledger.record_scale_out
+    monkeypatch.setattr(ledger, "record_scale_out", lambda **kwargs: False)
+    assert settle_scale_outs(scales, fetch_fills=lambda: [_fill()]) == []
+    assert tracker.size == pytest.approx(0.12)
+    assert not _read(ledger_file)
+    assert dsl_exit._pending_reconciliations
+
+    monkeypatch.setattr(ledger, "record_scale_out", real_record_scale_out)
+    dsl_exit._loaded_from_disk = False
+    replayed = dsl_exit.rehydrate_from_exchange(position)
+    replayed_scales = [rec for rec in replayed if rec.get("kind") == "scale_out"]
+    assert len(replayed_scales) == 1
+    settled = settle_scale_outs(replayed_scales, fetch_fills=lambda: [_fill()])
+    assert len(settled) == 1
+    rows = _read(ledger_file)
+    assert len(rows) == 1 and rows[0]["event"] == "SCALE_OUT"
+    assert rows[0]["size_coin"] == pytest.approx(0.06)
+    assert dsl_exit._active_positions["TAO_long"].size == pytest.approx(0.06)
+    assert not dsl_exit._pending_reconciliations
+
+
+def test_scale_out_journal_write_failure_preserves_old_size(monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("TAO", "long", 278.35, leverage=5)
+    tracker.size = 0.12
+    dsl_exit._save_state()
+    monkeypatch.setattr(dsl_exit, "_save_state", lambda: False)
+
+    records = dsl_exit.rehydrate_from_exchange(
+        [{"position": {"coin": "TAO", "szi": "0.06",
+                       "entryPx": "278.35", "leverage": {"value": 5}}}])
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"].size == pytest.approx(0.12)
+    assert not dsl_exit._pending_reconciliations

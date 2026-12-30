@@ -994,6 +994,11 @@ _check_lock = threading.Lock()
 _registry_lock = threading.RLock()
 
 _active_positions: Dict[str, DSLTracker] = {}
+# Reconciliation evidence is journaled separately from the live tracker registry.
+# A failed ledger append or a process restart must not erase the old-size/entry
+# context needed to retry the same CLOSE or SCALE_OUT event.
+_pending_reconciliations: Dict[str, Dict[str, Any]] = {}
+_pending_state_invalid = False
 _loaded_from_disk = False
 
 
@@ -1016,12 +1021,57 @@ def _tracker_to_dict(t: DSLTracker) -> Dict[str, Any]:
     }
 
 
+def _validate_tracker_policy(policy: ExitPolicy) -> None:
+    """Reject malformed persisted policy values before they reach stop math."""
+    numeric_fields = (
+        "max_loss_pct", "max_loss_roe_pct", "protect_pct", "retrace_threshold",
+        "hard_timeout_minutes", "breakeven_trigger_pct", "breakeven_lock_pct",
+        "atr_stop_mult", "atr_stop_floor_pct", "atr_stop_ceiling_pct",
+        "stale_flat_timeout_minutes", "noise_band_atr_mult", "floor_exit_grace_sec",
+    )
+    for name in numeric_fields:
+        if _position_finite_float(getattr(policy, name)) is None:
+            raise ValueError(f"tracker policy {name} must be finite numeric")
+    for name in ("atr_stop_enabled", "noise_band_enabled"):
+        if not isinstance(getattr(policy, name), bool):
+            raise ValueError(f"tracker policy {name} must be boolean")
+    for name in ("stale_flat_min_positions", "consecutive_breaches_required"):
+        raw = getattr(policy, name)
+        number = _position_finite_float(raw)
+        if number is None or number < 0 or not number.is_integer():
+            raise ValueError(f"tracker policy {name} must be a nonnegative integer")
+    if not isinstance(policy.phase2_tiers, list):
+        raise ValueError("tracker policy phase2_tiers must be a list")
+    for tier in policy.phase2_tiers:
+        if not isinstance(tier, RetraceTier):
+            raise ValueError("tracker policy tier must be an object")
+        if (_position_finite_float(tier.pct_above_entry) is None
+                or _position_finite_float(tier.retrace_threshold) is None):
+            raise ValueError("tracker policy tier numerics must be finite")
+    if not isinstance(policy.stale_flat_deep_release, dict):
+        raise ValueError("tracker policy stale_flat_deep_release must be an object")
+    deep = policy.stale_flat_deep_release
+    if deep:
+        if "enabled" in deep and not isinstance(deep["enabled"], bool):
+            raise ValueError("tracker deep-release enabled must be boolean")
+        if "depth_pct" in deep and _position_finite_float(deep["depth_pct"]) is None:
+            raise ValueError("tracker deep-release depth_pct must be finite numeric")
+
+
 def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
     if not isinstance(d, dict):
         raise ValueError("tracker state row must be an object")
-    pol_raw = d.get("policy") or {}
+    coin = d.get("coin")
+    side = d.get("side")
+    if not isinstance(coin, str) or not coin or side not in ("long", "short"):
+        raise ValueError("tracker coin/side must be a nonempty coin and long/short")
+    if "policy" not in d:
+        pol_raw: Dict[str, Any] = {}
+    else:
+        pol_raw = d["policy"]
     if not isinstance(pol_raw, dict):
         raise ValueError("tracker policy must be an object")
+    pol_raw = dict(pol_raw)
     # Cull migration (chore/cull-trailing-tp): state files written by older
     # versions carry the trailing-TP fields; drop them so ExitPolicy(...)
     # doesn't choke on the removed kwargs and open positions still rehydrate.
@@ -1061,13 +1111,14 @@ def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
         entry_time = _position_finite_float(raw_entry_time)
         if entry_time is None or entry_time < 0:
             raise ValueError("tracker entry_time must be nonnegative and finite")
-    leverage = _position_leverage(d.get("leverage", 1), 1)
+    leverage = _position_leverage(d.get("leverage", 1), 1, legacy_zero=True)
     if leverage is None:
-        raise ValueError("tracker leverage must be a positive integer")
+        raise ValueError("tracker leverage must be a positive integer or legacy default")
+    _validate_tracker_policy(policy)
     entry_atr_pct = _position_finite_float_or_zero(d.get("entry_atr_pct", 0.0))
     if entry_atr_pct is None or entry_atr_pct < 0:
         raise ValueError("tracker entry_atr_pct must be nonnegative and finite")
-    t = DSLTracker(d["coin"], d["side"], entry_px, entry_time, policy,
+    t = DSLTracker(coin, side, entry_px, entry_time, policy,
                    leverage=leverage, entry_atr_pct=entry_atr_pct)
     peak_px = _position_finite_float(d.get("peak_px", entry_px))
     if peak_px is None or peak_px <= 0:
@@ -1083,11 +1134,18 @@ def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
     # Legacy state files predate size tracking — 0.0 means "adopt silently on
     # the next rehydrate" (see DSLTracker.size).  Do not coerce booleans,
     # non-finite values, or nonzero underflow into a usable tracker size.
+    if "size" in d and (d["size"] is None
+                        or (isinstance(d["size"], str) and d["size"] == "")):
+        raise ValueError("present tracker size must be numeric, not null/empty")
     size = _position_finite_float_or_zero(d.get("size", 0.0))
     if size is None or size < 0:
         raise ValueError("tracker size must be nonnegative and finite")
     t.size = size
-    t.consecutive_breaches = int(d.get("consecutive_breaches", 0))
+    raw_breaches = d.get("consecutive_breaches", 0)
+    breaches = _position_finite_float(raw_breaches)
+    if breaches is None or breaches < 0 or not breaches.is_integer():
+        raise ValueError("tracker consecutive_breaches must be a nonnegative integer")
+    t.consecutive_breaches = int(breaches)
     lf = d.get("last_floor")
     if lf is not None:
         last_floor = _position_finite_float(lf)
@@ -1096,26 +1154,46 @@ def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
         t._last_floor = last_floor
     else:
         t._last_floor = None
-    t._early_cut_shadow_logged = bool(d.get("early_cut_shadow_logged", False))
-    t._paired_stop_shadow_logged = bool(d.get("paired_stop_shadow_logged", False))
+    raw_early = d.get("early_cut_shadow_logged", False)
+    raw_paired = d.get("paired_stop_shadow_logged", False)
+    if not isinstance(raw_early, bool) or not isinstance(raw_paired, bool):
+        raise ValueError("tracker shadow/paired flags must be boolean")
+    t._early_cut_shadow_logged = raw_early
+    t._paired_stop_shadow_logged = raw_paired
     return t
 
 
-def _save_state() -> None:
-    """Atomically write the tracker registry to disk. Best-effort — never raises."""
+def _save_state() -> bool:
+    """Atomically persist trackers and pending settlement evidence.
+
+    The return value is new: callers that need a durable retry journal can
+    refuse to mutate the live registry when the journal write fails.  Existing
+    best-effort callers may ignore it.  The file is fsynced before replacement
+    so a crash cannot turn a queued reconciliation into a missing event.
+    """
     try:
+        if _pending_state_invalid:
+            logger.warning("[dsl] refusing to persist state with an invalid pending journal")
+            return False
         with _registry_lock:
             payload = {
                 "version": _STATE_VERSION,
                 "saved_at": int(time.time() * 1000),
                 "positions": [_tracker_to_dict(t) for t in _active_positions.values()],
+                "pending_reconciliations": [
+                    dict(rec) for rec in _pending_reconciliations.values()
+                ],
             }
-        tmp = DSL_STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(payload, f)
-        os.replace(tmp, DSL_STATE_FILE)
-    except OSError as e:
+            tmp = f"{DSL_STATE_FILE}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, DSL_STATE_FILE)
+        return True
+    except Exception as e:
         logger.warning(f"[dsl] failed to persist state: {e}")
+        return False
 
 
 def load_state(force: bool = False) -> None:
@@ -1126,13 +1204,13 @@ def load_state(force: bool = False) -> None:
     pick up the latest disk state on every request — the trading loop is in a
     different process and writes through the same file.
     """
-    global _loaded_from_disk
+    global _loaded_from_disk, _pending_state_invalid
     if _loaded_from_disk and not force:
         return
     _loaded_from_disk = True
     with _registry_lock:
         try:
-            with open(DSL_STATE_FILE) as f:
+            with open(DSL_STATE_FILE, encoding="utf-8") as f:
                 payload = json.load(f)
         except FileNotFoundError:
             return
@@ -1148,12 +1226,26 @@ def load_state(force: bool = False) -> None:
             return
         if force:
             _active_positions.clear()
+            _pending_reconciliations.clear()
+            _pending_state_invalid = False
         for d in positions:
             try:
                 t = _tracker_from_dict(d)
                 _active_positions[f"{t.coin}_{t.side}"] = t
             except (KeyError, ValueError, TypeError) as e:
                 logger.warning(f"[dsl] skipping malformed tracker entry: {e}")
+        raw_pending = payload.get("pending_reconciliations", [])
+        if not isinstance(raw_pending, list):
+            _pending_state_invalid = True
+            logger.warning("[dsl] pending reconciliation journal is not a list; preserving state")
+            return
+        for rec in raw_pending:
+            key = _reconciliation_key(rec)
+            if key is None:
+                _pending_state_invalid = True
+                logger.warning("[dsl] malformed pending reconciliation; preserving state")
+                continue
+            _pending_reconciliations[key] = dict(rec)
         if not force:
             logger.info(f"[dsl] rehydrated {len(_active_positions)} tracker(s) from disk")
 
@@ -1289,18 +1381,202 @@ def _position_finite_float_or_zero(value: Any) -> Optional[float]:
     return _position_finite_float(value)
 
 
-def _position_leverage(value: Any, default_leverage: Any) -> Optional[int]:
-    """Parse exchange leverage, distinguishing a missing value from zero."""
+def _position_leverage(value: Any, default_leverage: Any, *,
+                       legacy_zero: bool = False) -> Optional[int]:
+    """Parse leverage without boolean/float truncation.
+
+    Persisted legacy trackers may use missing, empty, or zero leverage as the
+    old default of one.  That compatibility is opt-in: direct exchange and
+    settlement records still reject zero rather than laundering it into a
+    different position basis.
+    """
+    if isinstance(value, bool):
+        return None
     if isinstance(value, dict):
-        raw = value.get("value")
+        if "value" not in value:
+            raw = None
+        else:
+            raw = value.get("value")
     else:
         raw = value
+    if isinstance(raw, bool):
+        return None
     if raw is None or raw == "":
         raw = default_leverage
+    elif legacy_zero:
+        legacy_number = _position_finite_float(raw)
+        if legacy_number == 0:
+            raw = default_leverage
     number = _position_finite_float(raw)
     if number is None or number <= 0 or not number.is_integer():
         return None
     return int(number)
+
+
+def _reconciliation_key(rec: Any) -> Optional[str]:
+    """Return a stable identity for a persisted reconciliation record.
+
+    Only validated scalar fields participate in the key.  Normalizing numeric
+    values before serialization makes the same event stable across a JSON
+    save/load round trip, while booleans, non-finite values, and malformed
+    containers cannot become apparently valid journal entries.
+    """
+    if not isinstance(rec, dict):
+        return None
+    kind = rec.get("kind", "stale_close")
+    coin, side = rec.get("coin"), rec.get("side")
+    if kind not in {"stale_close", "scale_out"}:
+        return None
+    if not isinstance(coin, str) or not coin or side not in {"long", "short"}:
+        return None
+    entry_px = _position_finite_float(rec.get("entry_px"))
+    entry_time = _position_finite_float_or_zero(rec.get("entry_time", 0.0))
+    leverage = _position_leverage(rec.get("leverage", 1), 1)
+    if (entry_px is None or entry_px <= 0 or entry_time is None
+            or entry_time < 0 or leverage is None):
+        return None
+    identity: Dict[str, Any] = {
+        "kind": kind, "coin": coin, "side": side,
+        "entry_px": entry_px, "entry_time": entry_time,
+        "leverage": leverage,
+    }
+    if kind == "stale_close":
+        size = _position_finite_float_or_zero(rec.get("size", 0.0))
+        if size is None or size < 0:
+            return None
+        identity["size"] = size
+    else:
+        old_size = _position_finite_float(rec.get("old_size"))
+        new_size = _position_finite_float(rec.get("new_size"))
+        delta = _position_finite_float(rec.get("size_delta"))
+        if (old_size is None or new_size is None or delta is None
+                or old_size <= new_size or new_size <= 0 or delta <= 0):
+            return None
+        shrink = old_size - new_size
+        if (not math.isfinite(shrink)
+                or not math.isclose(shrink, delta, rel_tol=1e-9, abs_tol=1e-12)):
+            return None
+        identity.update({"old_size": old_size, "new_size": new_size,
+                         "size_delta": delta})
+    try:
+        return json.dumps(identity, sort_keys=True, separators=(",", ":"),
+                          allow_nan=False)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _queue_reconciliation(rec: Dict[str, Any]) -> bool:
+    """Durably journal evidence before removing/adopting its live tracker."""
+    key = _reconciliation_key(rec)
+    if key is None:
+        return False
+    with _registry_lock:
+        if key in _pending_reconciliations:
+            return True
+        _pending_reconciliations[key] = dict(rec)
+        if not _save_state():
+            # Keep the live tracker as the retry evidence when the journal
+            # could not be written.
+            del _pending_reconciliations[key]
+            return False
+        return True
+
+
+def _same_stale_tracker(tracker: DSLTracker, rec: Dict[str, Any]) -> bool:
+    """Whether a still-registered tracker is the journaled stale position."""
+    return (
+        tracker.coin == rec.get("coin") and tracker.side == rec.get("side")
+        and _position_finite_float(tracker.entry_px)
+            == _position_finite_float(rec.get("entry_px"))
+        and _position_finite_float_or_zero(tracker.entry_time)
+            == _position_finite_float_or_zero(rec.get("entry_time", 0.0))
+    )
+
+
+def acknowledge_reconciliation(rec: Dict[str, Any]) -> bool:
+    """Remove journaled evidence after its durable ledger outcome exists.
+
+    A stale tracker is removed only if it still matches the journaled entry;
+    a newer/reopened position is never deleted accidentally.  If the state
+    write fails, both the journal and any removed tracker are restored in
+    memory so the next reconciliation can retry.
+    """
+    key = _reconciliation_key(rec)
+    if key is None:
+        return False
+    with _registry_lock:
+        previous = _pending_reconciliations.get(key)
+        if previous is None:
+            return True
+        tracker_key = f"{rec['coin']}_{rec['side']}"
+        removed_tracker: Optional[DSLTracker] = None
+        if rec.get("kind", "stale_close") == "stale_close":
+            tracker = _active_positions.get(tracker_key)
+            if tracker is not None and _same_stale_tracker(tracker, previous):
+                removed_tracker = tracker
+                del _active_positions[tracker_key]
+        del _pending_reconciliations[key]
+        if not _save_state():
+            _pending_reconciliations[key] = previous
+            if removed_tracker is not None:
+                _active_positions[tracker_key] = removed_tracker
+            return False
+        return True
+
+
+def _validated_exchange_position_rows(asset_positions: Any,
+                                      default_leverage: Any) -> Optional[List[Dict[str, Any]]]:
+    """Validate a complete exchange response before any registry mutation.
+
+    A malformed row invalidates the whole response.  Valid siblings must not
+    resize or close trackers from an otherwise ambiguous response.
+    """
+    if not isinstance(asset_positions, (list, tuple)):
+        return None
+    validated: List[Dict[str, Any]] = []
+    seen: set = set()
+    for wrapper in asset_positions:
+        if not isinstance(wrapper, dict):
+            return None
+        pos = wrapper.get("position")
+        if not isinstance(pos, dict):
+            return None
+        coin = pos.get("coin")
+        if not isinstance(coin, str) or not coin:
+            return None
+        if "szi" not in pos:
+            return None
+        size = _position_finite_float(pos.get("szi"))
+        # Exchange szi is signed (negative means short); size evidence uses its
+        # magnitude, but the sign itself must remain finite and well-formed.
+        if size is None:
+            return None
+        raw_entry = pos.get("entryPx", pos.get("entry_px"))
+        if size == 0:
+            entry = _position_finite_float_or_zero(raw_entry)
+        else:
+            entry = _position_finite_float(raw_entry)
+        if entry is None or (size != 0 and entry <= 0) or entry < 0:
+            return None
+        raw_lev = pos.get("leverage", default_leverage)
+        if isinstance(raw_lev, dict) and "value" not in raw_lev:
+            return None
+        lev = _position_leverage(raw_lev, default_leverage)
+        if lev is None:
+            zero_lev = _position_finite_float(raw_lev)
+            default_num = _position_finite_float(default_leverage)
+            if (size == 0 and zero_lev == 0 and not isinstance(raw_lev, bool)
+                    and default_num is not None and default_num > 0
+                    and default_num.is_integer()):
+                lev = int(default_num)
+            else:
+                return None
+        if coin in seen:
+            return None
+        seen.add(coin)
+        validated.append({"coin": coin, "szi": size, "entry_px": entry,
+                          "leverage": lev, "raw": pos})
+    return validated
 
 
 def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
@@ -1335,6 +1611,9 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
     # this span, so holding the lock cannot starve the daemon for long.
     # Hierarchy: registry → check (never the reverse), so no deadlock.
     with _registry_lock:
+        if _pending_state_invalid:
+            logger.warning("[dsl] invalid pending reconciliation journal; preserving all trackers")
+            return []
         live_keys = set()
         # A malformed row for a coin is not evidence that its old tracker
         # disappeared.  Remember only those coins; a valid zero-size row is
@@ -1352,6 +1631,9 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
         except Exception as e:
             logger.warning(f"[dsl] malformed exchange position iterable; preserving trackers: {e}")
             return []
+        if _validated_exchange_position_rows(rows, default_leverage) is None:
+            logger.warning("[dsl] malformed exchange position response; rejecting whole response")
+            return []
         # Validate the whole response before mutating the registry.  A valid
         # prefix must not be reconciled while a later malformed row is ignored:
         # that would be a partial, fail-open account-state read.
@@ -1362,6 +1644,21 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                for p in rows):
             logger.warning("[dsl] malformed exchange position row; preserving trackers")
             return []
+
+        # Replay durable evidence left by a failed append or a restart.  New
+        # records are appended below only after their journal write succeeds.
+        pending_records = [dict(rec) for rec in _pending_reconciliations.values()]
+        _stale_close_records.extend(pending_records)
+        _pending_record_keys = {
+            key for key in _pending_reconciliations
+        }
+
+        def _append_reconciliation_record(rec: Dict[str, Any]) -> None:
+            key = _reconciliation_key(rec)
+            if key is not None and key not in _pending_record_keys:
+                _stale_close_records.append(rec)
+                _pending_record_keys.add(key)
+
         for p in rows:
             if not isinstance(p, dict):
                 preserve_all = True
@@ -1506,7 +1803,7 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                     # without this the SCALE_OUT never reaches the ledger and
                     # the final CLOSE books only the remainder —
                     # TAO 2026-09-21: +$0.44 booked, ~+$0.54 invisible).
-                    _stale_close_records.append({
+                    scale_rec = {
                         "kind": "scale_out",
                         "coin": t.coin, "side": t.side,
                         "entry_px": t.entry_px,
@@ -1514,7 +1811,16 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                         "old_size": tracker_size, "new_size": live_sz,
                         "leverage": int(lev),
                         "entry_time": t.entry_time,
-                    })
+                    }
+                    # Persist the old-size evidence before adopting the new
+                    # size.  If this write fails, retain the old size so the
+                    # next cycle can regenerate the same scale-out record.
+                    if not _queue_reconciliation(scale_rec):
+                        logger.warning(
+                            f"[dsl] {key} could not journal scale-out evidence; "
+                            "preserving tracker size")
+                        continue
+                    _append_reconciliation_record(scale_rec)
                     logger.info(
                         f"[dsl] {key} size shrink {abs(t.size):g} -> {live_sz:g} "
                         f"(partial close / TP scale-out) — booking candidate")
@@ -1568,13 +1874,20 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                     or stale_entry_time is None or stale_entry_time < 0):
                 logger.warning(f"[dsl] {k} has invalid stale-tracker numerics; preserving it")
                 continue
-            _stale_close_records.append({
+            stale_rec = {
                 "kind": "stale_close",
                 "coin": _t.coin, "side": _t.side,
                 "entry_px": stale_entry, "size": stale_size,
                 "leverage": int(stale_lev),
                 "entry_time": stale_entry_time,
-            })
+            }
+            # Journal the dropped tracker's entry context before deleting it.
+            # A failed journal write keeps the active tracker as retry evidence.
+            if not _queue_reconciliation(stale_rec):
+                logger.warning(
+                    f"[dsl] {k} could not journal stale-close evidence; preserving tracker")
+                continue
+            _append_reconciliation_record(stale_rec)
             del _active_positions[k]
             logger.info(f"[dsl] Dropped stale tracker {k} (no live exchange position)")
         skipped = [k for k in _active_positions

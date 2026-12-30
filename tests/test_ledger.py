@@ -253,3 +253,43 @@ def test_join_demonstrable_end_to_end(ledger_file):
                 "primary_verdict": "LONG", "duelist_verdict": "SHORT"}
     (open_row,) = _read(ledger_file)
     assert open_row["perception_id"] == duel_row["perception_id"]
+
+
+def _retry_close_args():
+    return {
+        "coin": "RETRY", "side": "long", "entry_px": 100.0,
+        "exit_px": 101.0, "notional_usd": 500.0,
+        "realized_pnl_pct": 1.0, "realized_pnl_usd": 5.0,
+        "spot_pct": 1.0, "hold_minutes": 10.0, "leverage": 2,
+        "size_coin": 5.0, "fill_ts_ms": 1700000000000,
+        "exit_ts_ms": 1700000000001,
+    }
+
+
+def test_close_retry_with_same_fill_identity_dedupes(ledger_file):
+    args = _retry_close_args()
+    assert ledger.record_close(**args) is True
+    assert ledger.record_close(**args) is True
+    rows = _read(ledger_file)
+    assert len(rows) == 1
+    assert rows[0]["size_coin"] == 5.0
+    assert rows[0]["fill_ts_ms"] == 1700000000000
+
+
+def test_conflicting_close_identity_is_not_a_successful_retry(ledger_file):
+    args = _retry_close_args()
+    assert ledger.record_close(**args) is True
+    conflicting = dict(args, realized_pnl_usd=999.0)
+    assert ledger.record_close(**conflicting) is False
+    assert len(_read(ledger_file)) == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("size_coin", True), ("size_coin", -1),
+    ("fill_ts_ms", 1.5), ("exit_ts_ms", "junk"),
+])
+def test_close_rejects_malformed_retry_identity_fields(ledger_file, field, value):
+    args = _retry_close_args()
+    args[field] = value
+    assert ledger.record_close(**args) is False
+    assert not ledger_file.exists() or _read(ledger_file) == []

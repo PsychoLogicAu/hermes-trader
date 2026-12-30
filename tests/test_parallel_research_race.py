@@ -138,7 +138,7 @@ def _install_mocks():
     ex.cancel_open_orders_for_coin = lambda coin: None
     # Ledger — must not append test rows to the live trades.jsonl
     ex.record_open = lambda **kw: None
-    ex.record_close = lambda **kw: None
+    ex.record_close = lambda **kw: True
     # Regime — neutral, no funding crowd
     _mr.detect_regime = lambda coin, **kw: "neutral"
     ex._attach_chronos_to_result = (

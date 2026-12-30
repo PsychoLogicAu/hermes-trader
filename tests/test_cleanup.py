@@ -199,12 +199,45 @@ def test_parse_order_result_extracts_avg_px_and_total_sz():
     assert out["ok"] is True and out["order_id"] == "99"
     assert out["avg_px"] == 0.5435 and out["total_sz"] == 100.0
 
-    # Garbage avgPx should be tolerated, not raise — order still parses ok.
+    # Contract change (producer-shape fail-open review): malformed filled
+    # numerics now fail closed instead of being tolerated as a successful order.
     garbage = {"status": "ok", "response": {"data": {"statuses": [
         {"filled": {"oid": 1, "avgPx": "nope"}}
     ]}}}
     g = _parse_order_result(garbage)
-    assert g["ok"] is True and "avg_px" not in g
+    assert g["ok"] is False and "avg_px" not in g
+
+
+@pytest.mark.parametrize("name,raw", [
+    ("empty_error", {"status": "ok", "response": {"data": {"statuses": [{"error": ""}]}}}),
+    ("empty_statuses", {"status": "ok", "response": {"data": {"statuses": []}}}),
+    ("null_id", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": None}}
+    ]}}}),
+    ("underflow_fill", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 1, "avgPx": "1e-4000"}}
+    ]}}}),
+    ("contradictory_statuses", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 1}}, {"error": "bad"}
+    ]}}}),
+])
+def test_parse_order_result_rejects_raw_malformed_shapes(name, raw):
+    from hermes_trader.client.exchange import _parse_order_result
+    assert _parse_order_result(raw)["ok"] is False, name
+
+
+def test_parse_order_result_preserves_valid_controls():
+    from hermes_trader.client.exchange import _parse_order_result
+    filled = {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": "opaque-id"}}
+    ]}}}
+    assert _parse_order_result(filled) == {"ok": True, "order_id": "opaque-id"}
+    resting = {"status": "ok", "response": {"data": {"statuses": [
+        {"resting": {"oid": 7}}
+    ]}}}
+    assert _parse_order_result(resting, accept_resting=True) == {
+        "ok": True, "order_id": "7"}
+    assert _parse_order_result(resting)["ok"] is False
 
 
 # ── research verdict parsing (camelCase fallback kept intentionally) ─────
@@ -484,7 +517,8 @@ def test_dsl_close_helper_deregisters(monkeypatch, tmp_path):
     from hermes_trader.agents import dsl_exit, executor
     from hermes_trader import stale_close_settle
     dsl_exit, _ = _isolate_dsl_state(monkeypatch, tmp_path)
-    dsl_exit.register_position("ETH", "long", 100.0)
+    tracker = dsl_exit.register_position("ETH", "long", 100.0)
+    tracker.size = 0.5  # known pre-close size; no scale-out is inferred
 
     monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
     # Pre-close snapshot shows the open position; the no-fill verification
@@ -516,7 +550,8 @@ def test_close_noop_keeps_tracker_when_position_still_open(monkeypatch, tmp_path
     exchange never held.)"""
     from hermes_trader.agents import dsl_exit, executor
     dsl_exit, _ = _isolate_dsl_state(monkeypatch, tmp_path)
-    dsl_exit.register_position("ETH", "long", 100.0)
+    tracker = dsl_exit.register_position("ETH", "long", 100.0)
+    tracker.size = 0.5  # known pre-close size; no scale-out is inferred
 
     monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
     # Both the pre-read and the no-fill verification re-read show it still open.
@@ -529,7 +564,7 @@ def test_close_noop_keeps_tracker_when_position_still_open(monkeypatch, tmp_path
     monkeypatch.setattr(executor, "place_hl_order",
                         lambda is_buy, size, mid_price, coin, **kw: {"ok": True})
     ledger_rows = []
-    monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw))
+    monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw) or True)
     cancelled = []
     monkeypatch.setattr(executor, "cancel_open_orders_for_coin",
                         lambda c: cancelled.append(c) or 0)
@@ -549,7 +584,8 @@ def test_close_partial_fill_books_slice_keeps_tracker(monkeypatch, tmp_path):
     never full-position PnL on a partial close."""
     from hermes_trader.agents import dsl_exit, executor
     dsl_exit, _ = _isolate_dsl_state(monkeypatch, tmp_path)
-    dsl_exit.register_position("ARB", "short", 0.11684, leverage=10)
+    tracker = dsl_exit.register_position("ARB", "short", 0.11684, leverage=10)
+    tracker.size = 1000.0  # known pre-close size; no scale-out is inferred
 
     monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
     monkeypatch.setattr(executor, "fetch_account_state", lambda u, **kw: {
@@ -566,7 +602,7 @@ def test_close_partial_fill_books_slice_keeps_tracker(monkeypatch, tmp_path):
     monkeypatch.setattr(executor.memory, "record_close", lambda c: recorded.append(c))
     monkeypatch.setattr(executor.memory, "pop_entry_context", lambda coin, side: {})
     ledger_rows = []
-    monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw))
+    monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw) or True)
     monkeypatch.setattr(executor, "cancel_open_orders_for_coin", lambda c: 0)
 
     res = executor.close_position_market("ARB")
@@ -588,7 +624,8 @@ def test_close_position_market_computes_realized_pnl_from_fill(monkeypatch, tmp_
     # Long ARB 10x, entry 0.11684; close fills at 0.10522 → +9.945% spot,
     # +99.45% gross, − (2 × 0.025 × 10 = 0.5%) fees = +98.95% net realized.
     # We register as SHORT here since the screenshot showed ARB SHORT 10x.
-    dsl_exit.register_position("ARB", "short", 0.11684, leverage=10)
+    tracker = dsl_exit.register_position("ARB", "short", 0.11684, leverage=10)
+    tracker.size = 1000.0  # known pre-close size; no scale-out is inferred
 
     monkeypatch.setattr(executor, "resolve_user_address", lambda: "0xUSER")
     monkeypatch.setattr(executor, "fetch_account_state", lambda u, **kw: {

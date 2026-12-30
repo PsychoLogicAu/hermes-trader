@@ -17,6 +17,8 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Tuple
 
 # Hyperliquid rejects any order below $10 notional. Target a small buffer above
@@ -472,35 +474,226 @@ def _round_price_for_hl(price: float, sz_decimals: int, is_perp: bool = True,
     return f"{rounded:.0f}"
 
 
+_ORDER_NUMBER_RE = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
+_ORDER_MISSING = object()
+
+
+def _order_number_details(raw: Any) -> Optional[Tuple[float, Decimal]]:
+    """Return a finite float and its exact decimal value, or None if invalid.
+
+    Decimal is used before float conversion so a nonzero value that underflows
+    to 0.0 cannot be mistaken for an explicit zero.  The lexical check also
+    keeps Python's permissive float() spellings (whitespace, Unicode digits,
+    NaN/infinity and underscores) out of the SDK boundary.
+    """
+    if raw is None or isinstance(raw, bool) or isinstance(
+            raw, (dict, list, tuple, set, bytes, bytearray)):
+        return None
+    try:
+        if isinstance(raw, str):
+            if not raw or not raw.isascii() or not _ORDER_NUMBER_RE.fullmatch(raw):
+                return None
+            decimal_value = Decimal(raw)
+        elif isinstance(raw, int):
+            decimal_value = Decimal(raw)
+        elif isinstance(raw, float):
+            if not math.isfinite(raw):
+                return None
+            decimal_value = Decimal(str(raw))
+        elif isinstance(raw, Decimal):
+            decimal_value = raw
+        else:
+            return None
+    except (InvalidOperation, TypeError, ValueError, OverflowError):
+        return None
+    if not decimal_value.is_finite():
+        return None
+    try:
+        value = float(decimal_value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    if value == 0.0 and decimal_value != 0:
+        return None
+    return value, decimal_value
+
+
+def _order_id(raw: Any) -> Optional[str]:
+    """Validate an opaque SDK order ID without coercing arbitrary objects."""
+    if raw is None or raw is _ORDER_MISSING or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        try:
+            value = str(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    elif isinstance(raw, str):
+        value = raw
+    else:
+        return None
+    if not value or not value.strip():
+        return None
+    return value
+
+
+def _order_error_text(raw: Any) -> str:
+    if isinstance(raw, str) and raw:
+        return raw
+    try:
+        return str(raw)
+    except Exception:
+        return "order response error"
+
+
 def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, Any]:
-    """Normalize a raw SDK order response into {ok, order_id?, avg_px?, total_sz?, error?}.
+    """Normalize a raw SDK order response, failing closed on malformed shapes.
 
     For `filled` statuses we extract avgPx and totalSz too — downstream uses
     these to compute realized PnL from the actual fill price rather than the
     pre-trade mid (the two differ by spread + slippage, which compounds at
-    leverage).
+    leverage).  Every nested scope is inspected: an error key, false/zero ok
+    flag, or conflicting status/ID/numeric field invalidates the whole result.
     """
-    if not (isinstance(result, dict) and result.get("status") == "ok"):
-        return {"ok": False, "error": str(result)}
-    statuses = result.get("response", {}).get("data", {}).get("statuses", [])
-    if statuses:
-        st = statuses[0]
-        if accept_resting and st.get("resting"):
-            return {"ok": True, "order_id": str(st["resting"]["oid"])}
-        if st.get("filled"):
-            f = st["filled"]
-            out: Dict[str, Any] = {"ok": True, "order_id": str(f.get("oid", ""))}
-            try:
-                if "avgPx" in f:
-                    out["avg_px"] = float(f["avgPx"])
-                if "totalSz" in f:
-                    out["total_sz"] = float(f["totalSz"])
-            except (TypeError, ValueError):
-                pass
-            return out
-        if st.get("error"):
-            return {"ok": False, "error": st["error"]}
-    return {"ok": True}
+    def fail(error: Any = "malformed order response") -> Dict[str, Any]:
+        return {"ok": False, "error": error}
+
+    if not isinstance(result, dict):
+        return fail(_order_error_text(result))
+
+    # Walk the complete response, rather than trusting the first status.  The
+    # walk also catches errors and contradictions hidden in another scope.
+    problems: list[str] = []
+    error_values: list[Any] = []
+    ids: list[str] = []
+    numeric_values: Dict[str, list[Decimal]] = {"avg": [], "total": []}
+    status_values: list[Any] = []
+    stack = [result]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            identity = id(node)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if "error" in node:
+                error_values.append(node["error"])
+            if "ok" in node and node["ok"] is not True:
+                problems.append("contradictory ok")
+            if "status" in node:
+                if node["status"] not in ("ok", "filled", "resting"):
+                    problems.append("contradictory status")
+                status_values.append(node["status"])
+            outcomes = [key for key in ("filled", "resting", "error") if key in node]
+            if len(outcomes) > 1:
+                problems.append("contradictory outcomes")
+            for key in ("oid", "order_id", "orderId"):
+                if key in node:
+                    value = _order_id(node[key])
+                    if value is None:
+                        problems.append("invalid order id")
+                    else:
+                        ids.append(value)
+            for key in ("avgPx", "avg_px", "totalSz", "total_sz"):
+                if key not in node:
+                    continue
+                details = _order_number_details(node[key])
+                if details is None:
+                    problems.append("invalid order number")
+                else:
+                    group = "avg" if key in ("avgPx", "avg_px") else "total"
+                    numeric_values[group].append(details[1])
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            identity = id(node)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            stack.extend(node)
+
+    if error_values:
+        return fail(_order_error_text(error_values[0]))
+    if any(len(set(values)) > 1 for values in numeric_values.values()):
+        problems.append("contradictory numeric fields")
+    if problems or len(set(ids)) > 1:
+        return fail("contradictory or malformed order response")
+    if result.get("status") != "ok":
+        return fail(_order_error_text(result))
+
+    response = result.get("response", _ORDER_MISSING)
+    if not isinstance(response, dict):
+        return fail("missing or malformed response")
+    data = response.get("data", _ORDER_MISSING)
+    if not isinstance(data, dict):
+        return fail("missing or malformed response data")
+    # Envelope status/ok fields must agree with the top-level ok status.
+    for scope in (response, data):
+        if "ok" in scope and scope["ok"] is not True:
+            return fail("contradictory nested ok")
+        if "status" in scope and scope["status"] != "ok":
+            return fail("contradictory nested status")
+    statuses = data.get("statuses", _ORDER_MISSING)
+    if not isinstance(statuses, list) or not statuses:
+        return fail("missing, empty, or malformed statuses")
+
+    records: list[Dict[str, Any]] = []
+    for st in statuses:
+        if not isinstance(st, dict):
+            return fail("malformed status item")
+        outcomes = [key for key in ("filled", "resting", "error") if key in st]
+        if len(outcomes) != 1:
+            return fail("status item must have one exclusive outcome")
+        kind = outcomes[0]
+        payload = st[kind]
+        if not isinstance(payload, dict):
+            return fail("malformed filled/resting payload")
+        if any(key in payload for key in ("filled", "resting")):
+            return fail("contradictory nested outcome")
+        if "status" in payload and payload["status"] not in ("ok", kind):
+            return fail("contradictory nested payload status")
+        if "status" in st:
+            status = st["status"]
+            if status not in ("ok", "filled", "resting"):
+                return fail("contradictory status item")
+            if status in ("filled", "resting") and status != kind:
+                return fail("status item outcome disagreement")
+        if "ok" in st and st["ok"] is not True:
+            return fail("contradictory status item ok")
+        order_id = _order_id(payload.get("oid", _ORDER_MISSING))
+        if order_id is None:
+            return fail("missing or invalid filled/resting id")
+        numbers: Dict[str, float] = {}
+        if kind == "filled":
+            for raw_key, output_key in (("avgPx", "avg_px"), ("totalSz", "total_sz")):
+                if raw_key not in payload:
+                    continue
+                details = _order_number_details(payload[raw_key])
+                if details is None:
+                    return fail("invalid filled numeric field")
+                numbers[output_key] = details[0]
+        records.append({"kind": kind, "id": order_id, "numbers": numbers})
+
+    # Multiple statuses are accepted only when they describe the same outcome;
+    # otherwise accepting the first one would hide a contradictory producer.
+    first = records[0]
+    for record in records[1:]:
+        if (record["kind"] != first["kind"]
+                or record["id"] != first["id"]
+                or record["numbers"] != first["numbers"]):
+            return fail("contradictory statuses")
+    for status in status_values:
+        if status in ("filled", "resting") and status != first["kind"]:
+            return fail("contradictory status across response scopes")
+    if first["kind"] == "resting":
+        if not accept_resting:
+            return fail("resting order was not accepted")
+        return {"ok": True, "order_id": first["id"]}
+    out: Dict[str, Any] = {"ok": True, "order_id": first["id"]}
+    out.update(first["numbers"])
+    return out
 
 
 def _min_order_size(price: float, sz_decimals: int) -> float:

@@ -15,8 +15,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
-from typing import Any, Dict
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from typing import Any, Dict, List, Optional
+
+import fcntl
 
 logger = logging.getLogger(__name__)
 
@@ -34,22 +39,199 @@ LEDGER_FILE = os.environ.get(
 )
 
 
-def _append_event(event_type: str, data: Dict[str, Any]) -> bool:
-    """Write one event and report whether the append actually succeeded."""
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+
+
+def _ledger_number(value: Any, *, positive: bool = False,
+                   integer: bool = False) -> Optional[Decimal]:
+    """Return a finite JSON-number value without truthiness/coercion."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        if not value.isascii() or not _JSON_NUMBER.fullmatch(value):
+            return None
+        try:
+            number = Decimal(value)
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+    elif isinstance(value, int):
+        number = Decimal(value)
+    elif isinstance(value, (float, Decimal)):
+        try:
+            number = Decimal(str(value))
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    if not number.is_finite() or (positive and number <= 0):
+        return None
+    if integer and number != number.to_integral_value():
+        return None
+    return number
+
+
+def _validate_ledger_record(row: Any) -> None:
+    """Validate the required identity/evidence fields for one ledger event."""
+    if not isinstance(row, dict):
+        raise ValueError("ledger row is not an object")
+    event = row.get("event")
+    if event not in {"OPEN", "CLOSE", "SCALE_OUT"}:
+        raise ValueError("unknown ledger event")
+    if not isinstance(row.get("coin"), str) or not row.get("coin"):
+        raise ValueError("ledger row has invalid coin")
+    if row.get("side") not in {"long", "short"}:
+        raise ValueError("ledger row has invalid side")
+    if _ledger_number(row.get("leverage"), positive=True, integer=True) is None:
+        raise ValueError("ledger row has invalid leverage")
+    if _ledger_number(row.get("notional_usd"), positive=True) is None:
+        raise ValueError("ledger row has invalid notional_usd")
+    if event in {"CLOSE", "SCALE_OUT"}:
+        if _ledger_number(row.get("entry_px"), positive=True) is None:
+            raise ValueError("ledger row has invalid entry_px")
+        if _ledger_number(row.get("exit_px"), positive=True) is None:
+            raise ValueError("ledger row has invalid exit_px")
+        for field in ("realized_pnl_pct", "realized_pnl_usd", "spot_pct"):
+            if _ledger_number(row.get(field)) is None:
+                raise ValueError(f"ledger row has invalid {field}")
+        for field in ("fee_usd", "funding_cost_usd", "hold_minutes"):
+            if field in row and row[field] is not None and _ledger_number(row[field]) is None:
+                raise ValueError(f"ledger row has invalid {field}")
+    else:
+        if _ledger_number(row.get("entry_px"), positive=True) is None:
+            raise ValueError("ledger row has invalid entry_px")
+    if event == "SCALE_OUT":
+        if _ledger_number(row.get("size_coin"), positive=True) is None:
+            raise ValueError("ledger row has invalid size_coin")
+        if row.get("source") not in {"tp_scale_out", "tp_scale_out_est"}:
+            raise ValueError("ledger row has invalid scale-out source")
+        if row.get("fill_ts_ms") is not None:
+            if _ledger_number(row.get("fill_ts_ms"), positive=True, integer=True) is None:
+                raise ValueError("ledger row has invalid fill_ts_ms")
+    if event == "CLOSE":
+        # These fields are optional for legacy rows, but when present they are
+        # part of the durable retry identity and must not be malformed/null.
+        if "size_coin" in row and _ledger_number(
+                row.get("size_coin"), positive=True) is None:
+            raise ValueError("ledger row has invalid size_coin")
+        for field in ("fill_ts_ms", "exit_ts_ms"):
+            if field in row and _ledger_number(
+                    row.get(field), positive=True, integer=True) is None:
+                raise ValueError(f"ledger row has invalid {field}")
+    for field in ("order_id",):
+        if field in row and row[field] is not None:
+            value = row[field]
+            if (not isinstance(value, str) or not value or not value.isascii()
+                    or value.strip() != value):
+                raise ValueError("ledger row has invalid order_id")
+
+
+def validate_ledger_jsonl() -> List[Dict[str, Any]]:
+    """Read and validate the complete ledger, or raise on corrupt contents."""
+    rows: List[Dict[str, Any]] = []
+    try:
+        with open(LEDGER_FILE, "r", encoding="utf-8") as handle:
+            for line_no, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise ValueError(f"invalid ledger JSON at line {line_no}") from exc
+                try:
+                    _validate_ledger_record(row)
+                except ValueError as exc:
+                    raise ValueError(f"invalid ledger row at line {line_no}: {exc}") from exc
+                rows.append(row)
+    except FileNotFoundError:
+        return []
+    return rows
+
+
+@contextmanager
+def _ledger_lock():
+    """Serialize ledger check/append transactions across processes."""
+    lock_path = LEDGER_FILE + ".lock"
+    with open(lock_path, "a+") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _close_rows_agree(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
+    """Reject a same-identity row carrying contradictory financial evidence.
+
+    Missing optional fields on a legacy row are tolerated; a field present in
+    both rows must agree numerically (or exactly for non-numeric fields).
+    """
+    numeric_fields = {
+        "entry_px", "exit_px", "size_coin", "notional_usd",
+        "realized_pnl_pct", "realized_pnl_usd", "spot_pct", "leverage",
+        "fee_usd", "funding_cost_usd", "hold_minutes", "fill_ts_ms",
+        "exit_ts_ms",
+    }
+    for field in numeric_fields | {"coin", "side", "order_id"}:
+        if field not in old or field not in new:
+            continue
+        if field in numeric_fields:
+            if old[field] is None or new[field] is None:
+                if old[field] is not None or new[field] is not None:
+                    return False
+                continue
+            old_number = _ledger_number(old[field])
+            new_number = _ledger_number(new[field])
+            if old_number is None or new_number is None or old_number != new_number:
+                return False
+        elif old[field] != new[field]:
+            return False
+    return True
+
+
+def _append_event_locked(event_type: str, data: Dict[str, Any]) -> bool:
     record = {
         "event": event_type,
         "ts": int(time.time() * 1000),
         "ts_iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         **data,
     }
-    line = json.dumps(record)
     try:
-        with open(LEDGER_FILE, "a") as f:
-            f.write(line + "\n")
-    except Exception as e:
-        logger.warning(f"[ledger] append failed (non-fatal): {e}")
+        _validate_ledger_record(record)
+        # Never append on top of a corrupt or schema-incomplete ledger.
+        existing_rows = validate_ledger_jsonl()
+        if event_type == "CLOSE":
+            identity = _close_identity(record)
+            matching = [row for row in existing_rows
+                        if identity is not None and _close_identity(row) == identity]
+            if matching:
+                if all(_close_rows_agree(row, record) for row in matching):
+                    return True
+                logger.warning("[ledger] conflicting CLOSE evidence for one identity")
+                return False
+        line = json.dumps(record)
+        with open(LEDGER_FILE, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Confirm the durable row, not just a successful write syscall.
+        with open(LEDGER_FILE, "r", encoding="utf-8") as handle:
+            lines = [json.loads(item) for item in handle if item.strip()]
+        if not lines or lines[-1] != record:
+            return False
+        return True
+    except Exception as exc:
+        logger.warning(f"[ledger] append failed (non-fatal): {exc}")
         return False
-    return True
+
+
+def _append_event(event_type: str, data: Dict[str, Any]) -> bool:
+    """Write one event and report whether the append actually succeeded."""
+    try:
+        with _ledger_lock():
+            return _append_event_locked(event_type, data)
+    except Exception as exc:
+        logger.warning(f"[ledger] append lock failed (non-fatal): {exc}")
+        return False
 
 
 def record_open(
@@ -138,6 +320,23 @@ def record_scale_out(
     return _append_event("SCALE_OUT", rec)
 
 
+def _close_identity(row: Dict[str, Any]) -> Optional[tuple]:
+    """Stable identity for a confirmed close, when the writer supplied it."""
+    if row.get("event") != "CLOSE":
+        return None
+    base = (row.get("coin"), row.get("side"), row.get("entry_px"))
+    order_id = row.get("order_id")
+    if isinstance(order_id, str) and order_id:
+        return ("order", *base, order_id)
+    fill_ts = row.get("fill_ts_ms")
+    if fill_ts is not None:
+        return ("fill", *base, row.get("exit_px"), row.get("size_coin"), fill_ts)
+    exit_ts = row.get("exit_ts_ms")
+    if exit_ts is not None:
+        return ("exit", *base, row.get("exit_px"), row.get("size_coin"), exit_ts)
+    return None
+
+
 def record_close(
     coin: str,
     side: str,
@@ -154,6 +353,10 @@ def record_close(
     exit_reason: str | None = None,
     exit_type: str | None = None,
     perception_id: str | None = None,
+    size_coin: float | None = None,
+    order_id: str | None = None,
+    fill_ts_ms: int | None = None,
+    exit_ts_ms: int | None = None,
 ) -> bool:
     """Record a closing trade with full realized details.
 
@@ -161,7 +364,7 @@ def record_close(
     closed rows can be mapped to the paired A/B verdict directly (no
     .agent-memory.json bridge).
     """
-    return _append_event("CLOSE", {
+    rec = {
         "coin": coin,
         "side": side,
         "entry_px": entry_px,
@@ -177,7 +380,18 @@ def record_close(
         "exit_reason": exit_reason,
         "exit_type": exit_type,
         "perception_id": perception_id,
-    })
+    }
+    if size_coin is not None:
+        rec["size_coin"] = size_coin
+    if order_id is not None:
+        rec["order_id"] = order_id
+    if fill_ts_ms is not None:
+        rec["fill_ts_ms"] = fill_ts_ms
+        rec["fill_ts_iso"] = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(fill_ts_ms / 1000))
+    if exit_ts_ms is not None:
+        rec["exit_ts_ms"] = exit_ts_ms
+    return _append_event("CLOSE", rec)
 
 
 def _pair_key(ev: Dict[str, Any]) -> tuple | None:

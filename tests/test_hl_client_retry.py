@@ -113,7 +113,20 @@ def test_fetch_account_state_distinguishes_failure_from_empty(monkeypatch):
     assert state["fetch_failed"] is True
     assert state["main_fetch_failed"] is True
 
+    # Contract change: missing assetPositions is a failed read, not an empty
+    # valid account.  A valid empty control must include an explicit empty list.
     monkeypatch.setattr(hl, "_http_post", lambda *a, **k: {})
+    state = hl.fetch_account_state("0xUSER")
+    assert state["fetch_failed"] is True
+    assert state["main_fetch_failed"] is True
+
+    def empty_post(path, payload, timeout=5, **kw):
+        if payload["type"] == "clearinghouseState":
+            return {"marginSummary": {"accountValue": "0", "totalNtlPos": "0",
+                                     "totalMarginUsed": "0"}, "assetPositions": []}
+        return {"balances": []}
+
+    monkeypatch.setattr(hl, "_http_post", empty_post)
     state = hl.fetch_account_state("0xUSER")
     assert state["fetch_failed"] is False
     assert state["main_fetch_failed"] is False

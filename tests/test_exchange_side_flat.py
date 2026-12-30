@@ -459,9 +459,14 @@ def test_preclose_invalid_tracker_size_never_books_scale_out(
 
     res = executor.close_position_market("UNI", "max_loss")
 
-    assert res["ok"] is True
+    # Invalid tracker evidence is unresolved, not permission for a remainder
+    # order or a full-close booking.  Preserve it for the next reconciliation.
+    assert res["ok"] is False
+    assert res["error"] == "scale_out_settlement_failed"
     assert fakes.fills_calls == 0, "invalid sizes must not reach fill attribution"
-    assert [r["event"] for r in _rows(ledger_file)] == ["CLOSE"]
+    assert fakes.orders == []
+    assert "UNI_short" in dsl_exit._active_positions
+    assert not ledger_file.exists() or _rows(ledger_file) == []
 
 
 @pytest.mark.parametrize("tracker_size,szi,expected_events,expected_calls", [
@@ -524,11 +529,13 @@ def test_preclose_settlement_failure_is_nonfatal_and_preserves_size_for_retry(
     monkeypatch.setattr(stale_close_settle, "settle_scale_outs", fake_settle)
     res = executor.close_position_market("UNI", "max_loss")
 
-    assert res["noop"] == "no_fill_position_still_open"
+    # An unresolved pre-close slice blocks the remainder order.  The tracker
+    # remains the retry evidence; no fill attribution or booking is allowed.
+    assert res["ok"] is False
+    assert res["error"] == "scale_out_settlement_failed"
     tracker = dsl_exit._active_positions["UNI_short"]
-    # Failed/ambiguous settlement must not destroy the evidence needed for a
-    # later retry.  Adoption happens only after a durable SCALE_OUT row exists.
     assert tracker.size == pytest.approx(11.2)
+    assert fakes.orders == []
     assert not ledger_file.exists() or _rows(ledger_file) == []
 
 
@@ -548,7 +555,10 @@ def test_preclose_rejects_invalid_exchange_size(clean_state, monkeypatch, bad_sz
         "UNI", "short", bad_szi, tracker, 7.3, "0xUSER"
     )
 
-    assert result == []
+    # Exact zero is valid flat/no-shrink evidence (the full caller handles it
+    # before this helper).  Malformed nonzero values are unresolved and must
+    # not be confused with [] permission to send the remainder order.
+    assert result == ([] if bad_szi == 0.0 else None)
     assert calls == []
     assert tracker.size == pytest.approx(11.2)
 
@@ -567,7 +577,9 @@ def test_close_boolean_exchange_size_is_not_flat_evidence(fakes, ledger_file):
     _tracker()
     fakes.states.append(_pos_state(szi=True))
     res = executor.close_position_market("UNI", "max_loss")
-    assert res["ok"] is False and res["error"] == "bad_szi"
+    # The producer rejects the malformed row before the executor's numeric
+    # parser; either way this is a failed account read, never flat evidence.
+    assert res["ok"] is False and res["error"] == "account_state_failed"
     assert "UNI_short" in dsl_exit._active_positions
     assert fakes.orders == []
     assert not ledger_file.exists() or _rows(ledger_file) == []
