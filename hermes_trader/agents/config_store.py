@@ -162,6 +162,49 @@ _LOSSLESS_CONFIG_KEYS = (
 _NEUTRAL_CONFLICT = "<conflicting neutral config aliases>"
 
 
+class _RawNeutralConfig(dict):
+    """A dict with non-enumerated raw neutral values for strict snapshots.
+
+    Ordinary consumers see the same mapping keys and legacy coercions.  The
+    attribute is metadata only; it is never serialized as a config field.
+    """
+
+    def __init__(self, value=(), raw_neutral=None):
+        super().__init__(value)
+        self._raw_neutral = raw_neutral
+
+
+def _raw_neutral_values(config: Any) -> Dict[str, Any]:
+    if not isinstance(config, dict):
+        return {}
+    return {
+        key: config[key] for key in _NEUTRAL_CONFIG_KEYS if key in config
+    }
+
+
+def _wrap_raw_neutral(value: Any) -> Any:
+    """Copy config containers while retaining raw neutral producer values."""
+    if isinstance(value, dict):
+        out = _RawNeutralConfig(
+            value, raw_neutral=_raw_neutral_values(value))
+        for key, item in value.items():
+            out[key] = _wrap_raw_neutral(item)
+        return out
+    if isinstance(value, list):
+        return [_wrap_raw_neutral(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_wrap_raw_neutral(item) for item in value)
+    return value
+
+
+def inherit_raw_neutral_provenance(target: Any, source: Any) -> Any:
+    """Carry source raw-neutral metadata through a snapshot copy."""
+    raw = getattr(source, "_raw_neutral", None)
+    if raw is None or not isinstance(target, dict):
+        return target
+    return _RawNeutralConfig(target, raw_neutral=raw)
+
+
 def canonical_config_key(key: Any) -> Any:
     """Map a supported neutral-crowd alias to its canonical snake key."""
     return _NEUTRAL_ALIASES.get(key, key) if isinstance(key, str) else key
@@ -264,7 +307,10 @@ def canonicalize_neutral_keys(config: Any) -> Any:
     """
     if not isinstance(config, dict):
         return config
+    raw_neutral = getattr(config, "_raw_neutral", None)
     out = dict(config)
+    if raw_neutral is not None:
+        out = _RawNeutralConfig(out, raw_neutral=raw_neutral)
     for alias, canonical in _NEUTRAL_ALIASES.items():
         if alias not in config:
             continue
@@ -388,7 +434,7 @@ def read_model_profile(name: str) -> Dict[str, Any]:
         with open(path, "r") as f:
             profile = json.load(f, parse_float=parse_json_float)
         if isinstance(profile, dict):
-            return profile
+            return _wrap_raw_neutral(profile)
         logger.warning(f"[config] model profile {path} is not an object — ignored")
     except FileNotFoundError:
         logger.warning(
@@ -669,9 +715,8 @@ def read_agent_config() -> Dict[str, Any]:
     """Read the agent config from .agent-config.json."""
     try:
         with open(CONFIG_PATH, "r") as f:
-            return canonicalize_neutral_keys(
-                json.load(f, parse_float=parse_json_float)
-            )
+            raw = json.load(f, parse_float=parse_json_float)
+            return canonicalize_neutral_keys(_wrap_raw_neutral(raw))
     except (FileNotFoundError, json.JSONDecodeError):
         return dict(DEFAULT_CONFIG)
 

@@ -141,6 +141,19 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
     return value
 
 
+def _validate_raw_neutral_provenance(value: Any) -> None:
+    """Validate raw neutral aliases before legacy canonicalization erases them."""
+    if isinstance(value, dict):
+        raw = getattr(value, "_raw_neutral", None)
+        if raw:
+            _normalize_strict_nested_confidence_config(raw)
+        for item in value.values():
+            _validate_raw_neutral_provenance(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_raw_neutral_provenance(item)
+
+
 
 def _as_bool(raw: Any, default: bool = False) -> Any:
     """Strict config boolean: absent -> default; explicit false/true parsed;
@@ -5724,6 +5737,7 @@ def eval_all_gates(
             raise ValueError("nested gate evaluation requires a config snapshot")
         if not isinstance(getattr(ctx, "decision_signal_snapshot", None), dict):
             raise ValueError("nested gate evaluation requires a decision signal snapshot")
+        _validate_raw_neutral_provenance(profile_snapshot)
         effective_config = _normalize_strict_nested_confidence_config(
             profile_snapshot["config"])
         _preflight_snapshot_market(ctx, effective_config)

@@ -1193,12 +1193,14 @@ def test_strict_snapshot_neutral_absence_stays_absent():
     assert rg._normalize_strict_nested_confidence_config({}) == {}
 
 
-@pytest.mark.parametrize("config", [
-    {"neutral_crowded_with_min_conf": None},
-    {"neutral_crowded_with_min_conf": 0.72,
-     "neutral_crowded_with_shadow": "not-a-bool"},
+@pytest.mark.parametrize("config,key", [
+    ({"neutral_crowded_with_min_conf": None},
+     "neutral_crowded_with_min_conf"),
+    ({"neutral_crowded_with_min_conf": 0.72,
+      "neutral_crowded_with_shadow": "not-a-bool"},
+     "neutral_crowded_with_shadow"),
 ])
-def test_strict_eval_rejects_neutral_config_before_gate(config):
+def test_strict_eval_rejects_neutral_config_before_gate(monkeypatch, config, key):
     ctx = _ctx()
     ctx.require_config_snapshot = True
     ctx.decision_profile_snapshot = {
@@ -1207,5 +1209,47 @@ def test_strict_eval_rejects_neutral_config_before_gate(config):
         "confidence_floor": 0.8,
     }
     ctx.decision_signal_snapshot = {}
-    with pytest.raises(SnapshotOnlyMarketError):
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached before strict neutral validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match=key):
+        rg.eval_all_gates(ctx, config={})
+
+
+@pytest.mark.parametrize("raw,key", [
+    ({"neutral_crowded_with_shadow": True,
+      "neutralCrowdedWithShadow": None}, "neutralCrowdedWithShadow"),
+    ({"neutral_crowded_with_shadow": False,
+      "neutralCrowdedWithShadow": 0}, "neutralCrowdedWithShadow"),
+    ({"neutral_crowded_with_min_conf": 0.72,
+      "neutralCrowdedWithMinConf": " 0.72 "}, "neutralCrowdedWithMinConf"),
+])
+def test_strict_eval_rejects_raw_neutral_aliases_before_canonicalization(
+        tmp_path, monkeypatch, raw, key):
+    from hermes_trader.agents import config_store
+
+    config_path = tmp_path / "agent.json"
+    config_path.write_text(json.dumps(raw))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
+    loaded = config_store.read_agent_config()
+    # The public mapping retains the legacy canonicalization result; raw values
+    # are metadata, not extra keys or a change to ordinary consumers.
+    assert dict(loaded) == config_store.canonicalize_neutral_keys(raw)
+
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": loaded,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached before raw alias validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match=key):
         rg.eval_all_gates(ctx, config={})

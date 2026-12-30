@@ -24,6 +24,7 @@ from hermes_trader.agents.config_store import (
     canonical_config_key,
     canonicalize_neutral_keys,
     effective_conf_floor,
+    inherit_raw_neutral_provenance,
     is_neutral_config_key,
     parse_confidence_floor,
     read_agent_config,
@@ -1922,6 +1923,7 @@ def _resolve_decision_snapshot(
     resolved = _profile_gate_bars(
         config, primary_model, primary_profile) if primary_model else dict(config)
     resolved = dict(resolved or {})
+    resolved = inherit_raw_neutral_provenance(resolved, config)
     floor, floor_source = _profile_conf_floor(
         resolved, analysis.get("side", "long") or "long", primary_model,
         primary_profile, general_key="min_ai_confidence", default_general=0.8)
