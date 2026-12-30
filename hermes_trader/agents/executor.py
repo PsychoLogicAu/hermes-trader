@@ -8201,6 +8201,18 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             _filled_sz = 0.0
         _requested_sz = abs(szi)
         _partial = 0 < _filled_sz < _requested_sz
+        if _partial:
+            # The pre-close helper may already have adopted the exchange size.
+            # Consume this fill in the tracker now: otherwise the next close
+            # sees the same exchange shrink and settles this slice as SCALE_OUT
+            # again after the partial CLOSE row is booked below.
+            remaining_sz = abs(szi) - _filled_sz
+            if math.isfinite(remaining_sz) and remaining_sz >= 0.0:
+                with dsl_exit._registry_lock:
+                    if (tracker is not None
+                            and dsl_exit._active_positions.get(f"{coin}_{side}") is tracker):
+                        tracker.size = remaining_sz
+                        dsl_exit._save_state()
         _closed_sz = _filled_sz if _partial else _requested_sz
         if not _partial:
             # Full close — drop the tracker and clear the stranded reduce-only

@@ -334,6 +334,46 @@ def test_half_close_noop_retry_does_not_duplicate_scale_out(
     assert fakes.memory.closes == []
 
 
+def test_partial_close_consumes_fill_before_next_preclose(
+        fakes, ledger_file, monkeypatch):
+    """A partial remainder close is not settled again as a scale-out."""
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+             leverage=5)
+    fakes.states.extend([
+        _pos_state(coin="UNI", szi="-5.6", entry_px="6.9493"),
+        _pos_state(coin="UNI", szi="-3.6", entry_px="6.9493"),
+        _pos_state(coin="UNI", szi="-3.6", entry_px="6.9493"),
+        _pos_state(coin="UNI", szi="-3.6", entry_px="6.9493"),
+        _pos_state(coin="UNI", szi="-3.6", entry_px="6.9493"),
+    ])
+    fakes.fills.append(_close_fill(coin="UNI", dirn="Close Short", px=6.8,
+                                   sz=5.6, closed_pnl="1.2",
+                                   ts=time.time() - 60))
+    order_results = [
+        {"ok": True, "avg_px": 7.3084, "total_sz": 2.0,
+         "order_id": "partial-close"},
+        {"ok": True},
+    ]
+
+    def place_order(**kw):
+        fakes.orders.append(kw)
+        return dict(order_results.pop(0))
+
+    monkeypatch.setattr(executor, "place_hl_order", place_order)
+    first = executor.close_position_market("UNI", "max_loss")
+    second = executor.close_position_market("UNI", "max_loss")
+
+    assert first["ok"] is True
+    assert dsl_exit._active_positions["UNI_short"].size == pytest.approx(3.6)
+    assert second["noop"] == "no_fill_position_still_open"
+    assert fakes.fills_calls == 1, "the partial fill must not be fetched again"
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["SCALE_OUT", "CLOSE"]
+    assert rows[0]["size_coin"] == pytest.approx(5.6)
+    assert len(fakes.memory.closes) == 1
+    assert fakes.memory.closes[0]["size_coin"] == pytest.approx(2.0)
+
+
 @pytest.mark.parametrize("bad_size", [-10.0, float("inf"), float("nan"), 0.0])
 def test_preclose_invalid_tracker_size_never_books_scale_out(
         fakes, ledger_file, bad_size):
