@@ -23,6 +23,7 @@ from hermes_trader.agents.config_store import (
     apply_seat_gate_bars,
     canonical_config_key,
     canonicalize_neutral_keys,
+    _drop_shadowed_neutral_gate_bars,
     copy_config_preserving_raw_neutral,
     effective_conf_floor,
     inherit_raw_neutral_provenance,
@@ -1575,8 +1576,9 @@ def _profile_gate_bars(
             nested_keys.add(key)
         else:
             out[key] = bar
-    return merge_raw_neutral_provenance(
+    merged = merge_raw_neutral_provenance(
         out, config, overlay, nested_keys=nested_keys)
+    return _drop_shadowed_neutral_gate_bars(merged, bars)
 
 
 def _profile_conf_floor(

@@ -4330,3 +4330,79 @@ def test_resolver_profile_only_neutral_overlay_reaches_preflight(
     ctx.decision_signal_snapshot = {}
     with pytest.raises(PreflightReached, match="PREFLIGHT_REACHED"):
         rg.eval_all_gates(ctx, config=snapshot["config"])
+
+
+def test_maybe_execute_allows_valid_cross_alias_inline_override(
+        monkeypatch, tmp_path):
+    from hermes_trader.agents import (
+        config_store, executor as ex, risk_gates as rg, shadow_signals,
+    )
+
+    config_path = tmp_path / "agent.json"
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    (profiles / "seat.json").write_text(json.dumps({
+        "model": "seat", "gate_bars": {},
+    }))
+    (profiles / "dv.json").write_text(json.dumps({
+        "model": "dv", "neutral_crowded_with_shadow": None,
+    }))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
+    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(profiles))
+
+    overrides = _runner_cfg({"enabled": True, "mode": "shadow"})
+    overrides["capital_rotation"] = {
+        "enabled": True, "shadow_mode": False,
+        "min_candidate_composite": 20.0, "min_hold_minutes": 0.0,
+    }
+    overrides["shadow_signals"] = {"enabled": True}
+    overrides["decision_voice_gate"] = {"enabled": True}
+    overrides["llm"] = {"decision_voice": {
+        "model_profile": "dv", "neutralCrowdedWithShadow": True,
+    }}
+    ex, _captured, cfg = _exec_baseline(monkeypatch, overrides)
+    _quiet_signal_paths(monkeypatch, ex)
+    _block_runner(monkeypatch, ex)
+    forbidden_calls = _forbidden_spies(monkeypatch, ex)
+    monkeypatch.setattr(shadow_signals, "run_shadow_async",
+                        lambda *args, **kwargs: None)
+    monkeypatch.setattr(shadow_signals, "enforce_signals", lambda *args, **kwargs: SimpleNamespace(
+        veto=False, boost=False, veto_reason="", boost_reason=""))
+    monkeypatch.setattr(ex.memory, "loss_cooldown_remaining_min",
+                        lambda coin: 0.0)
+    cfg["neutral_crowded_with_min_conf"] = 0.5
+    config_path.write_text(json.dumps(cfg))
+    monkeypatch.setattr(ex, "read_agent_config", config_store.read_agent_config)
+
+    class PreflightReached(Exception):
+        pass
+
+    def preflight_reached(*args, **kwargs):
+        raise PreflightReached("PREFLIGHT_REACHED")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    seen = {}
+
+    def gate(ctx, config, last_trade_time=None):
+        voice = ctx.decision_profile_snapshot.get("decision_voice_slot")
+        seen["voice"] = dict(voice)
+        seen["voice_raw"] = getattr(voice, "_raw_neutral", None)
+        try:
+            rg.eval_all_gates(ctx, config=config)
+        except Exception as exc:
+            seen["eval_error"] = (type(exc).__name__, str(exc))
+            raise
+        return {
+            "blocked": False, "block_reasons": [],
+            "results": _complete_gate_results(),
+        }
+
+    monkeypatch.setattr(ex, "eval_all_gates", gate)
+    result = ex.maybe_execute(_analysis(primary_model="seat"))
+
+    assert seen["voice"]["neutralCrowdedWithShadow"] is True
+    assert "neutral_crowded_with_shadow" not in seen["voice"]
+    assert seen["voice_raw"] == {"neutralCrowdedWithShadow": True}
+    assert seen["eval_error"][0] == "PreflightReached"
+    assert result["runner_rejected_shadow_accrual"]["status"] == "error"
+    assert not forbidden_calls

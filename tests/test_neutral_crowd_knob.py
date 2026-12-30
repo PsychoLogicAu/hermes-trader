@@ -1353,3 +1353,45 @@ def test_raw_neutral_merge_uses_winning_inline_values(monkeypatch):
         rg._require_raw_neutral_provenance(resolved)
         assert resolved[key] is True
         assert resolved._raw_neutral[key] is True
+
+
+def test_cross_alias_overlay_uses_only_winning_source(monkeypatch):
+    from hermes_trader.agents import config_store
+    from hermes_trader.agents import risk_gates
+
+    profile = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": None,
+    })
+    monkeypatch.setattr(config_store, "read_model_profile", lambda name: profile)
+    inline = config_store._wrap_raw_neutral({
+        "model_profile": "seat",
+        "neutralCrowdedWithShadow": True,
+    })
+    resolved = config_store.resolve_model_slot(inline)
+
+    assert resolved["neutralCrowdedWithShadow"] is True
+    assert "neutral_crowded_with_shadow" not in resolved
+    assert resolved._raw_neutral == {"neutralCrowdedWithShadow": True}
+    risk_gates._validate_raw_neutral_provenance(resolved)
+    risk_gates._require_raw_neutral_provenance(resolved)
+
+
+def test_direct_profile_bar_removes_shadowed_nested_alias(monkeypatch):
+    from hermes_trader.agents import config_store
+    from hermes_trader.agents import risk_gates
+
+    profile = config_store._wrap_raw_neutral({
+        "gate_bars": {"neutralCrowdedWithShadow": True},
+    })
+    monkeypatch.setattr(
+        config_store, "read_model_profile_for_model", lambda name: profile)
+    config = config_store._wrap_raw_neutral({
+        "gate_bars": {"neutral_crowded_with_shadow": None},
+    })
+    merged = config_store.apply_seat_gate_bars(config, "seat")
+
+    assert merged["neutral_crowded_with_shadow"] is True
+    assert merged["gate_bars"] == {}
+    assert merged["gate_bars"]._raw_neutral == {}
+    risk_gates._validate_raw_neutral_provenance(merged)
+    risk_gates._require_raw_neutral_provenance(merged)
