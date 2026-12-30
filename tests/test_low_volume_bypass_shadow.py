@@ -117,16 +117,13 @@ def test_key_true_hip3_uses_hip3_floor_in_both_reason_and_accrual(caplog):
     assert "vol $4.00M below floor $5.00M" in shadow[0]
 
 
-def test_ordinary_roundtrip_sentinels_keep_legacy_numeric_semantics(
+def test_ordinary_roundtrip_sentinel_errors_match_parent(
         tmp_path, monkeypatch):
     from hermes_trader.agents import config_store
 
-    cases = [
-        ("1e-999", True, "bypass_low_volume"),
-        ("1e9999999999999999999", False, None),
-        ("-1e9999999999999999999", True, "bypass_low_volume"),
-    ]
-    for index, (token, expected_pass, expected_via) in enumerate(cases):
+    for index, token in enumerate([
+            "1e-999", "-1e-999", "1e9999999999999999999",
+            "-1e9999999999999999999"]):
         text = (
             '{"runner_entry_gate":{"bypass_low_volume":true,'
             '"bypass_low_volume_min_conf":' + token + '}}'
@@ -136,12 +133,25 @@ def test_ordinary_roundtrip_sentinels_keep_legacy_numeric_semantics(
         monkeypatch.setattr(config_store, "CONFIG_PATH", str(path))
         config_store.write_agent_config(raw)
         loaded = config_store.read_agent_config()
-        result = market_liquidity_floor(
-            ctx(0.90, 0), NATIVE_FLOOR,
-            gate_config=loaded["runner_entry_gate"])
-        assert result["pass"] is expected_pass
-        if expected_via is not None:
-            assert result["via"] == expected_via
+        with pytest.raises(TypeError):
+            market_liquidity_floor(
+                ctx(0.90, 0), NATIVE_FLOOR,
+                gate_config=loaded["runner_entry_gate"])
+
+    text = (
+        '{"runner_entry_gate":{"bypass_low_volume":true,'
+        '"bypass_low_volume_min_conf":0.85}}'
+    )
+    path = tmp_path / "ordinary-valid-number.json"
+    raw = json.loads(text, parse_float=config_store.parse_json_float)
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(path))
+    config_store.write_agent_config(raw)
+    loaded = config_store.read_agent_config()
+    result = market_liquidity_floor(
+        ctx(0.90, 0), NATIVE_FLOOR,
+        gate_config=loaded["runner_entry_gate"])
+    assert result["pass"] is True
+    assert result["via"] == "bypass_low_volume"
 
     text = (
         '{"runner_entry_gate":{"bypass_low_volume":true,'

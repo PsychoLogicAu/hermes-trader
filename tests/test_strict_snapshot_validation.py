@@ -549,3 +549,24 @@ def test_real_strict_state_admission_extreme_zero_is_valid():
         "min_conf": "0e-9999999999999999999",
     }}
     assert _real(VALID, clause)["pass"] is True
+
+
+def test_strict_state_admission_applies_camel_min_conf():
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -2.0, "btc24_max_pct": 0.0, "minConf": 0.95,
+    }}
+    admit, why, _ = _direct(VALID, clause)
+    assert admit is False
+    assert "0.95" in why
+    assert _real(VALID, clause)["pass"] is False
+
+
+def test_strict_state_admission_rejects_conflicting_min_conf_aliases():
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -2.0, "btc24_max_pct": 0.0,
+        "min_conf": 0.0, "minConf": 0.95,
+    }}
+    with pytest.raises(SnapshotOnlyMarketError, match="alias conflict"):
+        _direct(VALID, clause)
+    with pytest.raises(SnapshotOnlyMarketError, match="alias conflict"):
+        _real(VALID, clause)

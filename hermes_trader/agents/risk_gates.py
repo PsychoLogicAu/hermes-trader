@@ -1243,6 +1243,11 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
     """
     if not isinstance(clause_cfg, dict):
         return False, "", True
+    if strict_snapshot:
+        # Apply the same strict alias/canonicalization boundary to profile
+        # clauses as to gate config.  Ordinary calls retain legacy snake-case
+        # lookup and conflict behavior.
+        clause_cfg = _normalize_strict_nested_confidence_config(clause_cfg)
     _sh = clause_cfg.get("shadow", True)
     shadow = _as_shadow(_sh)
     side = str(analysis.get("side") or "").lower()
@@ -2053,16 +2058,6 @@ def market_liquidity_floor(
                             legacy="shadow_wins_base_required")
         if _lvmode != "off":
             min_conf = gate_config.get("bypass_low_volume_min_conf", 0.85)
-            # Lossless config writes represent serialized underflow/non-finite
-            # sentinels as strings.  Ordinary callers historically saw the
-            # corresponding numeric float; retain that behavior.  Strict nested
-            # snapshots reject these values before this consumer is reached.
-            if isinstance(min_conf, JsonUnderflowFloat):
-                min_conf = float(min_conf)
-            elif isinstance(min_conf, str) and (
-                    min_conf in {"inf", "-inf", "nan"}
-                    or is_nonzero_underflow(min_conf)):
-                min_conf = float(min_conf)
             if ctx.confidence >= min_conf:
                 if _lvmode == "shadow":
                     logger.warning(
