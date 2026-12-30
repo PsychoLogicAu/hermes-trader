@@ -455,7 +455,8 @@ def tape_state_stamp(btc_history: Any, tape_cfg: Dict[str, Any], band_max: Any =
 
 def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
                     band_max: Any = None,
-                    disarm_probe: Optional[Dict[str, Any]] = None) -> Any:
+                    disarm_probe: Optional[Dict[str, Any]] = None,
+                    strict: bool = False) -> Any:
     """Compute the crossing-clock arms behind the tape-state stamp, as data.
 
     Returns {"deep": {"age": h|None, "clock": h, "active": bool,
@@ -505,6 +506,23 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
     carry 'x' (past clock), so widening deep/shallow_arm_clock_h admits exactly zero
     and the disarm rule is the only arm door left.
     """
+    if strict and btc_history is not None:
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        if not isinstance(btc_history, (list, tuple)):
+            raise SnapshotOnlyMarketError(
+                "state-admission tape history snapshot has an invalid container")
+        if band_max is not None:
+            _state_admission_snapshot_input(band_max, "tape_state.band_max")
+        for _bar in btc_history:
+            if not isinstance(_bar, (list, tuple)) or len(_bar) != 2:
+                raise SnapshotOnlyMarketError(
+                    "state-admission tape history entry is malformed")
+            _timestamp = _state_admission_snapshot_input(
+                _bar[0], "tape_history_timestamp")
+            _state_admission_snapshot_input(_bar[1], "tape_history_close")
+            if not _timestamp.is_integer():
+                raise SnapshotOnlyMarketError(
+                    "state-admission tape history timestamp is not integral")
     if not btc_history or len(btc_history) < 30:
         return None
     try:
@@ -539,14 +557,31 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
                 hard = top      # clamp: an inside-band level is nonsense
         disarm_t = None
         if top is not None or hard is not None:
-            try:
-                conf = max(1, int(_src.get("disarm_confirm_bars", 1)))
-            except (TypeError, ValueError, OverflowError):
-                # OverflowError matters: JSON Infinity parses and int(inf) raises
-                # it, which used to escape BOTH guards and crash the decision
-                # (audit F4, 2026-11-25). Same treatment as any other malformed
-                # knob: single-close rule, i.e. the STRICTER direction.
-                conf = 1  # malformed knob -> single-close rule (no tolerance)
+            if strict:
+                from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                _conf_raw = _src.get("disarm_confirm_bars", 1)
+                if _conf_raw is None:
+                    conf = 1
+                else:
+                    _conf_num = _state_admission_snapshot_input(
+                        _conf_raw, "tape_state.disarm_confirm_bars")
+                    # The persistence run must be observable in the available
+                    # series; a huge finite count otherwise silently disables
+                    # the protective disarm by making persistence impossible.
+                    if (not _conf_num.is_integer()
+                            or not 1 <= _conf_num <= len(series)):
+                        raise SnapshotOnlyMarketError(
+                            "state-admission disarm_confirm_bars is outside "
+                            "the available integer range")
+                    conf = int(_conf_num)
+            else:
+                try:
+                    conf = max(1, int(_src.get("disarm_confirm_bars", 1)))
+                except (TypeError, ValueError, OverflowError):
+                    # OverflowError matters: JSON Infinity parses and int(inf)
+                    # raises it. Malformed knobs use the STRICTER single-close
+                    # rule rather than disabling disarm.
+                    conf = 1  # malformed knob -> single-close rule
             for i in range(len(series) - 1, 0, -1):
                 d = series[i][1]
                 if hard is not None and d >= hard:
@@ -923,6 +958,24 @@ def _state_admission_snapshot_input(value: Any, label: str) -> float:
             f"state-admission {label} snapshot is malformed") from exc
 
 
+def _state_admission_snapshot_tenth(value: float, label: str) -> float:
+    """Round a validated finite value without allowing derived overflow."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+    try:
+        scaled = value * 10
+        if not math.isfinite(scaled):
+            raise SnapshotOnlyMarketError(
+                f"state-admission {label} derived value is non-finite")
+        result = round(scaled) / 10
+    except (OverflowError, ValueError) as exc:
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} derived value is overflowing") from exc
+    if not math.isfinite(result):
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} derived value is non-finite")
+    return result
+
+
 def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                     allow_shorts: bool, *, strict_snapshot: bool = False):
     """Model-profile state-admission clause (kanban t_1999904f, 2026-10-17;
@@ -1012,16 +1065,19 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
     shadow = _as_shadow(_sh)
     side = str(analysis.get("side") or "").lower()
 
-    def _number(value: Any, label: str, *, zero_if_none: bool = False) -> float:
+    def _number(value: Any, label: str, *, zero_if_none: bool = False,
+                producer: bool = False) -> float:
         if zero_if_none and value is None:
             value = 0.0
         if strict_snapshot:
-            return _state_admission_snapshot_number(value, label)
+            validator = (_state_admission_snapshot_input if producer
+                         else _state_admission_snapshot_number)
+            return validator(value, label)
         return float(value or 0) if zero_if_none else float(value)
 
     try:
         if strict_snapshot:
-            conf = _number(analysis.get("confidence"), "confidence")
+            conf = _number(analysis.get("confidence"), "confidence", producer=True)
         else:
             conf = float(analysis.get("confidence", 0) or 0)
         if side == "long":
@@ -1047,7 +1103,7 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             if drift is None and not strict_snapshot:
                 return False, "no BTC trail-24h drift read (inert)", shadow
             _mx = _number(_mx, "btc24_max_pct")
-            drift = _number(drift, "btc_drift_24h")
+            drift = _number(drift, "btc_drift_24h", producer=True)
             if float(drift) > _mx:
                 return False, (f"TAPE-SKIP: BTC trail-24h drift {float(drift):+.2f}% > "
                                f"clause max {_mx:+.1f}% "
@@ -1079,7 +1135,7 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                 return False, "no BTC trail-24h drift read (inert)", shadow
             _mn = _number(_mn, "btc24_min_pct")
             _mx = _number(_mx, "btc24_max_pct")
-            drift = _number(drift, "btc_drift_24h")
+            drift = _number(drift, "btc_drift_24h", producer=True)
             if not (_mn <= float(drift) < _mx):
                 return False, (f"TAPE-SKIP: BTC trail-24h drift {float(drift):+.2f}% outside "
                                f"clause window [{_mn:+.1f}, {_mx:+.1f})% "
@@ -1120,7 +1176,13 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                         if _raw is not None:
                             _state_admission_snapshot_input(
                                 _raw, f"tape_state.{_key}")
-                _arms = tape_state_arms(analysis.get("btc_history_1h"), _tapecfg, band_max=_mx)
+                if strict_snapshot:
+                    _arms = tape_state_arms(
+                        analysis.get("btc_history_1h"), _tapecfg, band_max=_mx,
+                        strict=True)
+                else:
+                    _arms = tape_state_arms(
+                        analysis.get("btc_history_1h"), _tapecfg, band_max=_mx)
                 if not isinstance(_arms, dict) or not (_arms["deep"]["active"] or _arms["shallow"]["active"]):
                     # t_0c635008 (2026-11-25): the refusal stands — but the 11-07..25
                     # accrual shows WHY it stands (stamp flag 'd' = disarmed on both
@@ -1160,7 +1222,8 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                     else _as_finite_float(sub.get("net6h_recovery_max_pct"))
             if _rec is not None:
                 if strict_snapshot and analysis.get("btc_net_6h") is not None:
-                    _leg = _number(analysis.get("btc_net_6h"), "btc_net_6h")
+                    _leg = _number(analysis.get("btc_net_6h"), "btc_net_6h",
+                                   producer=True)
                 else:
                     _leg = _as_finite_float(analysis.get("btc_net_6h"))
                 if _leg is not None and _leg > _rec:
@@ -1196,7 +1259,7 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                     if _val is None:
                         return False, (f"QUALITY-SKIP: no {_lbl} read "
                                        f"(inert, conf {conf:.2f})" + _st), shadow
-                    _val = _number(_val, _ka)
+                    _val = _number(_val, _ka, producer=True)
                     _lim = _number(_lim, _kq)
                     if _val > _lim:
                         return False, (f"QUALITY-SKIP: {_lbl} {float(_val):+.2f} "
@@ -5149,22 +5212,40 @@ def _prepare_state_admission_snapshot(
                         value = _state_admission_snapshot_input(
                             spread, "expert_spread_pct")
                 elif signal_key == "chronos":
+                    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
                     tail_cfg = config.get("chronos_tail_trigger_gate") or {}
-                    steps = int(tail_cfg.get("window_steps", 6) or 6)
+                    if not isinstance(tail_cfg, dict):
+                        raise SnapshotOnlyMarketError(
+                            "state-admission chronos window config is malformed")
+                    raw_steps = tail_cfg.get("window_steps", 6)
+                    if raw_steps is None:
+                        steps = 6
+                    else:
+                        steps_value = _state_admission_snapshot_input(
+                            raw_steps, "chronos_tail_trigger_gate.window_steps")
+                        if not steps_value.is_integer() or steps_value < 1:
+                            raise SnapshotOnlyMarketError(
+                                "state-admission chronos window_steps is invalid")
+                        steps = int(steps_value)
                     path = getattr(sig, "q90_path_pct", None)
+                    if path is not None and not isinstance(path, (list, tuple)):
+                        raise SnapshotOnlyMarketError(
+                            "state-admission chronos_tail_pct snapshot must be "
+                            "a list or tuple of numbers")
                     if path and len(path) >= steps:
                         path_values = [
                             _state_admission_snapshot_input(
                                 item, "chronos_tail_pct")
                             for item in path[:steps]
                         ]
-                        value = round(max(path_values) * 10) / 10
+                        value = _state_admission_snapshot_tenth(
+                            max(path_values), "chronos_tail_pct")
                 else:
                     median = getattr(sig, "median_pct", None)
                     if median is not None:
-                        value = round(
+                        value = _state_admission_snapshot_tenth(
                             _state_admission_snapshot_input(
-                                median, "tirex_median_pct") * 10) / 10
+                                median, "tirex_median_pct"), "tirex_median_pct")
             if value is None:
                 # The pure helper stops at this missing leg; later legs are
                 # unreachable and must not be fanned out eagerly.

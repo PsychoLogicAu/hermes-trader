@@ -322,3 +322,32 @@ def test_strict_snapshot_rejects_invalid_disarm_thresholds(bad):
     with pytest.raises(SnapshotOnlyMarketError):
         state_admission(_analysis(), _clause(cfg, shadow=False), True,
                         strict_snapshot=True)
+
+
+@pytest.mark.parametrize("bad", [1e308, 1.5, True, 0, -1])
+def test_strict_snapshot_rejects_unusable_disarm_confirmation_count(bad):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    cfg = dict(LIVE_TAPE, disarm_confirm_bars=bad)
+    with pytest.raises(SnapshotOnlyMarketError):
+        state_admission(_analysis(), _clause(cfg, shadow=False), True,
+                        strict_snapshot=True)
+
+
+def test_strict_snapshot_rejects_boolean_history_close():
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    hist = [(T0 + i * H, 100.0) for i in range(120)]
+    hist[96] = (hist[96][0], True)
+    with pytest.raises(SnapshotOnlyMarketError):
+        state_admission(_analysis(hist=hist), _clause(shadow=False), True,
+                        strict_snapshot=True)
+
+
+@pytest.mark.parametrize("hist", ["not-a-history", {1: 2}, [("x", "y")] * 40])
+def test_strict_snapshot_rejects_malformed_history_containers(hist):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    with pytest.raises(SnapshotOnlyMarketError):
+        state_admission(_analysis(hist=hist), _clause(shadow=False), True,
+                        strict_snapshot=True)

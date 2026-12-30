@@ -3673,3 +3673,57 @@ def test_snapshot_quality_rejects_invalid_signal_values(bad):
     with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
         with pytest.raises(SnapshotOnlyMarketError):
             risk_gates._state_conf_admission(ctx, config, original, 0.65)
+
+
+@pytest.mark.parametrize("analysis", [
+    {"side": "long", "confidence": "banana", "btc_drift_24h": 1.0},
+    {"side": "long", "confidence": 0.5, "btc_drift_24h": "banana"},
+])
+def test_strict_state_admission_rejects_malformed_producer_values(analysis):
+    from hermes_trader.agents import risk_gates
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    with pytest.raises(SnapshotOnlyMarketError):
+        risk_gates.state_admission(
+            analysis, {"shadow": False, "long": {"btc24_max_pct": 2.0}},
+            True, strict_snapshot=True)
+
+
+@pytest.mark.parametrize("signal_key,bad", [
+    ("chronos", "012345"),
+    ("chronos", b"012345"),
+    ("chronos", {"0": 1}),
+    ("chronos", 123),
+    ("chronos", [1e308] * 6),
+    ("tirex", 1e308),
+])
+def test_snapshot_quality_rejects_invalid_containers_and_derived_overflow(
+        signal_key, bad):
+    from hermes_trader.agents import risk_gates
+    from hermes_trader.client.hl_client import (
+        SnapshotOnlyMarketError, _read_only_candle_scope,
+    )
+
+    if signal_key == "chronos":
+        signal = SimpleNamespace(error=None, q90_path_pct=bad)
+        quality_key = "max_chronos_tail_pct"
+        family_config = {
+            "chronos_signal": {"enabled": True},
+            "chronos_tail_trigger_gate": {"window_steps": 6},
+        }
+    else:
+        signal = SimpleNamespace(error=None, median_pct=bad)
+        quality_key = "max_tirex_median_pct"
+        family_config = {"tirex_signal": {"enabled": True}}
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "quality": {quality_key: 5.0},
+    }}
+    ctx = _snapshot_state_ctx(clause, side="short")
+    ctx.decision_signal_snapshot = {signal_key: signal}
+    config = {"runner_entry_gate": {"allow_shorts": True}, **family_config}
+    original = {"pass": False, "reason": "original confidence block"}
+    snapshot = {"tape_cache": ({"drift": -1.5, "net6h": 0.0}, time.time())}
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        with pytest.raises(SnapshotOnlyMarketError):
+            risk_gates._state_conf_admission(ctx, config, original, 0.65)
