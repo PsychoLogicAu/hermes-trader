@@ -435,3 +435,29 @@ def test_strict_nested_confidence_valid_numeric_string_is_normalized():
     })
     assert normalized["counter_regime_min_conf"] == 0.65
     assert normalized["chronos3_mismatch_gate"]["min_conf"] == 0.90
+
+
+@pytest.mark.parametrize("raw", [
+    "0e-9999999999999999999",
+    "0e+9999999999999999999",
+    "-0e-9999999999999999999",
+])
+def test_extreme_mathematical_zero_confidence_lexemes(raw):
+    from hermes_trader.agents import config_store
+
+    assert config_store.parse_confidence_floor(
+        raw, strict_snapshot=True) == 0.0
+    assert config_store.parse_confidence_floor(
+        raw, allow_zero=False, strict_snapshot=True) is None
+    # Ordinary resolver/profile parsing retains its legacy fallback.
+    assert config_store.parse_confidence_floor(raw) is None
+
+
+@pytest.mark.parametrize("raw", [
+    "1e-9999999999999999999",
+    "-1e-9999999999999999999",
+])
+def test_extreme_nonzero_underflow_confidence_lexemes_are_rejected(raw):
+    from hermes_trader.agents import config_store
+
+    assert config_store.parse_confidence_floor(raw) is None

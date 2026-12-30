@@ -71,7 +71,18 @@ def is_nonzero_underflow(raw: Any) -> bool:
     return False
 
 
-def parse_confidence_floor(raw: Any, *, allow_zero: bool = True) -> Any:
+def _json_number_zero_significand(raw: str) -> bool:
+    """Whether an exact JSON-number lexeme has a mathematical-zero mantissa."""
+    significand = raw.lower().split("e", 1)[0]
+    return not any(
+        char.isdecimal() and unicodedata.decimal(char) != 0
+        for char in significand
+    )
+
+
+def parse_confidence_floor(
+        raw: Any, *, allow_zero: bool = True,
+        strict_snapshot: bool = False) -> Any:
     """Parse a finite confidence floor in [0, 1], or return ``None``.
 
     Strings must be exact ASCII JSON-number lexemes.  In particular, Python-only
@@ -79,21 +90,30 @@ def parse_confidence_floor(raw: Any, *, allow_zero: bool = True) -> Any:
     are malformed rather than alternate spellings accepted by ``float()``.
     Booleans, non-finite values, overflow, and nonzero underflow are rejected;
     mathematical zero remains available to callers that intentionally allow it.
+    ``strict_snapshot`` additionally accepts zero-significand lexemes whose
+    extreme exponent Decimal cannot represent, without changing ordinary
+    resolver/profile fallback behavior.
     """
     if isinstance(raw, bool) or isinstance(raw, JsonUnderflowFloat):
         return None
     if isinstance(raw, str):
         if not raw.isascii() or not is_json_number_lexeme(raw):
             return None
-        try:
-            decimal_value = Decimal(raw)
-            value = float(decimal_value)
-        except (InvalidOperation, TypeError, ValueError, OverflowError):
-            return None
-        if not decimal_value.is_finite():
-            return None
-        if value == 0.0 and decimal_value != 0:
-            return None
+        if strict_snapshot and _json_number_zero_significand(raw):
+            # Decimal rejects exponents outside its context even when the
+            # significand is mathematically zero.  Handle that case lexically,
+            # preserving the sign of explicit negative zero.
+            value = -0.0 if raw.startswith("-") else 0.0
+        else:
+            try:
+                decimal_value = Decimal(raw)
+                value = float(decimal_value)
+            except (InvalidOperation, TypeError, ValueError, OverflowError):
+                return None
+            if not decimal_value.is_finite():
+                return None
+            if value == 0.0 and decimal_value != 0:
+                return None
     elif isinstance(raw, (int, float)):
         try:
             value = float(raw)
@@ -130,6 +150,7 @@ _CONFIDENCE_FLOOR_KEYS = frozenset({
     "entry_min_short_confidence", "entryMinShortConfidence",
     "counter_regime_min_conf", "counterRegimeMinConf",
     "crowded_with_min_conf", "crowdedWithMinConf",
+    "bypass_low_volume_min_conf", "bypassLowVolumeMinConf",
     "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
     "neutral_low_conf_max", "neutralLowConfMax",
 })

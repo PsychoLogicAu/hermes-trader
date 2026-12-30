@@ -39,6 +39,7 @@ _STRICT_NESTED_CONFIDENCE_KEYS = frozenset({
     "min_conf", "minConf",
     "counter_regime_min_conf", "counterRegimeMinConf",
     "crowded_with_min_conf", "crowdedWithMinConf",
+    "bypass_low_volume_min_conf", "bypassLowVolumeMinConf",
     "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
     "neutral_low_conf_max", "neutralLowConfMax",
 })
@@ -46,7 +47,8 @@ _STRICT_NESTED_CONFIDENCE_KEYS = frozenset({
 
 def _strict_nested_confidence_bar(raw: Any, key: str) -> float:
     """Return a finite [0,1] bar or fail the strict nested evaluation."""
-    value = parse_confidence_floor(raw, allow_zero=True)
+    value = parse_confidence_floor(
+        raw, allow_zero=True, strict_snapshot=True)
     if value is None:
         from hermes_trader.client.hl_client import SnapshotOnlyMarketError
         raise SnapshotOnlyMarketError(
@@ -5678,7 +5680,8 @@ def eval_all_gates(
     # conviction only to fight the trend (neutral/counter-trend keep the default).
     aligned_min_conf = effective_config.get("aligned_min_conf")
     if require_snapshot and aligned_min_conf is not None:
-        aligned_value = parse_confidence_floor(aligned_min_conf, allow_zero=True)
+        aligned_value = parse_confidence_floor(
+            aligned_min_conf, allow_zero=True, strict_snapshot=True)
         if aligned_value is None:
             raise ValueError(
                 "decision_profile_snapshot_aligned_min_conf_invalid")

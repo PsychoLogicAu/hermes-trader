@@ -124,6 +124,14 @@ def test_explicit_zero_confidence_floor_remains_gate_off(raw):
         {"min_ai_confidence": raw}, "long", "") == (0.0, "general")
 
 
+@pytest.mark.parametrize("raw", [
+    "0e-9999999999999999999", "0e+9999999999999999999",
+])
+def test_extreme_zero_string_keeps_ordinary_resolver_fallback(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+
+
 def test_numeric_zero_general_confidence_floor_remains_gate_off():
     assert config_store.effective_conf_floor(
         {"min_ai_confidence": 0.0}, "long", "") == (0.0, "general")

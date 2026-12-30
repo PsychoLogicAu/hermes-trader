@@ -2470,6 +2470,69 @@ def test_roundtrip_cohort_floor_cannot_bypass_confidence(
             "cohort_admission:seat/aligned")
 
 
+def test_roundtrip_low_volume_underflow_rejects_nested_eval(
+        tmp_path, monkeypatch):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.5,'
+        '"min_market_volume_usd":100000000,'
+        '"runner_entry_gate":{"allow_shorts":true,"bypass_low_volume":true,'
+        '"bypass_low_volume_min_conf":1e-999}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    assert config["runner_entry_gate"]["bypass_low_volume_min_conf"] == "1e-999"
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.50)
+    with pytest.raises(SnapshotOnlyMarketError, match="bypass_low_volume_min_conf"):
+        _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, floor=0.50)
+
+
+def test_roundtrip_low_volume_valid_string_still_blocks(tmp_path, monkeypatch):
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.5,'
+        '"min_market_volume_usd":100000000,'
+        '"runner_entry_gate":{"allow_shorts":true,"bypass_low_volume":true,'
+        '"bypass_low_volume_min_conf":"0.85"}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.50)
+    result = _run_snapshot_eval_without_state_preparation(
+        monkeypatch, ctx, config, floor=0.50)
+    assert result["results"]["liquidity"]["pass"] is False
+    assert result["blocked"] is True
+
+
+def test_extreme_zero_low_volume_bypass_remains_accepted(tmp_path, monkeypatch):
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.5,'
+        '"min_market_volume_usd":100000000,'
+        '"runner_entry_gate":{"allow_shorts":true,"bypass_low_volume":true,'
+        '"bypass_low_volume_min_conf":"0e-9999999999999999999"}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.50)
+    result = _run_snapshot_eval_without_state_preparation(
+        monkeypatch, ctx, config, floor=0.50)
+    assert result["results"]["liquidity"]["pass"] is True
+    assert result["results"]["liquidity"]["via"] == "bypass_low_volume"
+
+
+def test_extreme_zero_chronos3_min_conf_remains_accepted(tmp_path, monkeypatch):
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"chronos3_mismatch_gate":{"enabled":true,"shadow_mode":false,'
+        '"min_conf":"0e-9999999999999999999","min_composite":60,'
+        '"min_abs_median_pct":0.5}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    ctx = _snapshot_state_ctx(
+        {}, primary_model=None, confidence=0.85, chronos3_median_pct=-2.0)
+    result = _run_snapshot_eval_without_state_preparation(
+        monkeypatch, ctx, config, floor=0.8)
+    assert result["results"]["chronos3_mismatch"]["pass"] is True
+
+
 def test_aligned_confidence_pass_never_prepares_state_clause(monkeypatch):
     config = {"runner_entry_gate": {"allow_shorts": True},
               "aligned_min_conf": 0.60}
