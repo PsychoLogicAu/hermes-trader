@@ -1,0 +1,191 @@
+"""Regression pins for strict snapshot normalization and raw cache validation."""
+from __future__ import annotations
+
+import copy
+import time
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_trader.agents import risk_gates
+from hermes_trader.client.hl_client import (
+    SnapshotOnlyMarketError, _read_only_candle_scope,
+)
+
+H = 3_600_000
+T0 = 1_700_000_000_000
+
+
+def _ramp(a, b, n):
+    return [a + (b - a) * i / (n - 1) for i in range(n)]
+
+
+def _drift_hist(dvals):
+    closes = [100.0] * 24
+    for i, d in enumerate(dvals):
+        closes.append(closes[i] * (1.0 + d / 100.0))
+    return [(T0 + i * H, c) for i, c in enumerate(closes)]
+
+
+FRESH = [0.0] * 40 + _ramp(0.0, -8.0, 24) + _ramp(-8.0, -1.0, 8)
+VALID = _drift_hist(FRESH)
+ONE_DRIFT = ([0.0] * 40 + _ramp(0.0, -6.0, 20)
+             + _ramp(-6.0, -1.0, 20) + [0.8] + [-1.2] * 7)
+ONE_HIST = _drift_hist(ONE_DRIFT)
+TAPE = {
+    "deep_arm_pct": -3.0,
+    "deep_arm_clock_h": 48.0,
+    "shallow_arm_pct": -2.0,
+    "shallow_arm_clock_h": 12.0,
+    "require_arm": True,
+}
+CLAUSE = {"shadow": False, "short": {
+    "btc24_min_pct": -2.0, "btc24_max_pct": 0.0, "min_conf": 0.0,
+    "tape_state": dict(TAPE),
+}}
+
+
+def _direct(history, clause=CLAUSE):
+    analysis = {"side": "short", "confidence": 0.30,
+                "btc_drift_24h": -1.0, "btc_history_1h": history}
+    return risk_gates.state_admission(
+        analysis, clause, True, strict_snapshot=True)
+
+
+def _ctx(clause):
+    ctx = risk_gates.GateContext(
+        confidence=0.30, current_positions=[], trade_notional_usd=100.0,
+        daily_pnl=0.0, market_volume_24h_usd=50_000_000.0, coin="TEST",
+        trade_side="short", has_binary_news_risk=False, equity=1000.0,
+        total_open_notional=0.0, primary_model="seat", daily_move_pct=3.0,
+        daily_mover_fired=False,
+    )
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "primary_profile": {"state_admission": clause},
+    }
+    ctx.decision_signal_snapshot = {}
+    return ctx
+
+
+def _real(history, clause=CLAUSE):
+    ctx = _ctx(clause)
+    snapshot = {
+        "tape_cache": ({"drift": -1.0, "net6h": 0.0}, time.time()),
+        "tape_hist_cache": (history, time.time()),
+    }
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        return risk_gates._state_conf_admission(
+            ctx, {"runner_entry_gate": {"allow_shorts": True}},
+            {"pass": False, "reason": "original block"}, 0.65)
+
+
+def _disarm_clause(raw):
+    clause = copy.deepcopy(CLAUSE)
+    clause["short"]["tape_state"].update(
+        disarm_above_pct=0.5, disarm_hard_above_pct=2.0,
+        disarm_confirm_bars=raw)
+    return clause
+
+
+@pytest.mark.parametrize("raw", [
+    "2.0", "2.0000000000000001", Decimal("2.0000000000000001"),
+])
+def test_strict_disarm_integer_parsing_is_consistent(raw):
+    clause = _disarm_clause(raw)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(ONE_HIST, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(ONE_HIST, clause)
+
+
+def test_strict_disarm_integer_normalization_matches_stamp():
+    for raw in (2, 2.0, "2"):
+        clause = _disarm_clause(raw)
+        admit, why, _ = _direct(ONE_HIST, clause)
+        assert admit and "deep=15.0h+" in why and "shallow=11.0h+" in why
+        assert _real(ONE_HIST, clause)["pass"] is True
+
+
+@pytest.mark.parametrize("key,bad", [
+    ("disarm_above_pct", float("nan")),
+    ("disarm_hard_above_pct", float("nan")),
+    ("deep_arm_pct", True),
+    ("deep_arm_clock_h", float("inf")),
+])
+def test_direct_strict_arms_validates_config(key, bad):
+    cfg = dict(TAPE)
+    cfg[key] = bad
+    with pytest.raises(SnapshotOnlyMarketError):
+        risk_gates.tape_state_arms(
+            VALID, cfg, band_max=0.0, strict=True)
+
+
+@pytest.mark.parametrize("history", [
+    123, 1.5, True, {bar: None for bar in VALID}, set(VALID),
+])
+def test_raw_history_containers_are_rejected_before_list_conversion(history):
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(history)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(history)
+
+
+@pytest.mark.parametrize("stamp", [
+    str(VALID[-1][0]) + ".0000001",
+    Decimal(str(VALID[-1][0]) + ".0000001"),
+])
+def test_fractional_history_timestamps_are_rejected(stamp):
+    hist = list(VALID)
+    hist[-1] = (stamp, hist[-1][1])
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(hist)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(hist)
+
+
+@pytest.mark.parametrize("close", [
+    1e308, float.fromhex("0x1.fffffffffffffp+1023"),
+])
+def test_derived_tape_drift_overflow_is_rejected(close):
+    hist = VALID + [(VALID[-1][0] + H, close)]
+    clause = copy.deepcopy(CLAUSE)
+    clause["short"]["tape_state"]["disarm_above_pct"] = None
+    clause["short"]["tape_state"]["disarm_hard_above_pct"] = None
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(hist, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(hist, clause)
+
+
+def _quality_real(window_steps):
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "quality": {"max_chronos_tail_pct": 500.0},
+    }}
+    ctx = _ctx(clause)
+    ctx.decision_signal_snapshot = {
+        "chronos": SimpleNamespace(error=None, q90_path_pct=[1.0] * 6),
+    }
+    config = {
+        "runner_entry_gate": {"allow_shorts": True},
+        "chronos_signal": {"enabled": True},
+        "chronos_tail_trigger_gate": {"window_steps": window_steps},
+    }
+    snapshot = {"tape_cache": ({"drift": -1.5, "net6h": 0.0}, time.time())}
+    with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
+        return risk_gates._state_conf_admission(
+            ctx, config, {"pass": False, "reason": "original block"}, 0.65)
+
+
+@pytest.mark.parametrize("raw", [
+    "6.0000000000000001", Decimal("6.0000000000000001"), 1.5, True,
+])
+def test_chronos_window_steps_require_exact_integers(raw):
+    with pytest.raises(SnapshotOnlyMarketError):
+        _quality_real(raw)
+
+
+def test_chronos_window_integer_string_remains_valid():
+    assert _quality_real("6")["pass"] is True

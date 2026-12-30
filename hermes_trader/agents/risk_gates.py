@@ -506,23 +506,13 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
     carry 'x' (past clock), so widening deep/shallow_arm_clock_h admits exactly zero
     and the disarm rule is the only arm door left.
     """
-    if strict and btc_history is not None:
+    if strict:
         from hermes_trader.client.hl_client import SnapshotOnlyMarketError
-        if not isinstance(btc_history, (list, tuple)):
-            raise SnapshotOnlyMarketError(
-                "state-admission tape history snapshot has an invalid container")
+        tape_cfg = _normalize_tape_state_snapshot_config(tape_cfg)
         if band_max is not None:
-            _state_admission_snapshot_input(band_max, "tape_state.band_max")
-        for _bar in btc_history:
-            if not isinstance(_bar, (list, tuple)) or len(_bar) != 2:
-                raise SnapshotOnlyMarketError(
-                    "state-admission tape history entry is malformed")
-            _timestamp = _state_admission_snapshot_input(
-                _bar[0], "tape_history_timestamp")
-            _state_admission_snapshot_input(_bar[1], "tape_history_close")
-            if not _timestamp.is_integer():
-                raise SnapshotOnlyMarketError(
-                    "state-admission tape history timestamp is not integral")
+            band_max = _state_admission_snapshot_input(
+                band_max, "tape_state.band_max")
+        btc_history = _validate_tape_state_snapshot_history(btc_history)
     if not btc_history or len(btc_history) < 30:
         return None
     try:
@@ -533,7 +523,17 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
         for t, c in hist:
             j = bisect.bisect_right(times, t - 86_400_000) - 1
             if j >= 0 and hist[j][1] > 0:
-                series.append((t, (c - hist[j][1]) / hist[j][1] * 100.0))
+                if strict:
+                    _delta = c - hist[j][1]
+                    if (not math.isfinite(_delta)
+                            or not math.isfinite(_delta * 100.0)):
+                        raise SnapshotOnlyMarketError(
+                            "state-admission derived tape drift overflows")
+                drift = (c - hist[j][1]) / hist[j][1] * 100.0
+                if strict and not math.isfinite(drift):
+                    raise SnapshotOnlyMarketError(
+                        "state-admission derived tape drift is non-finite")
+                series.append((t, drift))
         if not series:
             return None
         now_ms = series[-1][0]
@@ -547,6 +547,8 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
                              ("confirm_bars", "disarm_confirm_bars")):
                 if _pk in disarm_probe:
                     _src[_ck] = disarm_probe[_pk]
+        if strict:
+            _src = _normalize_tape_state_snapshot_config(_src)
         top = _src.get("disarm_above_pct", band_max)
         if top is not None:
             top = float(top)
@@ -563,17 +565,16 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
                 if _conf_raw is None:
                     conf = 1
                 else:
-                    _conf_num = _state_admission_snapshot_input(
+                    _conf_num = _state_admission_snapshot_integer(
                         _conf_raw, "tape_state.disarm_confirm_bars")
                     # The persistence run must be observable in the available
                     # series; a huge finite count otherwise silently disables
                     # the protective disarm by making persistence impossible.
-                    if (not _conf_num.is_integer()
-                            or not 1 <= _conf_num <= len(series)):
+                    if not 1 <= _conf_num <= len(series):
                         raise SnapshotOnlyMarketError(
                             "state-admission disarm_confirm_bars is outside "
                             "the available integer range")
-                    conf = int(_conf_num)
+                    conf = _conf_num
             else:
                 try:
                     conf = max(1, int(_src.get("disarm_confirm_bars", 1)))
@@ -948,6 +949,34 @@ def _state_admission_snapshot_number(value: Any, label: str) -> float:
     return number
 
 
+def _state_admission_snapshot_integer(value: Any, label: str) -> int:
+    """Parse an exact integer without float-rounding a malformed value."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+    try:
+        if isinstance(value, bool):
+            raise ValueError("boolean is not an integer input")
+        if isinstance(value, str):
+            # Match int(raw)'s exact lexical behavior: "2" is valid, while
+            # "2.0" and near-fraction strings are not silently truncated.
+            number = int(value)
+        elif isinstance(value, int):
+            number = value
+        elif isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                raise ValueError("non-integral float")
+            number = int(value)
+        else:
+            number = int(value)
+            # Decimal and similar numeric values must not be truncated when
+            # they are mathematically fractional.
+            if value != number:
+                raise ValueError("non-integral numeric value")
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} snapshot is not an exact integer") from exc
+    return number
+
+
 def _state_admission_snapshot_input(value: Any, label: str) -> float:
     """Validate a raw snapshot producer value without coercing it to a gap."""
     try:
@@ -974,6 +1003,47 @@ def _state_admission_snapshot_tenth(value: float, label: str) -> float:
         raise SnapshotOnlyMarketError(
             f"state-admission {label} derived value is non-finite")
     return result
+
+
+def _normalize_tape_state_snapshot_config(tape_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Return one validated representation for strict stamp and arm reads."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+    if not isinstance(tape_cfg, dict):
+        raise SnapshotOnlyMarketError(
+            "state-admission tape_state snapshot is malformed")
+    out = dict(tape_cfg)
+    for key in (
+            "deep_arm_pct", "deep_arm_clock_h",
+            "shallow_arm_pct", "shallow_arm_clock_h",
+            "disarm_above_pct", "disarm_hard_above_pct"):
+        raw = out.get(key)
+        if raw is not None:
+            out[key] = _state_admission_snapshot_input(raw, f"tape_state.{key}")
+    raw_count = out.get("disarm_confirm_bars")
+    if raw_count is not None:
+        out["disarm_confirm_bars"] = _state_admission_snapshot_integer(
+            raw_count, "tape_state.disarm_confirm_bars")
+    return out
+
+
+def _validate_tape_state_snapshot_history(btc_history: Any) -> Optional[List[Any]]:
+    """Validate and normalize raw history before stamping or arm evaluation."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+    if btc_history is None:
+        return None
+    if not isinstance(btc_history, (list, tuple)):
+        raise SnapshotOnlyMarketError(
+            "state-admission tape history snapshot has an invalid container")
+    out: List[Any] = []
+    for bar in btc_history:
+        if not isinstance(bar, (list, tuple)) or len(bar) != 2:
+            raise SnapshotOnlyMarketError(
+                "state-admission tape history entry is malformed")
+        timestamp = _state_admission_snapshot_integer(
+            bar[0], "tape_history_timestamp")
+        close = _state_admission_snapshot_input(bar[1], "tape_history_close")
+        out.append((timestamp, close))
+    return out
 
 
 def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
@@ -1149,6 +1219,11 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             _st = ""
             _tapecfg = sub.get("tape_state") if isinstance(sub.get("tape_state"), dict) else None
             if _tapecfg is not None:
+                if strict_snapshot and bool(_tapecfg.get("require_arm", False)):
+                    _tapecfg = _normalize_tape_state_snapshot_config(_tapecfg)
+                    analysis = dict(analysis)
+                    analysis["btc_history_1h"] = _validate_tape_state_snapshot_history(
+                        analysis.get("btc_history_1h"))
                 _st = " tape [" + tape_state_stamp(
                     analysis.get("btc_history_1h"), _tapecfg, band_max=_mx) + "]"
             # Arm GATE (t_860f95f8, 2026-10-30, owner ruling): the short band
@@ -1163,19 +1238,6 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # crossing evidence, so no-history/malformed = ARM-SKIP (the
             # stamp stays fail-open because it is log-only; a gate is not).
             if _tapecfg is not None and bool(_tapecfg.get("require_arm", False)):
-                if strict_snapshot:
-                    # Validate every numeric arm/disarm input before float()
-                    # can turn bool/NaN/inf into a comparison that disarms the
-                    # protective gate.  None disables an optional disarm leg.
-                    for _key in (
-                            "deep_arm_pct", "deep_arm_clock_h",
-                            "shallow_arm_pct", "shallow_arm_clock_h",
-                            "disarm_above_pct", "disarm_hard_above_pct",
-                            "disarm_confirm_bars"):
-                        _raw = _tapecfg.get(_key)
-                        if _raw is not None:
-                            _state_admission_snapshot_input(
-                                _raw, f"tape_state.{_key}")
                 if strict_snapshot:
                     _arms = tape_state_arms(
                         analysis.get("btc_history_1h"), _tapecfg, band_max=_mx,
@@ -5221,12 +5283,11 @@ def _prepare_state_admission_snapshot(
                     if raw_steps is None:
                         steps = 6
                     else:
-                        steps_value = _state_admission_snapshot_input(
+                        steps = _state_admission_snapshot_integer(
                             raw_steps, "chronos_tail_trigger_gate.window_steps")
-                        if not steps_value.is_integer() or steps_value < 1:
+                        if steps < 1:
                             raise SnapshotOnlyMarketError(
                                 "state-admission chronos window_steps is invalid")
-                        steps = int(steps_value)
                     path = getattr(sig, "q90_path_pct", None)
                     if path is not None and not isinstance(path, (list, tuple)):
                         raise SnapshotOnlyMarketError(

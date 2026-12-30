@@ -780,7 +780,14 @@ def btc_tape_history(count: int = 216, force: bool = False) -> Optional[list]:
         history = _snapshot_cached(
             "tape_hist_cache", _TAPE_HIST_TTL_S,
             "BTC tape-history snapshot")
-        return list(history) if history is not None else None
+        if history is None:
+            return None
+        # Do not let list() turn a malformed mapping/set/scalar into a valid
+        # history before the strict admission validator sees it.
+        if not isinstance(history, (list, tuple)):
+            raise SnapshotOnlyMarketError(
+                "BTC tape-history snapshot has an invalid container")
+        return list(history)
     now = time.time()
     cached, ts = _tape_hist_cache
     if not force and cached is not None and (now - ts) < _TAPE_HIST_TTL_S:
