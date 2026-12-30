@@ -867,6 +867,18 @@ def test_nested_snapshot_validator_accepts_valid_confidence_floor(floor):
     assert _validate_decision_profile_snapshot(snapshot) is None
 
 
+def test_nested_snapshot_validator_rejects_underflow_sentinel():
+    from hermes_trader.agents.config_store import JsonUnderflowFloat
+    from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
+    snapshot = {
+        "config": {"mode": "shadow"}, "primary_profile": {},
+        "duelist_profile": {},
+        "confidence_floor": JsonUnderflowFloat("1e-999"),
+    }
+    assert _validate_decision_profile_snapshot(snapshot) == (
+        "decision_profile_snapshot_confidence_floor_invalid")
+
+
 @pytest.mark.parametrize("raw", [False, True, float("nan"), 10**400])
 def test_resolver_malformed_confidence_floor_cannot_bypass_nested_gate(
         monkeypatch, raw):
@@ -912,6 +924,35 @@ def test_resolver_numeric_zero_confidence_floor_preserves_gate_off(monkeypatch):
     ctx.decision_signal_snapshot = {}
     result = risk_gates.eval_all_gates(ctx, snapshot["config"])
     assert result["results"]["confidence"]["pass"] is True
+
+
+def test_underflow_config_cannot_disable_nested_confidence_gate(
+        tmp_path, monkeypatch):
+    from hermes_trader.agents import (
+        config_store, executor, hyperfeed, market_regime, risk_gates,
+    )
+
+    config_path = tmp_path / "agent.json"
+    config_path.write_text('{"mode":"shadow","min_ai_confidence":1e-999}')
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
+    config = config_store.read_agent_config()
+    assert isinstance(config["min_ai_confidence"], config_store.JsonUnderflowFloat)
+    snapshot = executor._resolve_decision_snapshot(
+        {"side": "long", "primary_model": "seat", "duelist_at_entry": {}},
+        config, cached_primary_profile={})
+    assert snapshot["confidence_floor"] == 0.8
+
+    monkeypatch.setattr(risk_gates, "_preflight_snapshot_market", lambda *args: None)
+    monkeypatch.setattr(market_regime, "detect_regime", lambda coin: "neutral")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
+    ctx = _snapshot_state_ctx({}, confidence=0.70)
+    ctx.decision_profile_snapshot = snapshot
+    ctx.decision_signal_snapshot = {}
+    result = risk_gates.eval_all_gates(ctx, snapshot["config"])
+    assert result["results"]["confidence"]["pass"] is False
+    assert result["blocked"] is True
 
 
 @pytest.mark.parametrize("floor", [-1.0, 10**400])
@@ -2234,6 +2275,36 @@ def _run_snapshot_eval_without_state_preparation(
     monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
     monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
     return risk_gates.eval_all_gates(ctx, config)
+
+
+@pytest.mark.parametrize("raw", [
+    False, True, -1.0, float("-inf"), float("nan"), 10**400, "1e-999",
+])
+def test_nested_aligned_confidence_override_rejects_malformed(monkeypatch, raw):
+    config = {
+        "runner_entry_gate": {"allow_shorts": True},
+        "aligned_min_conf": raw,
+    }
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.70)
+    with pytest.raises(ValueError, match="aligned_min_conf_invalid"):
+        _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, regime="up", floor=0.80)
+
+
+@pytest.mark.parametrize("raw,expected_pass", [
+    (0.0, True), (0.65, True), ("0.65", True),
+    (1.0, False), (None, False),
+])
+def test_nested_aligned_confidence_override_preserves_valid_controls(
+        monkeypatch, raw, expected_pass):
+    config = {
+        "runner_entry_gate": {"allow_shorts": True},
+        "aligned_min_conf": raw,
+    }
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.70)
+    results = _run_snapshot_eval_without_state_preparation(
+        monkeypatch, ctx, config, regime="up", floor=0.80)
+    assert results["results"]["confidence"]["pass"] is expected_pass
 
 
 def test_aligned_confidence_pass_never_prepares_state_clause(monkeypatch):

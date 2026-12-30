@@ -109,6 +109,21 @@ def test_malformed_general_confidence_floor_falls_through(raw):
         {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
 
 
+@pytest.mark.parametrize("raw", [
+    config_store.JsonUnderflowFloat("1e-999"),
+    "1e-999", "-1e-999", "1e-324",
+])
+def test_underflow_confidence_floor_falls_through(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+
+
+@pytest.mark.parametrize("raw", [0.0, "0.0", "0e-999", "-0.0"])
+def test_explicit_zero_confidence_floor_remains_gate_off(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.0, "general")
+
+
 def test_numeric_zero_general_confidence_floor_remains_gate_off():
     assert config_store.effective_conf_floor(
         {"min_ai_confidence": 0.0}, "long", "") == (0.0, "general")

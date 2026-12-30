@@ -47,6 +47,22 @@ class JsonUnderflowFloat(float):
         return self.lexeme
 
 
+def is_nonzero_underflow(raw: Any) -> bool:
+    """Identify numeric values or lexemes that float() turns into zero."""
+    if isinstance(raw, JsonUnderflowFloat):
+        return True
+    if not isinstance(raw, str):
+        return False
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if value != 0.0:
+        return False
+    significand = raw.strip().lower().split("e", 1)[0]
+    return any(char in "123456789" for char in significand)
+
+
 _NEUTRAL_ALIASES = {
     "neutralCrowdedWithMinConf": "neutral_crowded_with_min_conf",
     "neutralCrowdedWithShadow": "neutral_crowded_with_shadow",
@@ -460,7 +476,7 @@ def effective_conf_floor(
     side" is expressed by deleting the key, not by setting 0.
     """
     def _num(raw: Any, allow_zero: bool = False) -> Any:
-        if isinstance(raw, bool):
+        if isinstance(raw, bool) or is_nonzero_underflow(raw):
             return None
         try:
             val = float(raw)

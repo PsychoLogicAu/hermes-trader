@@ -19,6 +19,7 @@ from hermes_trader.agents.config_store import (
     effective_conf_floor,
     is_json_number_lexeme,
     is_neutral_config_key,
+    is_nonzero_underflow,
     read_model_profile_for_model,
 )
 
@@ -315,7 +316,8 @@ def _validate_decision_profile_snapshot(snapshot: Any) -> Optional[str]:
         if not isinstance(snapshot.get(key), dict):
             return f"decision_profile_snapshot_{key}_invalid"
     floor = snapshot.get("confidence_floor")
-    if isinstance(floor, bool) or not isinstance(floor, (int, float)):
+    if (isinstance(floor, bool) or not isinstance(floor, (int, float))
+            or is_nonzero_underflow(floor)):
         return "decision_profile_snapshot_confidence_floor_invalid"
     try:
         floor_value = float(floor)
@@ -947,6 +949,9 @@ def _state_admission_snapshot_number(value: Any, label: str) -> float:
     if value is None or isinstance(value, bool):
         raise SnapshotOnlyMarketError(
             f"state-admission {label} snapshot is missing or boolean")
+    if is_nonzero_underflow(value):
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} snapshot is malformed")
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -966,6 +971,8 @@ def _state_admission_snapshot_integer(value: Any, label: str) -> int:
     try:
         if isinstance(value, bool):
             raise ValueError("boolean is not an integer input")
+        if is_nonzero_underflow(value):
+            raise ValueError("underflow is not an integer input")
         if isinstance(value, str):
             # Match int(raw)'s exact lexical behavior: "2" is valid, while
             # "2.0" and near-fraction strings are not silently truncated.
@@ -5614,6 +5621,21 @@ def eval_all_gates(
     # selloffs (e.g. SOL SHORT 0.72 / -6.3% / $399M blocked). Demand full
     # conviction only to fight the trend (neutral/counter-trend keep the default).
     aligned_min_conf = effective_config.get("aligned_min_conf")
+    if require_snapshot and aligned_min_conf is not None:
+        if (isinstance(aligned_min_conf, bool)
+                or is_nonzero_underflow(aligned_min_conf)):
+            raise ValueError(
+                "decision_profile_snapshot_aligned_min_conf_invalid")
+        try:
+            aligned_value = float(aligned_min_conf)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "decision_profile_snapshot_aligned_min_conf_invalid") from exc
+        if (not math.isfinite(aligned_value)
+                or not 0.0 <= aligned_value <= 1.0):
+            raise ValueError(
+                "decision_profile_snapshot_aligned_min_conf_invalid")
+        aligned_min_conf = aligned_value
     if aligned_min_conf is not None:
         try:
             from hermes_trader.agents.market_regime import detect_regime
