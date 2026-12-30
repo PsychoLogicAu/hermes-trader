@@ -234,14 +234,16 @@ def test_missing_net6h_remains_inert():
 _MISSING = object()
 
 
-def _quality_real(window_steps=6, *, tail_cfg=_MISSING):
+def _quality_real(window_steps=6, *, tail_cfg=_MISSING, chronos_path=_MISSING):
     clause = {"shadow": False, "short": {
         "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
         "quality": {"max_chronos_tail_pct": 500.0},
     }}
     ctx = _ctx(clause)
+    if chronos_path is _MISSING:
+        chronos_path = [1.0] * 6
     ctx.decision_signal_snapshot = {
-        "chronos": SimpleNamespace(error=None, q90_path_pct=[1.0] * 6),
+        "chronos": SimpleNamespace(error=None, q90_path_pct=chronos_path),
     }
     if tail_cfg is _MISSING:
         tail_cfg = {"window_steps": window_steps}
@@ -272,3 +274,16 @@ def test_chronos_window_integer_string_remains_valid():
 def test_falsy_chronos_tail_config_is_rejected(raw):
     with pytest.raises(SnapshotOnlyMarketError):
         _quality_real(tail_cfg=raw)
+
+
+@pytest.mark.parametrize("path", [
+    [1.0] * 6 + ["bad"], [1.0] * 6 + [None], [1.0, "bad"], [1.0, True],
+])
+def test_chronos_validates_all_present_path_items(path):
+    with pytest.raises(SnapshotOnlyMarketError):
+        _quality_real(chronos_path=path)
+
+
+def test_chronos_valid_extra_item_does_not_expand_window():
+    assert _quality_real(
+        chronos_path=[1.0] * 6 + [100.0])["pass"] is True

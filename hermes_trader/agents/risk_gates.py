@@ -5310,18 +5310,24 @@ def _prepare_state_admission_snapshot(
                             raise SnapshotOnlyMarketError(
                                 "state-admission chronos window_steps is invalid")
                     path = getattr(sig, "q90_path_pct", None)
-                    if path is not None and not isinstance(path, (list, tuple)):
-                        raise SnapshotOnlyMarketError(
-                            "state-admission chronos_tail_pct snapshot must be "
-                            "a list or tuple of numbers")
-                    if path and len(path) >= steps:
+                    if path is not None:
+                        if not isinstance(path, (list, tuple)):
+                            raise SnapshotOnlyMarketError(
+                                "state-admission chronos_tail_pct snapshot must be "
+                                "a list or tuple of numbers")
+                        # Validate every present producer item, including items
+                        # outside the evaluated window; only the maximum uses
+                        # the configured prefix.
                         path_values = [
                             _state_admission_snapshot_input(
                                 item, "chronos_tail_pct")
-                            for item in path[:steps]
+                            for item in path
                         ]
+                    else:
+                        path_values = []
+                    if path_values and len(path_values) >= steps:
                         value = _state_admission_snapshot_tenth(
-                            max(path_values), "chronos_tail_pct")
+                            max(path_values[:steps]), "chronos_tail_pct")
                 else:
                     median = getattr(sig, "median_pct", None)
                     if median is not None:
