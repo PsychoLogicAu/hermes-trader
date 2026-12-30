@@ -60,7 +60,8 @@ logger = logging.getLogger(__name__)
 
 _CACHE_DIR = Path.home() / ".hermes" / "universe_cache"
 if not (_decision_account_capture_active()
-        or _decision_snapshot_capture_active()):
+        or _decision_snapshot_capture_active()
+        or _candle_read_only()):
     _CACHE_DIR.mkdir(parents=True, exist_ok=True)
 _UNIVERSE_CACHE_PATH = _CACHE_DIR / "meta.json"
 _SPOT_CACHE_PATH = _CACHE_DIR / "spot_meta.json"

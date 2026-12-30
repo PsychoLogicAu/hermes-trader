@@ -407,8 +407,11 @@ class AgentMemory:
             return 0.0
         import time as _t
         remaining = (int(exp) - int(_t.time() * 1000)) / 60_000
-        if remaining <= 0:
-            self._cooldowns.pop(coin, None)
+        if remaining <= 0.0:
+            # This getter is also called inside read-only decision snapshots.
+            # Expired entries are harmless history; never mutate persistent
+            # state from a read-only getter (the normal mutation paths own
+            # cleanup).
             return 0.0
         return remaining
 

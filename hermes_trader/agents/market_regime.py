@@ -164,7 +164,12 @@ def classify_asset(coin: str) -> AssetClass:
         if tickers and bare in tickers:
             return "crypto"
         if namespaced:
-            # Preserve the legacy proven-empty/unknown fallback without I/O.
+            # An empty/missing captured set is not evidence that an unknown
+            # namespaced market is equity.  Only a non-empty captured universe
+            # can support the legacy unknown-namespaced fallback.
+            if not tickers:
+                raise SnapshotOnlyMarketError(
+                    f"asset-class snapshot is unavailable for {raw}")
             return "equity"
         # Bare unknown tickers are main-dex crypto by contract.
         return "crypto"

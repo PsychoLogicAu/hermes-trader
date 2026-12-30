@@ -1096,9 +1096,10 @@ def _capture_decision_signal_cache_raw(coin: str) -> Dict[str, Any]:
         try:
             module = importlib.import_module(module_name)
             entry = module._cache.get(coin)
-            # Keep the signal object itself immutable/shared with the legacy
-            # cache handoff; copy only the cache entry container.
-            raw[key] = dict(entry) if isinstance(entry, dict) else None
+            # Freeze both the entry container and its nested signal/list data.
+            # A shallow dict copy still lets deferred workers mutate the cached
+            # signal while a decision snapshot is being evaluated.
+            raw[key] = copy.deepcopy(entry) if isinstance(entry, dict) else None
         except Exception as exc:
             raw[key] = {"error": f"{type(exc).__name__}: {exc}"}
     return raw
@@ -2632,30 +2633,36 @@ def _emit_runner_shadow_accrual(
     """Emit exactly one dedicated, joinable line for a rejected decision."""
     import json
 
+    def field(value, default, limit=1000):
+        text = _shadow_log_text(value, default)
+        if len(text) > limit:
+            return text[:limit] + " … [truncated]"
+        return text
+
     if not isinstance(accrual, dict):
         accrual = {"status": "error", "error": "malformed_accrual_record"}
-    coin = _shadow_log_text(analysis.get("coin"), "unknown")
-    side = _shadow_log_text(analysis.get("side", "long") or "long", "long").upper()
-    analysis_id = _shadow_log_text(analysis.get("id"), "na")
+    coin = field(analysis.get("coin"), "unknown")
+    side = field(analysis.get("side", "long") or "long", "long").upper()
+    analysis_id = field(analysis.get("id"), "na")
     parts = [
         f"[gate][RUNNER-REJECTED][SHADOW] FULL-GATE ACCRUAL {coin} {side}",
         f"analysis_id={analysis_id}",
-        f"runner={_shadow_log_text(runner_block, 'runner_gate_blocked')}",
-        f"status={accrual.get('status', 'error')}",
+        f"runner={field(runner_block, 'runner_gate_blocked')}",
+        f"status={field(accrual.get('status', 'error'), 'error')}",
     ]
     if accrual.get("reason"):
-        parts.append(f"downstream={_shadow_log_text(accrual['reason'], 'unknown')}")
+        parts.append(f"downstream={field(accrual['reason'], 'unknown')}")
     if accrual.get("error"):
-        parts.append(f"error={_shadow_log_text(accrual['error'], 'unknown')}")
+        parts.append(f"error={field(accrual['error'], 'unknown')}")
     if accrual.get("blocked_by"):
         blocked = "; ".join(str(item) for item in accrual["blocked_by"])
-        parts.append(f"blocked_by={_shadow_log_text(blocked, 'none')}")
+        parts.append(f"blocked_by={field(blocked, 'none')}")
     if accrual.get("gate_results"):
         try:
             rendered = json.dumps(accrual["gate_results"], sort_keys=True, default=str)
         except Exception:
             rendered = str(accrual["gate_results"])
-        parts.append(f"gate_results={_shadow_log_text(rendered, '{}')}")
+        parts.append(f"gate_results={field(rendered, '{}')}")
     occupancy = accrual.get("occupancy") or {}
     if occupancy:
         parts.append(
@@ -2673,9 +2680,9 @@ def _emit_runner_shadow_accrual(
             f"replacement=rotate:{replacement.get('should_rotate')} "
             f"evict:{replacement.get('evict_coin')} "
             f"roe:{replacement.get('evict_roe_pct')} "
-            f"reason:{_shadow_log_text(replacement.get('reason'), 'none')}")
+            f"reason:{field(replacement.get('reason'), 'none')}")
     elif accrual.get("replacement_error"):
-        parts.append(f"replacement_error={_shadow_log_text(accrual['replacement_error'], 'unknown')}")
+        parts.append(f"replacement_error={field(accrual['replacement_error'], 'unknown')}")
     else:
         parts.append("replacement=none")
     daily = accrual.get("daily") or {}
@@ -2689,7 +2696,10 @@ def _emit_runner_shadow_accrual(
             f"suspect:{daily.get('last_read_suspect', False)}")
     parts.append(f"rotation_retry={accrual.get('rotation_retry', False)}")
     parts.append("— NOT executing")
-    logger.warning(" ".join(parts))
+    message = _shadow_log_text(" ".join(parts), "accrual")
+    if len(message) > 9000:
+        message = message[:9000] + " … [truncated]"
+    logger.warning(message)
 
 
 def _flush_deferred_signal_warmup(fn):

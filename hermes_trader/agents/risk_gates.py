@@ -894,8 +894,27 @@ def clause_slot_budget_check(
     return budget
 
 
+def _state_admission_snapshot_number(value: Any, label: str) -> float:
+    """Validate one required numeric input for a nested snapshot evaluation."""
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+    if value is None or isinstance(value, bool):
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} snapshot is missing or boolean")
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        # Malformed configuration retains the clause's legacy inert-skip
+        # behavior.  Missing/boolean/non-finite values above are the nested
+        # snapshot errors that must not become an apparent admission.
+        raise ValueError(f"state-admission {label} snapshot is malformed") from exc
+    if not math.isfinite(number):
+        raise SnapshotOnlyMarketError(
+            f"state-admission {label} snapshot is non-finite")
+    return number
+
+
 def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
-                    allow_shorts: bool):
+                    allow_shorts: bool, *, strict_snapshot: bool = False):
     """Model-profile state-admission clause (kanban t_1999904f, 2026-10-17;
     re-keyed to tape 2026-10-25, kanban t_05afd186).
 
@@ -981,8 +1000,19 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
     _sh = clause_cfg.get("shadow", True)
     shadow = _as_shadow(_sh)
     side = str(analysis.get("side") or "").lower()
+
+    def _number(value: Any, label: str, *, zero_if_none: bool = False) -> float:
+        if zero_if_none and value is None:
+            value = 0.0
+        if strict_snapshot:
+            return _state_admission_snapshot_number(value, label)
+        return float(value or 0) if zero_if_none else float(value)
+
     try:
-        conf = float(analysis.get("confidence", 0) or 0)
+        if strict_snapshot:
+            conf = _number(analysis.get("confidence", 0), "confidence")
+        else:
+            conf = float(analysis.get("confidence", 0) or 0)
         if side == "long":
             sub = clause_cfg.get("long")
             if not isinstance(sub, dict):
@@ -995,16 +1025,18 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                 return False, "dailyMover fired (crowded-extension class)", shadow
             # Negative floors are nonsense: clamp (config-authoring guard,
             # 2026-10-31 review) so a typo can never widen the rescue envelope.
-            min_conf = max(0.0, float(sub.get("min_conf", 0.0) or 0.0))
+            min_conf = max(0.0, _number(
+                sub.get("min_conf", 0.0), "min_conf", zero_if_none=True))
             if conf < min_conf:
                 return False, f"conf {conf:.2f} < clause sanity floor {min_conf:.2f}", shadow
             _mx = sub.get("btc24_max_pct")
             if _mx is None:
                 return False, "long tape key unset (btc24_max_pct) (inert)", shadow
             drift = analysis.get("btc_drift_24h")
-            if drift is None:
+            if drift is None and not strict_snapshot:
                 return False, "no BTC trail-24h drift read (inert)", shadow
-            _mx = float(_mx)
+            _mx = _number(_mx, "btc24_max_pct")
+            drift = _number(drift, "btc_drift_24h")
             if float(drift) > _mx:
                 return False, (f"TAPE-SKIP: BTC trail-24h drift {float(drift):+.2f}% > "
                                f"clause max {_mx:+.1f}% "
@@ -1021,7 +1053,8 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             shadow = _as_shadow(sub.get("shadow", _sh))
             # Negative floors are nonsense: clamp (config-authoring guard,
             # 2026-10-31 review) so a typo can never widen the rescue envelope.
-            min_conf = max(0.0, float(sub.get("min_conf", 0.0) or 0.0))
+            min_conf = max(0.0, _number(
+                sub.get("min_conf", 0.0), "min_conf", zero_if_none=True))
             if conf < min_conf:
                 return False, f"conf {conf:.2f} < clause sanity floor {min_conf:.2f}", shadow
             _mn, _mx = sub.get("btc24_min_pct"), sub.get("btc24_max_pct")
@@ -1030,10 +1063,12 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                 return False, ("short tape keys unset "
                                "(btc24_min_pct/btc24_max_pct) (inert)"), shadow
             drift = analysis.get("btc_drift_24h")
-            if drift is None:
+            if drift is None and not strict_snapshot:
                 # fail-open: no BTC tape read (a gap never triggers a rescue)
                 return False, "no BTC trail-24h drift read (inert)", shadow
-            _mn, _mx = float(_mn), float(_mx)
+            _mn = _number(_mn, "btc24_min_pct")
+            _mx = _number(_mx, "btc24_max_pct")
+            drift = _number(drift, "btc_drift_24h")
             if not (_mn <= float(drift) < _mx):
                 return False, (f"TAPE-SKIP: BTC trail-24h drift {float(drift):+.2f}% outside "
                                f"clause window [{_mn:+.1f}, {_mx:+.1f})% "
@@ -1093,10 +1128,17 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # a protective refusal never fires off a data gap
             # (gate-knob §5 observation polarity); rollback = delete
             # the key (hot, profile file, no restart).
-            _rec = None if isinstance(sub.get("net6h_recovery_max_pct"), bool) \
-                else _as_finite_float(sub.get("net6h_recovery_max_pct"))
+            if strict_snapshot and sub.get("net6h_recovery_max_pct") is not None:
+                _rec = _number(sub.get("net6h_recovery_max_pct"),
+                               "net6h_recovery_max_pct")
+            else:
+                _rec = None if isinstance(sub.get("net6h_recovery_max_pct"), bool) \
+                    else _as_finite_float(sub.get("net6h_recovery_max_pct"))
             if _rec is not None:
-                _leg = _as_finite_float(analysis.get("btc_net_6h"))
+                if strict_snapshot and analysis.get("btc_net_6h") is not None:
+                    _leg = _number(analysis.get("btc_net_6h"), "btc_net_6h")
+                else:
+                    _leg = _as_finite_float(analysis.get("btc_net_6h"))
                 if _leg is not None and _leg > _rec:
                     return False, (f"RECOVERY-SKIP: BTC 6h net {_leg:+.2f}% > "
                                    f"recovery ceiling {_rec:+.2f}% (24h anchor "
@@ -1130,7 +1172,9 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                     if _val is None:
                         return False, (f"QUALITY-SKIP: no {_lbl} read "
                                        f"(inert, conf {conf:.2f})" + _st), shadow
-                    if float(_val) > float(_lim):
+                    _val = _number(_val, _ka)
+                    _lim = _number(_lim, _kq)
+                    if _val > _lim:
                         return False, (f"QUALITY-SKIP: {_lbl} {float(_val):+.2f} "
                                        f"> max {float(_lim):+.2f} (conf {conf:.2f})"
                                        + _st), shadow
@@ -1423,6 +1467,7 @@ def _state_conf_admission(ctx: GateContext, cfg: Dict[str, Any],
         _sa,
         clause,
         bool((cfg.get("runner_entry_gate") or {}).get("allow_shorts", False)),
+        strict_snapshot=require_snapshot,
     )
     _tag = f"{ctx.coin} {str(getattr(ctx, 'trade_side', '')).upper()}"
     if admit:
@@ -4872,7 +4917,7 @@ def _prepare_state_admission_snapshot(
     base = {
         "coin": getattr(ctx, "coin", "") or "",
         "side": side,
-        "confidence": getattr(ctx, "confidence", 0) or 0,
+        "confidence": getattr(ctx, "confidence", 0),
         "daily_move_pct": getattr(ctx, "daily_move_pct", None),
         "daily_mover_fired": bool(getattr(ctx, "daily_mover_fired", False)),
     }
@@ -4883,7 +4928,8 @@ def _prepare_state_admission_snapshot(
 
     def _pure(analysis: Dict[str, Any], clause_cfg: Dict[str, Any]):
         try:
-            return state_admission(analysis, clause_cfg, allow_shorts)
+            return state_admission(
+                analysis, clause_cfg, allow_shorts, strict_snapshot=True)
         except (TypeError, ValueError, OverflowError):
             sub = clause_cfg.get(side) if isinstance(clause_cfg.get(side), dict) else {}
             return False, "malformed clause values (inert)", _shadow_for(sub)

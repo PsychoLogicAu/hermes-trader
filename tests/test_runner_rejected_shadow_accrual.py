@@ -900,8 +900,8 @@ def _fixture_signal(value):
     )
 
 
-def test_outer_probe_cache_only_signals_are_shared_with_gate_and_attachments(monkeypatch):
-    """Warm decision caches are reused without any nested signal compute."""
+def test_outer_probe_cache_only_signals_are_value_equivalent_with_gate_and_attachments(monkeypatch):
+    """Warm decision caches are reused without nested compute or aliasing."""
     from hermes_trader.agents import (
         chronos3_signal, chronos_signal, expert_select, risk_gates, shadow_signals,
         timesfm_signal, tirex_signal, tirex2_signal, timestral_signal,
@@ -971,12 +971,9 @@ def test_outer_probe_cache_only_signals_are_shared_with_gate_and_attachments(mon
         assert ctx.chronos3_median_pct == 2.0
         assert ctx.timesfm_median_pct == 3.0
         assert ctx.timestral_q10_path_pct == [4.0] * 6
-        assert snapshot["chronos"] is signals["chronos"]
-        assert snapshot["chronos3"] is signals["chronos3"]
-        assert snapshot["timesfm"] is signals["timesfm"]
-        assert snapshot["tirex"] is signals["tirex"]
-        assert snapshot["timestral"] is signals["timestral"]
-        assert snapshot["tirex2"] is signals["tirex2"]
+        for key in keys:
+            assert snapshot[key] == signals[key]
+            assert snapshot[key] is not signals[key]
 
         # Exercise the real state-quality reader with the same nested handoff.
         quality = risk_gates.inject_state_quality(
@@ -986,7 +983,8 @@ def test_outer_probe_cache_only_signals_are_shared_with_gate_and_attachments(mon
             }, "BTC", "long", config)
         assert quality["expert_spread_pct"] == 10.0
         assert quality["tirex_median_pct"] == 4.0
-        assert snapshot["expert"] is signals["expert"]
+        assert snapshot["expert"] == signals["expert"]
+        assert snapshot["expert"] is not signals["expert"]
         counts_at_gate.update(counts)
         return {
             "blocked": False, "block_reasons": [],
@@ -2060,7 +2058,7 @@ def test_alt_basket_snapshot_provenance_matches_request(monkeypatch):
             market_regime.alt_basket_tape_activity(blocklist=("BTC",))
 
 
-def test_snapshot_classification_preserves_proven_fallbacks(monkeypatch):
+def test_snapshot_classification_rejects_unproven_namespaced_fallback(monkeypatch):
     from hermes_trader.agents import market_regime
     from hermes_trader.client.hl_client import (
         SnapshotOnlyMarketError, _read_only_candle_scope,
@@ -2069,7 +2067,8 @@ def test_snapshot_classification_preserves_proven_fallbacks(monkeypatch):
     monkeypatch.setattr(market_regime, "_crypto_tickers_cache", frozenset())
     with _read_only_candle_scope(ledger_open={}):
         assert market_regime.classify_asset("randomcoin42") == "crypto"
-        assert market_regime.classify_asset("xyz:SNDK") == "equity"
+        with pytest.raises(SnapshotOnlyMarketError):
+            market_regime.classify_asset("xyz:SNDK")
 
     monkeypatch.setattr(market_regime, "_crypto_tickers_cache", None)
     with _read_only_candle_scope(ledger_open={}):
@@ -2117,18 +2116,18 @@ def test_first_quality_veto_does_not_read_later_legs(monkeypatch, caplog):
     (float("inf"), 0.0),
     (float("nan"), 0.0),
 ], ids=("bool", "infinity", "nan"))
-def test_snapshot_long_bounds_match_pure_float_semantics(
+def test_snapshot_long_bounds_reject_nonfinite_or_boolean(
         monkeypatch, bound, tape_drift):
     from hermes_trader.agents import market_regime
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
 
     clause = {"shadow": False, "long": {"btc24_max_pct": bound}}
     monkeypatch.setattr(
         market_regime, "btc_tape_activity",
         lambda: {"drift": tape_drift, "net6h": 0.0})
-    result, _ = _call_snapshot_state(
-        _snapshot_state_ctx(clause, side="long"))
-    # The pure helper float-casts these values; with this drift it admits.
-    assert result["pass"] is True
+    with pytest.raises(SnapshotOnlyMarketError):
+        _call_snapshot_state(
+            _snapshot_state_ctx(clause, side="long"))
 
 
 def _run_snapshot_eval_without_state_preparation(
@@ -2280,9 +2279,10 @@ def test_state_admission_nonfinite_drift_matches_legacy_float(
 @pytest.mark.parametrize("require_snapshot", [False, True])
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("drift", [float("nan"), float("-inf")])
-def test_state_admission_tape_ingestion_matches_legacy_float(
+def test_state_admission_tape_ingestion_nonfinite_by_mode(
         monkeypatch, caplog, require_snapshot, side, drift):
     from hermes_trader.agents import market_regime, risk_gates
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
 
     clause = {
         "shadow": False,
@@ -2298,6 +2298,11 @@ def test_state_admission_tape_ingestion_matches_legacy_float(
     monkeypatch.setattr(
         market_regime, "btc_tape_activity", lambda: {"drift": drift})
     caplog.set_level(logging.INFO, logger="hermes_trader.agents.risk_gates")
+
+    if require_snapshot:
+        with pytest.raises(SnapshotOnlyMarketError):
+            _call_snapshot_state(ctx)
+        return
 
     result, original = _call_snapshot_state(ctx)
     if side == "long":
