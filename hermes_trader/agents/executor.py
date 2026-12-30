@@ -25,6 +25,7 @@ from hermes_trader.agents.config_store import (
     canonicalize_neutral_keys,
     effective_conf_floor,
     is_neutral_config_key,
+    parse_confidence_floor,
     read_agent_config,
     read_model_profile,
     read_model_profile_for_model,
@@ -1581,14 +1582,8 @@ def _profile_conf_floor(
     key = SEAT_SIDE_BAR_KEYS.get(side_l)
     if key and str(model_name or "").strip():
         raw_value = (profile or {}).get(key)
-        if isinstance(raw_value, bool):
-            value = None
-        else:
-            try:
-                value = float(raw_value)
-            except (TypeError, ValueError, OverflowError):
-                value = None
-        if value is not None and math.isfinite(value) and 0.0 < value <= 1.0:
+        value = parse_confidence_floor(raw_value, allow_zero=False)
+        if value is not None:
             return value, "seat_profile"
     return floor, source
 

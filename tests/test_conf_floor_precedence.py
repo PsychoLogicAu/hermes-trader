@@ -321,3 +321,32 @@ def test_confidence_underflow_survives_config_write_read(tmp_path, monkeypatch):
     assert type(loaded["abstention_veto_gate"]["max_confidence"]) is float
     assert loaded["abstention_veto_gate"]["max_confidence"] == 0.0
     assert config_store.effective_conf_floor(loaded, "long", "") == (0.8, "general")
+
+
+@pytest.mark.parametrize("raw", [
+    "１e-999", "١e-999", "０.５", " 0.65 ", "+0.65", ".65", "01",
+])
+def test_non_json_confidence_floor_strings_fall_through(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+    floor, source = executor._profile_conf_floor(
+        {"min_ai_confidence": 0.8}, "long", "seat",
+        {"entry_min_confidence": raw},
+        general_key="min_ai_confidence", default_general=0.8)
+    assert (floor, source) == (0.8, "general")
+
+
+def test_unicode_underflow_detection_is_not_ascii_only():
+    assert config_store.is_nonzero_underflow("１e-999")
+    assert config_store.is_nonzero_underflow("١e-999")
+    assert not config_store.is_nonzero_underflow("０.５")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("0.65", 0.65), ("0", 0.0), ("0.0", 0.0),
+    ("-0.0", 0.0), ("0e-999", 0.0),
+])
+def test_shared_confidence_parser_preserves_json_zero_and_decimal(raw, expected):
+    assert config_store.parse_confidence_floor(raw) == expected
+    if expected == 0.0:
+        assert config_store.parse_confidence_floor(raw, allow_zero=False) is None

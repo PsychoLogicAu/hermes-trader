@@ -7,6 +7,8 @@ import logging
 import math
 import os
 import re
+import unicodedata
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
@@ -61,7 +63,49 @@ def is_nonzero_underflow(raw: Any) -> bool:
     if value != 0.0:
         return False
     significand = raw.strip().lower().split("e", 1)[0]
-    return any(char in "123456789" for char in significand)
+    # Python's float() accepts Unicode decimal digits.  Inspect their numeric
+    # values too, rather than treating only ASCII 1-9 as a nonzero significand.
+    for char in significand:
+        if char.isdecimal() and unicodedata.decimal(char) != 0:
+            return True
+    return False
+
+
+def parse_confidence_floor(raw: Any, *, allow_zero: bool = True) -> Any:
+    """Parse a finite confidence floor in [0, 1], or return ``None``.
+
+    Strings must be exact ASCII JSON-number lexemes.  In particular, Python-only
+    forms such as padded whitespace, a leading plus, ``.65``, and Unicode digits
+    are malformed rather than alternate spellings accepted by ``float()``.
+    Booleans, non-finite values, overflow, and nonzero underflow are rejected;
+    mathematical zero remains available to callers that intentionally allow it.
+    """
+    if isinstance(raw, bool) or isinstance(raw, JsonUnderflowFloat):
+        return None
+    if isinstance(raw, str):
+        if not raw.isascii() or not is_json_number_lexeme(raw):
+            return None
+        try:
+            decimal_value = Decimal(raw)
+            value = float(decimal_value)
+        except (InvalidOperation, TypeError, ValueError, OverflowError):
+            return None
+        if not decimal_value.is_finite():
+            return None
+        if value == 0.0 and decimal_value != 0:
+            return None
+    elif isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    else:
+        return None
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        return None
+    if value == 0.0 and not allow_zero:
+        return None
+    return value
 
 
 _NEUTRAL_ALIASES = {
@@ -501,18 +545,7 @@ def effective_conf_floor(
     side" is expressed by deleting the key, not by setting 0.
     """
     def _num(raw: Any, allow_zero: bool = False) -> Any:
-        if isinstance(raw, bool) or is_nonzero_underflow(raw):
-            return None
-        try:
-            val = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if (not math.isfinite(val)
-                or val < 0.0 or val > 1.0):
-            return None
-        if val == 0.0 and not allow_zero:
-            return None
-        return val
+        return parse_confidence_floor(raw, allow_zero=allow_zero)
 
     side_l = str(side or "").strip().lower()
 

@@ -20,6 +20,7 @@ from hermes_trader.agents.config_store import (
     is_json_number_lexeme,
     is_neutral_config_key,
     is_nonzero_underflow,
+    parse_confidence_floor,
     read_model_profile_for_model,
 )
 
@@ -316,17 +317,14 @@ def _validate_decision_profile_snapshot(snapshot: Any) -> Optional[str]:
         if not isinstance(snapshot.get(key), dict):
             return f"decision_profile_snapshot_{key}_invalid"
     floor = snapshot.get("confidence_floor")
-    if (isinstance(floor, bool) or not isinstance(floor, (int, float))
-            or is_nonzero_underflow(floor)):
+    # Direct snapshot floors remain numeric-only; valid numeric strings are a
+    # resolver/profile input concern, not a reason to broaden this boundary.
+    if isinstance(floor, bool) or not isinstance(floor, (int, float)):
         return "decision_profile_snapshot_confidence_floor_invalid"
-    try:
-        floor_value = float(floor)
-    except (TypeError, ValueError, OverflowError):
-        return "decision_profile_snapshot_confidence_floor_invalid"
-    # Zero is the documented general-gate-off value; negative and >1 floors
-    # are invalid, and huge JSON integers must not escape as OverflowError.
-    if (not math.isfinite(floor_value)
-            or not 0.0 <= floor_value <= 1.0):
+    floor_value = parse_confidence_floor(floor, allow_zero=True)
+    # Zero is the documented general-gate-off value; negative and >1 floors,
+    # non-finite values, overflow, and nonzero underflow are invalid.
+    if floor_value is None:
         return "decision_profile_snapshot_confidence_floor_invalid"
     decision_voice_gate = config.get("decision_voice_gate")
     if isinstance(decision_voice_gate, dict) and bool(
@@ -5622,17 +5620,8 @@ def eval_all_gates(
     # conviction only to fight the trend (neutral/counter-trend keep the default).
     aligned_min_conf = effective_config.get("aligned_min_conf")
     if require_snapshot and aligned_min_conf is not None:
-        if (isinstance(aligned_min_conf, bool)
-                or is_nonzero_underflow(aligned_min_conf)):
-            raise ValueError(
-                "decision_profile_snapshot_aligned_min_conf_invalid")
-        try:
-            aligned_value = float(aligned_min_conf)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError(
-                "decision_profile_snapshot_aligned_min_conf_invalid") from exc
-        if (not math.isfinite(aligned_value)
-                or not 0.0 <= aligned_value <= 1.0):
+        aligned_value = parse_confidence_floor(aligned_min_conf, allow_zero=True)
+        if aligned_value is None:
             raise ValueError(
                 "decision_profile_snapshot_aligned_min_conf_invalid")
         aligned_min_conf = aligned_value

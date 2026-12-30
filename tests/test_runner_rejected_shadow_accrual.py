@@ -955,6 +955,55 @@ def test_underflow_config_cannot_disable_nested_confidence_gate(
     assert result["blocked"] is True
 
 
+def test_config_write_read_underflow_cannot_disable_nested_confidence_gate(
+        tmp_path, monkeypatch):
+    from hermes_trader.agents import (
+        config_store, executor, hyperfeed, market_regime, risk_gates,
+    )
+
+    config_path = tmp_path / "agent.json"
+    raw = json.loads(
+        '{"mode":"shadow","min_ai_confidence":1e-999}',
+        parse_float=config_store.parse_json_float,
+    )
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
+    config_store.write_agent_config(raw)
+    config = config_store.read_agent_config()
+    snapshot = executor._resolve_decision_snapshot(
+        {"side": "long", "primary_model": "seat", "duelist_at_entry": {}},
+        config, cached_primary_profile={})
+    assert snapshot["confidence_floor"] == 0.8
+
+    monkeypatch.setattr(risk_gates, "_preflight_snapshot_market", lambda *args: None)
+    monkeypatch.setattr(market_regime, "detect_regime", lambda coin: "neutral")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
+    ctx = _snapshot_state_ctx({}, confidence=0.70)
+    ctx.decision_profile_snapshot = snapshot
+    ctx.decision_signal_snapshot = {}
+    result = risk_gates.eval_all_gates(ctx, snapshot["config"])
+    assert result["results"]["confidence"]["pass"] is False
+    assert result["blocked"] is True
+
+
+def test_config_write_read_aligned_underflow_rejects_nested_eval(tmp_path, monkeypatch):
+    from hermes_trader.agents import config_store
+
+    raw = json.loads(
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"aligned_min_conf":1e-999}',
+        parse_float=config_store.parse_json_float,
+    )
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(tmp_path / "agent.json"))
+    config_store.write_agent_config(raw)
+    config = config_store.read_agent_config()
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.70)
+    with pytest.raises(ValueError, match="aligned_min_conf_invalid"):
+        _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, regime="up", floor=0.80)
+
+
 @pytest.mark.parametrize("floor", [-1.0, 10**400])
 def test_nested_gate_rejects_invalid_confidence_floor_before_evaluation(
         monkeypatch, floor):
@@ -2279,6 +2328,7 @@ def _run_snapshot_eval_without_state_preparation(
 
 @pytest.mark.parametrize("raw", [
     False, True, -1.0, float("-inf"), float("nan"), 10**400, "1e-999",
+    "１e-999", "١e-999", "０.５", " 0.65 ", "+0.65", ".65", "01",
 ])
 def test_nested_aligned_confidence_override_rejects_malformed(monkeypatch, raw):
     config = {
@@ -2293,6 +2343,7 @@ def test_nested_aligned_confidence_override_rejects_malformed(monkeypatch, raw):
 
 @pytest.mark.parametrize("raw,expected_pass", [
     (0.0, True), (0.65, True), ("0.65", True),
+    ("0", True), ("0.0", True), ("-0.0", True), ("0e-999", True),
     (1.0, False), (None, False),
 ])
 def test_nested_aligned_confidence_override_preserves_valid_controls(
