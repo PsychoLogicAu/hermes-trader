@@ -25,10 +25,11 @@ def is_json_number_lexeme(lexeme: str) -> bool:
 class JsonUnderflowFloat(float):
     """Float-compatible sentinel for a nonzero JSON number that underflowed.
 
-    The original lexeme lets the new neutral gate distinguish a tiny malformed
-    bar from an explicit numeric zero. Unrelated config consumers retain normal
-    float behavior; config_jsonable serializes only the new neutral keys as
-    lossless strings and converts unrelated sentinels back to plain floats.
+    The original lexeme lets the new neutral and confidence-floor gates
+    distinguish a tiny malformed bar from an explicit numeric zero. Unrelated
+    config consumers retain normal float behavior; config_jsonable serializes
+    lossless source text only for those keys and converts unrelated sentinels
+    back to plain floats.
     """
 
     lexeme: str
@@ -71,6 +72,23 @@ _NEUTRAL_CONFIG_KEYS = {
     "neutral_crowded_with_min_conf", "neutral_crowded_with_shadow",
     *_NEUTRAL_ALIASES,
 }
+# These keys feed a minimum-confidence floor through the resolver, aligned
+# override, runner/profile overlays, or a nested gate-bar container.  Preserve
+# their source text so a write/read round-trip cannot turn an underflowed
+# nonzero bar into the documented numeric-zero gate-off value.
+_CONFIDENCE_FLOOR_KEYS = frozenset({
+    "min_ai_confidence", "minAiConfidence",
+    "aligned_min_conf", "alignedMinConf",
+    "min_confidence", "minConfidence", "min_conf", "minConf",
+    "min_long_confidence", "minLongConfidence",
+    "min_short_confidence", "minShortConfidence",
+    "entry_min_confidence", "entryMinConfidence",
+    "entry_min_short_confidence", "entryMinShortConfidence",
+    "counter_regime_min_conf", "counterRegimeMinConf",
+    "crowded_with_min_conf", "crowdedWithMinConf",
+    "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
+})
+_LOSSLESS_CONFIG_KEYS = _NEUTRAL_CONFIG_KEYS | _CONFIDENCE_FLOOR_KEYS
 _NEUTRAL_CONFLICT = "<conflicting neutral config aliases>"
 
 
@@ -82,6 +100,11 @@ def canonical_config_key(key: Any) -> Any:
 def is_neutral_config_key(key: Any) -> bool:
     """Return whether *key* is a lossless neutral-crowd config alias."""
     return isinstance(key, str) and key in _NEUTRAL_CONFIG_KEYS
+
+
+def is_lossless_config_key(key: Any) -> bool:
+    """Return whether a config key requires lossless numeric source text."""
+    return isinstance(key, str) and key in _LOSSLESS_CONFIG_KEYS
 
 
 _ALIAS_INVALID = object()
@@ -186,13 +209,15 @@ def canonicalize_neutral_keys(config: Any) -> Any:
 def config_jsonable(value: Any, key: Any = None) -> Any:
     """Make config JSON-safe without changing unrelated numeric semantics.
 
-    Neutral scalar values retain underflow/non-finite source text as strings;
-    unrelated underflow sentinels become ordinary floats again. Dict keys are
-    canonicalized so aliases cannot survive as duplicate effective settings.
+    Lossless neutral/confidence scalar values retain underflow/non-finite
+    source text as strings; unrelated underflow sentinels become ordinary
+    floats again. Dict keys are canonicalized so aliases cannot survive as
+    duplicate effective settings.
     """
     if isinstance(value, JsonUnderflowFloat):
-        return value.lexeme if is_neutral_config_key(key) else float(value)
-    if (isinstance(value, float) and is_neutral_config_key(key)
+        return (value.lexeme if is_lossless_config_key(key)
+                else float(value))
+    if (isinstance(value, float) and is_lossless_config_key(key)
             and not math.isfinite(value)):
         return str(value)
     if isinstance(value, dict):
