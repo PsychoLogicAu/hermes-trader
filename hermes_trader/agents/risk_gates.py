@@ -43,6 +43,15 @@ _STRICT_NESTED_CONFIDENCE_KEYS = frozenset({
     "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
     "neutral_low_conf_max", "neutralLowConfMax",
 })
+_STRICT_CONFIDENCE_ALIASES = {
+    "minConf": "min_conf",
+    "counterRegimeMinConf": "counter_regime_min_conf",
+    "crowdedWithMinConf": "crowded_with_min_conf",
+    "bypassLowVolumeMinConf": "bypass_low_volume_min_conf",
+    "confBar": "conf_bar",
+    "escapeMinConf": "escape_min_conf",
+    "neutralLowConfMax": "neutral_low_conf_max",
+}
 
 
 def _strict_nested_confidence_bar(raw: Any, key: str) -> float:
@@ -67,7 +76,19 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
     if isinstance(value, dict):
         normalized = {}
         for key, item in value.items():
-            if key == "cohort_admissions":
+            if key in _STRICT_CONFIDENCE_ALIASES:
+                parsed = _strict_nested_confidence_bar(item, key)
+                canonical = _STRICT_CONFIDENCE_ALIASES[key]
+                if canonical in value:
+                    canonical_value = _strict_nested_confidence_bar(
+                        value[canonical], canonical)
+                    if canonical_value != parsed:
+                        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                        raise SnapshotOnlyMarketError(
+                            f"nested snapshot confidence alias conflict: {key}")
+                    continue
+                normalized[canonical] = parsed
+            elif key == "cohort_admissions":
                 if not isinstance(item, dict):
                     from hermes_trader.client.hl_client import SnapshotOnlyMarketError
                     raise SnapshotOnlyMarketError(
@@ -1231,6 +1252,16 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
         if zero_if_none and value is None:
             value = 0.0
         if strict_snapshot:
+            if label == "min_conf":
+                parsed = parse_confidence_floor(
+                    value, allow_zero=True, strict_snapshot=True)
+                if parsed is None:
+                    from hermes_trader.client.hl_client import (
+                        SnapshotOnlyMarketError as _SnapshotOnlyMarketError,
+                    )
+                    raise _SnapshotOnlyMarketError(
+                        f"state-admission {label} snapshot is malformed")
+                return parsed
             validator = (_state_admission_snapshot_input if producer
                          else _state_admission_snapshot_number)
             return validator(value, label)
@@ -2022,6 +2053,16 @@ def market_liquidity_floor(
                             legacy="shadow_wins_base_required")
         if _lvmode != "off":
             min_conf = gate_config.get("bypass_low_volume_min_conf", 0.85)
+            # Lossless config writes represent serialized underflow/non-finite
+            # sentinels as strings.  Ordinary callers historically saw the
+            # corresponding numeric float; retain that behavior.  Strict nested
+            # snapshots reject these values before this consumer is reached.
+            if isinstance(min_conf, JsonUnderflowFloat):
+                min_conf = float(min_conf)
+            elif isinstance(min_conf, str) and (
+                    min_conf in {"inf", "-inf", "nan"}
+                    or is_nonzero_underflow(min_conf)):
+                min_conf = float(min_conf)
             if ctx.confidence >= min_conf:
                 if _lvmode == "shadow":
                     logger.warning(
@@ -5209,12 +5250,32 @@ def _prepare_state_admission_snapshot(
             sub = clause_cfg.get(side) if isinstance(clause_cfg.get(side), dict) else {}
             return False, "malformed clause values (inert)", _shadow_for(sub)
 
+    from hermes_trader.client.hl_client import (
+        SnapshotOnlyMarketError as _SnapshotOnlyMarketError,
+    )
+
     def _skip_dry() -> bool:
         # A sentinel drift lets the pure helper produce its normal labelled
         # inert/malformed reason without touching the market snapshot.
         dry = dict(base)
         dry["btc_drift_24h"] = 0.0
-        admit, why, shadow = _pure(dry, clause)
+        try:
+            admit, why, shadow = _pure(dry, clause)
+        except _SnapshotOnlyMarketError:
+            # Keep the legacy inert skip only for strings that the old float
+            # coercion could not parse.  Other strict failures must propagate.
+            side_sub = (clause.get(side)
+                        if isinstance(clause.get(side), dict) else {})
+            raw_min = side_sub.get("min_conf")
+            if not isinstance(raw_min, str):
+                raise
+            try:
+                float(raw_min)
+            except (TypeError, ValueError, OverflowError):
+                ctx._state_admission_snapshot_skip = (
+                    "malformed clause values (inert)", _shadow_for(side_sub))
+                return True
+            raise
         if not admit:
             ctx._state_admission_snapshot_skip = (why, shadow)
             return True

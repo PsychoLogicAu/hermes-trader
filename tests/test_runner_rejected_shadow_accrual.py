@@ -2329,6 +2329,32 @@ def _run_snapshot_eval_without_state_preparation(
     return risk_gates.eval_all_gates(ctx, config)
 
 
+def test_camel_case_restrictive_confidence_bars_are_applied_in_strict_eval(
+        tmp_path, monkeypatch):
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"min_market_volume_usd":100000000,'
+        '"runner_entry_gate":{"allow_shorts":true,"bypass_low_volume":true,'
+        '"bypassLowVolumeMinConf":0.95},'
+        '"chronos3_mismatch_gate":{"enabled":true,"shadow_mode":false,'
+        '"minConf":0.95,"min_composite":60,"min_abs_median_pct":0.5},'
+        '"abstention_veto_gate":{"enabled":true,"shadow_mode":false,'
+        '"escapeMinConf":0.95,"escape_min_composite":60,"max_confidence":0.55}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    ctx = _snapshot_state_ctx(
+        {}, primary_model=None, confidence=0.90,
+        market_volume_24h_usd=0.0, chronos3_median_pct=-2.0,
+        duelist_verdict="PASS", duelist_confidence=0.20,
+    )
+    result = _run_snapshot_eval_without_state_preparation(
+        monkeypatch, ctx, config, regime="neutral", floor=0.80)
+    assert result["blocked"] is True
+    assert result["results"]["liquidity"]["pass"] is False
+    assert result["results"]["chronos3_mismatch"]["pass"] is False
+    assert result["results"]["abstention_veto"]["pass"] is False
+
+
 @pytest.mark.parametrize("raw", [
     False, True, -1.0, float("-inf"), float("nan"), 10**400, "1e-999",
     "１e-999", "١e-999", "０.５", " 0.65 ", "+0.65", ".65", "01",

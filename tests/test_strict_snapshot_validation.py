@@ -428,6 +428,45 @@ def test_strict_nested_confidence_zero_controls_remain_valid(raw):
     assert normalized["chronos3_mismatch_gate"]["min_conf"] == 0.0
 
 
+def test_strict_confidence_aliases_are_canonicalized():
+    from hermes_trader.agents.risk_gates import (
+        _normalize_strict_nested_confidence_config,
+    )
+
+    normalized = _normalize_strict_nested_confidence_config({
+        "counterRegimeMinConf": 0.91,
+        "crowdedWithMinConf": 0.92,
+        "chronos3_mismatch_gate": {"minConf": 0.93},
+        "runner_entry_gate": {"bypassLowVolumeMinConf": 0.94},
+        "counter_regime_shadow_admission": {
+            "confBar": 0.95, "neutralLowConfMax": 0.96,
+        },
+        "abstention_veto_gate": {"escapeMinConf": 0.97},
+    })
+    assert normalized["counter_regime_min_conf"] == 0.91
+    assert normalized["crowded_with_min_conf"] == 0.92
+    assert normalized["chronos3_mismatch_gate"]["min_conf"] == 0.93
+    assert normalized["runner_entry_gate"][
+        "bypass_low_volume_min_conf"] == 0.94
+    assert normalized["counter_regime_shadow_admission"]["conf_bar"] == 0.95
+    assert normalized["counter_regime_shadow_admission"][
+        "neutral_low_conf_max"] == 0.96
+    assert normalized["abstention_veto_gate"]["escape_min_conf"] == 0.97
+    assert "counterRegimeMinConf" not in normalized
+    assert "minConf" not in normalized["chronos3_mismatch_gate"]
+
+
+def test_conflicting_strict_confidence_aliases_fail_closed():
+    from hermes_trader.agents.risk_gates import (
+        _normalize_strict_nested_confidence_config,
+    )
+
+    with pytest.raises(SnapshotOnlyMarketError, match="alias conflict"):
+        _normalize_strict_nested_confidence_config({
+            "min_conf": 0.95, "minConf": 0.40,
+        })
+
+
 def test_strict_nested_confidence_valid_numeric_string_is_normalized():
     normalized = risk_gates._normalize_strict_nested_confidence_config({
         "counter_regime_min_conf": "0.65",
@@ -461,3 +500,52 @@ def test_extreme_nonzero_underflow_confidence_lexemes_are_rejected(raw):
     from hermes_trader.agents import config_store
 
     assert config_store.parse_confidence_floor(raw) is None
+
+
+@pytest.mark.parametrize("raw", [
+    " 0.4 ", "+0.4", ".4", "01", "０.４", "1e-999",
+])
+def test_strict_state_admission_min_conf_rejects_non_json_lexemes(raw):
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -2.0, "btc24_max_pct": 0.0, "min_conf": raw,
+    }}
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause)
+
+
+def test_strict_state_admission_min_conf_accepts_valid_zero_and_strings():
+    for raw in ("0.4", "0", "0.0", "-0.0", "0e-9999999999999999999"):
+        clause = {"shadow": False, "short": {
+            "btc24_min_pct": -2.0, "btc24_max_pct": 0.0, "min_conf": raw,
+        }}
+        _direct(VALID, clause)
+
+
+def test_non_strict_state_admission_retains_legacy_lexeme_coercion():
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -2.0, "btc24_max_pct": 0.0, "min_conf": "+0.4",
+    }}
+    analysis = {"side": "short", "confidence": 0.30,
+                "btc_drift_24h": -1.0, "btc_history_1h": VALID}
+    admit, _, _ = risk_gates.state_admission(
+        analysis, clause, True, strict_snapshot=False)
+    assert admit is False
+
+
+@pytest.mark.parametrize("raw", [
+    " 0.4 ", "+0.4", ".4", "01", "０.４", "1e-999",
+])
+def test_real_strict_state_admission_min_conf_rejects_non_json_lexemes(raw):
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -2.0, "btc24_max_pct": 0.0, "min_conf": raw,
+    }}
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause)
+
+
+def test_real_strict_state_admission_extreme_zero_is_valid():
+    clause = {"shadow": False, "short": {
+        "btc24_min_pct": -2.0, "btc24_max_pct": 0.0,
+        "min_conf": "0e-9999999999999999999",
+    }}
+    assert _real(VALID, clause)["pass"] is True
