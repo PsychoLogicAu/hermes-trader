@@ -460,11 +460,14 @@ def effective_conf_floor(
     side" is expressed by deleting the key, not by setting 0.
     """
     def _num(raw: Any, allow_zero: bool = False) -> Any:
+        if isinstance(raw, bool):
+            return None
         try:
             val = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
-        if val < 0.0 or val > 1.0:
+        if (not math.isfinite(val)
+                or val < 0.0 or val > 1.0):
             return None
         if val == 0.0 and not allow_zero:
             return None

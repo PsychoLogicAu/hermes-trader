@@ -867,6 +867,53 @@ def test_nested_snapshot_validator_accepts_valid_confidence_floor(floor):
     assert _validate_decision_profile_snapshot(snapshot) is None
 
 
+@pytest.mark.parametrize("raw", [False, True, float("nan"), 10**400])
+def test_resolver_malformed_confidence_floor_cannot_bypass_nested_gate(
+        monkeypatch, raw):
+    from hermes_trader.agents import executor, hyperfeed, market_regime, risk_gates
+
+    monkeypatch.setattr(risk_gates, "_preflight_snapshot_market", lambda *args: None)
+    monkeypatch.setattr(market_regime, "detect_regime", lambda coin: "neutral")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
+    analysis = {
+        "side": "long", "primary_model": "seat", "duelist_at_entry": {},
+    }
+    snapshot = executor._resolve_decision_snapshot(
+        analysis, {"mode": "shadow", "min_ai_confidence": raw},
+        cached_primary_profile={})
+    assert snapshot["confidence_floor"] == 0.8
+    ctx = _snapshot_state_ctx({}, confidence=0.70)
+    ctx.decision_profile_snapshot = snapshot
+    ctx.decision_signal_snapshot = {}
+    result = risk_gates.eval_all_gates(ctx, snapshot["config"])
+    assert result["results"]["confidence"]["pass"] is False
+    assert result["blocked"] is True
+
+
+def test_resolver_numeric_zero_confidence_floor_preserves_gate_off(monkeypatch):
+    from hermes_trader.agents import executor, hyperfeed, market_regime, risk_gates
+
+    monkeypatch.setattr(risk_gates, "_preflight_snapshot_market", lambda *args: None)
+    monkeypatch.setattr(market_regime, "detect_regime", lambda coin: "neutral")
+    monkeypatch.setattr(market_regime, "regime_divergence", lambda coin: {})
+    monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
+    monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
+    analysis = {
+        "side": "long", "primary_model": "seat", "duelist_at_entry": {},
+    }
+    snapshot = executor._resolve_decision_snapshot(
+        analysis, {"mode": "shadow", "min_ai_confidence": 0.0},
+        cached_primary_profile={})
+    assert snapshot["confidence_floor"] == 0.0
+    ctx = _snapshot_state_ctx({}, confidence=0.70)
+    ctx.decision_profile_snapshot = snapshot
+    ctx.decision_signal_snapshot = {}
+    result = risk_gates.eval_all_gates(ctx, snapshot["config"])
+    assert result["results"]["confidence"]["pass"] is True
+
+
 @pytest.mark.parametrize("floor", [-1.0, 10**400])
 def test_nested_gate_rejects_invalid_confidence_floor_before_evaluation(
         monkeypatch, floor):

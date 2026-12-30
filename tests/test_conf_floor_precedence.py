@@ -103,6 +103,25 @@ def test_malformed_or_out_of_range_values_fall_through(seat_dir):
             == (0.65, "general"))
 
 
+@pytest.mark.parametrize("raw", [False, True, float("nan"), float("inf"), 10**400])
+def test_malformed_general_confidence_floor_falls_through(raw):
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": raw}, "long", "") == (0.8, "general")
+
+
+def test_numeric_zero_general_confidence_floor_remains_gate_off():
+    assert config_store.effective_conf_floor(
+        {"min_ai_confidence": 0.0}, "long", "") == (0.0, "general")
+
+
+def test_boolean_profile_confidence_floor_falls_through():
+    floor, source = executor._profile_conf_floor(
+        {"min_ai_confidence": 0.8}, "long", "seat",
+        {"entry_min_confidence": True},
+        general_key="min_ai_confidence", default_general=0.8)
+    assert (floor, source) == (0.8, "general")
+
+
 def test_unknown_side_uses_general(seat_dir):
     _write_profile(seat_dir, "seat-x.json", model="seat-x",
                    entry_min_short_confidence=0.60)
