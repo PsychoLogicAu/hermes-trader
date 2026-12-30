@@ -1017,7 +1017,11 @@ def _tracker_to_dict(t: DSLTracker) -> Dict[str, Any]:
 
 
 def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
+    if not isinstance(d, dict):
+        raise ValueError("tracker state row must be an object")
     pol_raw = d.get("policy") or {}
+    if not isinstance(pol_raw, dict):
+        raise ValueError("tracker policy must be an object")
     # Cull migration (chore/cull-trailing-tp): state files written by older
     # versions carry the trailing-TP fields; drop them so ExitPolicy(...)
     # doesn't choke on the removed kwargs and open positions still rehydrate.
@@ -1045,21 +1049,53 @@ def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
         noise_band_atr_mult=pol_raw.get("noise_band_atr_mult", ExitPolicy.noise_band_atr_mult),
         floor_exit_grace_sec=float(pol_raw.get("floor_exit_grace_sec", 0.0) or 0.0),
     )
-    t = DSLTracker(d["coin"], d["side"], float(d["entry_px"]),
-                   float(d.get("entry_time") or time.time()), policy,
-                   leverage=int(d.get("leverage", 1) or 1),
-                   entry_atr_pct=float(d.get("entry_atr_pct", 0.0) or 0.0))
-    t.peak_px = float(d.get("peak_px", d["entry_px"]))
+    entry_px = _position_finite_float(d["entry_px"])
+    if entry_px is None or entry_px <= 0:
+        raise ValueError("tracker entry_px must be positive and finite")
+    raw_entry_time = d.get("entry_time")
+    if isinstance(raw_entry_time, bool):
+        raise ValueError("tracker entry_time must be numeric")
+    if raw_entry_time is None or raw_entry_time == "" or raw_entry_time == 0:
+        entry_time = time.time()
+    else:
+        entry_time = _position_finite_float(raw_entry_time)
+        if entry_time is None or entry_time < 0:
+            raise ValueError("tracker entry_time must be nonnegative and finite")
+    leverage = _position_leverage(d.get("leverage", 1), 1)
+    if leverage is None:
+        raise ValueError("tracker leverage must be a positive integer")
+    entry_atr_pct = _position_finite_float_or_zero(d.get("entry_atr_pct", 0.0))
+    if entry_atr_pct is None or entry_atr_pct < 0:
+        raise ValueError("tracker entry_atr_pct must be nonnegative and finite")
+    t = DSLTracker(d["coin"], d["side"], entry_px, entry_time, policy,
+                   leverage=leverage, entry_atr_pct=entry_atr_pct)
+    peak_px = _position_finite_float(d.get("peak_px", entry_px))
+    if peak_px is None or peak_px <= 0:
+        raise ValueError("tracker peak_px must be positive and finite")
+    t.peak_px = peak_px
     # Legacy state files predate mark_peak_px — fall back to entry_px (the
     # conservative choice: a pre-existing position reads as never-armed to the
     # ai_close slot-defer guard until the next check() tick re-seeds it).
-    t.mark_peak_px = float(d.get("mark_peak_px", d["entry_px"]))
+    mark_peak_px = _position_finite_float(d.get("mark_peak_px", entry_px))
+    if mark_peak_px is None or mark_peak_px <= 0:
+        raise ValueError("tracker mark_peak_px must be positive and finite")
+    t.mark_peak_px = mark_peak_px
     # Legacy state files predate size tracking — 0.0 means "adopt silently on
-    # the next rehydrate" (see DSLTracker.size).
-    t.size = float(d.get("size", 0.0) or 0.0)
+    # the next rehydrate" (see DSLTracker.size).  Do not coerce booleans,
+    # non-finite values, or nonzero underflow into a usable tracker size.
+    size = _position_finite_float_or_zero(d.get("size", 0.0))
+    if size is None or size < 0:
+        raise ValueError("tracker size must be nonnegative and finite")
+    t.size = size
     t.consecutive_breaches = int(d.get("consecutive_breaches", 0))
     lf = d.get("last_floor")
-    t._last_floor = float(lf) if lf is not None else None
+    if lf is not None:
+        last_floor = _position_finite_float(lf)
+        if last_floor is None or last_floor <= 0:
+            raise ValueError("tracker last_floor must be positive and finite")
+        t._last_floor = last_floor
+    else:
+        t._last_floor = None
     t._early_cut_shadow_logged = bool(d.get("early_cut_shadow_logged", False))
     t._paired_stop_shadow_logged = bool(d.get("paired_stop_shadow_logged", False))
     return t
@@ -1103,9 +1139,16 @@ def load_state(force: bool = False) -> None:
         except (OSError, json.JSONDecodeError) as e:
             logger.warning(f"[dsl] state file unreadable, ignoring: {e}")
             return
+        if not isinstance(payload, dict):
+            logger.warning("[dsl] state payload is not an object; ignoring")
+            return
+        positions = payload.get("positions", [])
+        if not isinstance(positions, list):
+            logger.warning("[dsl] state positions are not a list; ignoring")
+            return
         if force:
             _active_positions.clear()
-        for d in payload.get("positions", []):
+        for d in positions:
             try:
                 t = _tracker_from_dict(d)
                 _active_positions[f"{t.coin}_{t.side}"] = t
@@ -1230,7 +1273,10 @@ def _position_finite_float(value: Any) -> Optional[float]:
             if Decimal(str(value)) != 0:
                 return None
         except (InvalidOperation, TypeError, ValueError, OverflowError):
-            pass
+            # If the exact value cannot be represented (including Python's
+            # integer-string digit limit), do not turn a nonzero value into
+            # apparently valid zero evidence.
+            return None
     return number
 
 
@@ -1305,6 +1351,16 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
             rows = list(asset_positions)
         except Exception as e:
             logger.warning(f"[dsl] malformed exchange position iterable; preserving trackers: {e}")
+            return []
+        # Validate the whole response before mutating the registry.  A valid
+        # prefix must not be reconciled while a later malformed row is ignored:
+        # that would be a partial, fail-open account-state read.
+        if any(not isinstance(p, dict)
+               or not isinstance(p.get("position", {}), dict)
+               or not isinstance(p.get("position", {}).get("coin"), str)
+               or not p.get("position", {}).get("coin")
+               for p in rows):
+            logger.warning("[dsl] malformed exchange position row; preserving trackers")
             return []
         for p in rows:
             if not isinstance(p, dict):

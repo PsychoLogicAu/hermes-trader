@@ -79,7 +79,7 @@ def _finite_float(value: Any) -> Optional[float]:
             if Decimal(str(value)) != 0:
                 return None
         except (InvalidOperation, TypeError, ValueError, OverflowError):
-            pass
+            return None
     return number
 
 
@@ -143,7 +143,12 @@ def _fill_list(value: Any) -> Optional[List[Dict[str, Any]]]:
 
 
 def _validate_ledger_jsonl() -> None:
-    """Reject corrupt ledger contents before another settlement append."""
+    """Reject corrupt or incomplete settlement evidence before appending.
+
+    An event label alone is not a usable ledger row.  OPEN/CLOSE/SCALE_OUT rows
+    must carry the identity fields used by reconciliation and dedupe; malformed
+    numeric fields fail closed rather than being treated as missing evidence.
+    """
     from hermes_trader import ledger
 
     try:
@@ -163,6 +168,49 @@ def _validate_ledger_jsonl() -> None:
             event = row.get("event")
             if not isinstance(event, str) or not event:
                 raise ValueError(f"ledger row {line_no} has no event")
+            if event not in {"OPEN", "CLOSE", "SCALE_OUT"}:
+                continue
+            if (not isinstance(row.get("coin"), str) or not row.get("coin")
+                    or row.get("side") not in ("long", "short")):
+                raise ValueError(f"ledger row {line_no} has invalid coin/side")
+            if _positive_float(row.get("entry_px")) is None:
+                raise ValueError(f"ledger row {line_no} has invalid entry_px")
+            if event in {"CLOSE", "SCALE_OUT"}:
+                if _positive_float(row.get("exit_px")) is None:
+                    raise ValueError(f"ledger row {line_no} has invalid exit_px")
+            if event == "SCALE_OUT":
+                if _positive_float(row.get("size_coin")) is None:
+                    raise ValueError(f"ledger row {line_no} has invalid size_coin")
+                if _positive_leverage(row.get("leverage")) is None:
+                    raise ValueError(f"ledger row {line_no} has invalid leverage")
+                source = row.get("source")
+                if source not in ("tp_scale_out", "tp_scale_out_est"):
+                    raise ValueError(f"ledger row {line_no} has invalid source")
+                if source == "tp_scale_out" and _timestamp_ms(row.get("fill_ts_ms")) is None:
+                    raise ValueError(f"ledger row {line_no} has invalid fill_ts_ms")
+                if source == "tp_scale_out_est" and row.get("fill_ts_ms") is not None:
+                    if _timestamp_ms(row.get("fill_ts_ms")) is None:
+                        raise ValueError(f"ledger row {line_no} has invalid fill_ts_ms")
+            # Validate every numeric field that can participate in PnL or
+            # identity checks, while retaining nullable legacy optional fields.
+            for field in ("leverage", "notional_usd", "realized_pnl_pct",
+                          "realized_pnl_usd", "spot_pct", "fee_usd", "hold_minutes"):
+                if field not in row or row[field] is None:
+                    continue
+                number = _finite_float(row[field])
+                if number is None:
+                    raise ValueError(f"ledger row {line_no} has invalid {field}")
+                if field == "leverage" and (number <= 0 or not number.is_integer()):
+                    raise ValueError(f"ledger row {line_no} has invalid leverage")
+                if field == "notional_usd" and number <= 0:
+                    raise ValueError(f"ledger row {line_no} has non-positive notional_usd")
+                if field == "fee_usd" and number < 0:
+                    raise ValueError(f"ledger row {line_no} has negative fee_usd")
+            if event == "SCALE_OUT":
+                for field in ("notional_usd", "realized_pnl_pct", "realized_pnl_usd",
+                              "spot_pct", "fee_usd"):
+                    if _finite_float(row.get(field)) is None:
+                        raise ValueError(f"ledger row {line_no} is incomplete: {field}")
 
 
 def _closed_pnl(f: Dict[str, Any]) -> Optional[float]:
@@ -179,14 +227,17 @@ def _closed_pnl(f: Dict[str, Any]) -> Optional[float]:
 def _validated_scale_out_fills(
         fills: List[Dict[str, Any]], want_coin: str, want_dir: str,
         open_floor_ms: int, now_ms: int, size_delta: float, size_tol: float
-) -> Optional[List[Dict[str, Any]]]:
-    """Return matching fills, or ``None`` when relevant evidence is invalid.
+) -> Optional[tuple]:
+    """Return ``(size_matches, relevant_fills)`` or ``None`` on bad evidence.
 
     A malformed fill cannot be treated as a missing fill: doing so could make
     an estimate look authoritative and produce a settlement row.  Fills for a
     different coin/direction or outside the time window remain irrelevant.
+    Relevant fills are retained even when their size does not match, so a
+    partial/mismatched fill cannot silently fall through to an estimate.
     """
     candidates: List[Dict[str, Any]] = []
+    relevant: List[Dict[str, Any]] = []
     for fill in fills:
         if not isinstance(fill, dict):
             return None
@@ -208,9 +259,10 @@ def _validated_scale_out_fills(
             return None
         if closed_pnl is not None and _finite_float(closed_pnl) is None:
             return None
+        relevant.append(fill)
         if abs(size - size_delta) <= size_tol:
             candidates.append(fill)
-    return candidates
+    return candidates, relevant
 
 
 def _has_closed_pnl(fills: List[Dict[str, Any]]) -> bool:
@@ -234,7 +286,7 @@ def _compute_record(rec: Dict[str, float], fills: List[Dict[str, Any]]) -> Dict[
         return None
     entry_px = _positive_float(rec.get("entry_px"))
     leverage_raw = rec.get("leverage", 1)
-    if leverage_raw is None:
+    if leverage_raw is None or (isinstance(leverage_raw, str) and leverage_raw == ""):
         leverage_raw = 1
     lev = _positive_leverage(leverage_raw)
     raw_size = rec.get("size")
@@ -264,14 +316,29 @@ def _compute_record(rec: Dict[str, float], fills: List[Dict[str, Any]]) -> Dict[
     ts_ms = _timestamp_ms(last.get("time"))
     if exit_px is None or ts_ms is None:
         return None
+    fill_sizes = [_positive_float(f.get("sz")) for f in fills]
+    if any(fill_size is None for fill_size in fill_sizes):
+        return None
+    try:
+        fill_total = math.fsum(fill_sizes)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(fill_total) or fill_total <= 0:
+        return None
     if size <= 0:
-        # legacy tracker that never synced a size — fall back to the total
-        # closed size from the fills (single fill → its size; split → sum).
-        fill_sizes = [_positive_float(f.get("sz")) for f in fills]
-        if any(fill_size is None for fill_size in fill_sizes):
-            return None
-        size = sum(fill_sizes)  # type: ignore[arg-type]
-        if not math.isfinite(size) or size <= 0:
+        # Legacy tracker that never synced a size: use the total closed size,
+        # but only after every fill has passed the strict numeric checks.
+        size = fill_total
+    else:
+        # A partial fill is not a full-position close.  Reconcile the summed
+        # fill evidence to the dropped tracker size with only a narrow
+        # floating-point tolerance; otherwise fail closed.
+        size_tol = max(1e-6, abs(size) * 1e-9)
+        if abs(fill_total - size) > size_tol:
+            logger.warning(
+                f"[stale-settle] {rec.get('coin')}_{side}: fill size sum "
+                f"{fill_total:g} does not reconcile to tracker size {size:g}"
+            )
             return None
     notional = round(size * entry_px, 4)
 
@@ -618,7 +685,7 @@ def _compute_scale_out(rec: Dict[str, Any], fills: List[Dict[str, Any]],
     entry_px = _positive_float(rec.get("entry_px"))
     delta = _positive_float(rec.get("size_delta"))
     leverage_raw = rec.get("leverage", 1)
-    if leverage_raw is None:
+    if leverage_raw is None or (isinstance(leverage_raw, str) and leverage_raw == ""):
         leverage_raw = 1
     lev = _positive_leverage(leverage_raw)
     entry_time_s = _entry_time_seconds(rec)
@@ -648,9 +715,23 @@ def _compute_scale_out(rec: Dict[str, Any], fills: List[Dict[str, Any]],
     size_tol = max(SCALE_OUT_SIZE_TOL * delta, SCALE_OUT_SIZE_EPS)
     if not math.isfinite(size_tol):
         return None
-    cands = _validated_scale_out_fills(
+    if "old_size" in rec or "new_size" in rec:
+        old_size = _positive_float(rec.get("old_size"))
+        new_size = _positive_float(rec.get("new_size"))
+        if old_size is None or new_size is None or old_size <= new_size:
+            return None
+        if abs((old_size - new_size) - delta) > max(SCALE_OUT_SIZE_EPS, delta * 1e-9):
+            return None
+    evidence = _validated_scale_out_fills(
         fills, coin, want_dir, open_floor_ms, now_ms_int, delta, size_tol)
-    if cands is None:
+    if evidence is None:
+        return None
+    cands, relevant = evidence
+    if relevant and len(cands) != len(relevant):
+        logger.warning(
+            f"[scale-out] {coin}_{side}: relevant fill size does not match "
+            "the shrink delta; no estimate fallback"
+        )
         return None
 
     exit_px: Optional[float] = None
@@ -675,8 +756,8 @@ def _compute_scale_out(rec: Dict[str, Any], fills: List[Dict[str, Any]],
         # the same gross-minus-estimate-fees formula as every other close path.
         net_usd = round(cpnl, 4) if cpnl is not None else \
             round(notional * spot_pct / 100.0 - fee_usd, 4)
-    elif not cands and _positive_float(est_px) is not None:
-        # No fill attributable (fills feed unavailable/rotated) — estimate at
+    elif not relevant and _positive_float(est_px) is not None:
+        # No relevant fill attributable (fills feed unavailable/rotated) — estimate at
         # the current mid. Detected within one loop cycle of the fill, so the
         # error is the intra-cycle drift; flagged in `source` for auditors.
         exit_px = _positive_float(est_px)
@@ -821,8 +902,14 @@ def _scale_out_already_booked(computed: Dict[str, Any]) -> bool:
             if old_fill_raw is not None and old_fill_ts is None:
                 raise ValueError(f"ledger row {line_no} has invalid fill_ts_ms")
             if any(row.get(field) != computed.get(field)
-                   for field in ("coin", "side", "source")):
+                   for field in ("coin", "side")):
                 continue
+            old_source = row.get("source")
+            new_source = computed.get("source")
+            if old_source not in ("tp_scale_out", "tp_scale_out_est"):
+                raise ValueError(f"ledger row {line_no} has invalid source")
+            if new_source not in ("tp_scale_out", "tp_scale_out_est"):
+                raise ValueError("computed scale-out record has invalid source")
             new_ids = {field: _numeric_identity(computed.get(field))
                        for field in numeric_fields}
             if any(identity is None for identity in new_ids.values()):
@@ -830,25 +917,109 @@ def _scale_out_already_booked(computed: Dict[str, Any]) -> bool:
             if any(old_ids[field] != new_ids[field]
                    for field in ("entry_px", "size_coin", "leverage")):
                 continue
-            if (computed.get("source") != "tp_scale_out_est"
-                    and old_ids["exit_px"] != new_ids["exit_px"]):
-                continue
             new_fill_raw = computed.get("fill_ts_ms")
             new_fill_ts = None if new_fill_raw is None else _timestamp_ms(new_fill_raw)
             if new_fill_raw is not None and new_fill_ts is None:
                 raise ValueError("computed scale-out record has invalid fill_ts_ms")
-            if computed.get("source") == "tp_scale_out_est":
-                # A mid can move between processes; the position/scale identity
-                # above is the stable dedupe key for estimates.
-                if old_fill_raw is not None or new_fill_raw is not None:
-                    continue
-            else:
+            if old_source == new_source == "tp_scale_out":
+                # Two actual fills are distinct unless they have the same fill
+                # identity.  Contradictory prices for that same fill are not
+                # permission to append another settlement row.
                 if old_fill_ts is None or new_fill_ts is None:
-                    continue
+                    raise ValueError("actual scale-out row is missing fill_ts_ms")
                 if old_fill_ts != new_fill_ts:
                     continue
+                if old_ids["exit_px"] != new_ids["exit_px"]:
+                    raise ValueError("conflicting actual fills for one scale-out")
+                return True
+            # Estimate/actual transitions (in either order) and repeated
+            # estimates share the stable position/scale identity above.  A mid
+            # or exit-price movement must not create a second booking for the
+            # same event; actual/actual distinct fills remain distinct above.
             return True
     return False
+
+
+def _scale_out_tracker_parts(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Validate the tracker identity needed for post-booking size adoption."""
+    if not isinstance(rec, dict):
+        return None
+    from hermes_trader.agents import dsl_exit
+    coin, side = rec.get("coin"), rec.get("side")
+    if not isinstance(coin, str) or not coin or side not in ("long", "short"):
+        return None
+    old_size = dsl_exit._position_finite_float(rec.get("old_size"))
+    new_size = dsl_exit._position_finite_float(rec.get("new_size"))
+    delta = dsl_exit._position_finite_float(rec.get("size_delta"))
+    entry_px = dsl_exit._position_finite_float_or_zero(rec.get("entry_px"))
+    leverage = dsl_exit._position_leverage(rec.get("leverage", 1), 1)
+    entry_time = dsl_exit._position_finite_float_or_zero(rec.get("entry_time", 0))
+    if (old_size is None or new_size is None or delta is None
+            or old_size <= new_size or delta <= 0
+            or abs((old_size - new_size) - delta) > max(1e-6, delta * 1e-9)
+            or entry_px is None or entry_px <= 0 or leverage is None
+            or entry_time is None or entry_time < 0):
+        return None
+    return {"coin": coin, "side": side, "old_size": old_size,
+            "new_size": new_size, "entry_px": entry_px}
+
+
+def _scale_out_tracker_for(rec: Dict[str, Any], expected_size: float):
+    """Return the matching active tracker only at the expected scale."""
+    from hermes_trader.agents import dsl_exit
+    parts = _scale_out_tracker_parts(rec)
+    if parts is None:
+        return None, None
+    expected = dsl_exit._position_finite_float(expected_size)
+    if expected is None:
+        return parts, None
+    key = f"{parts['coin']}_{parts['side']}"
+    with dsl_exit._registry_lock:
+        tracker = dsl_exit._active_positions.get(key)
+        if tracker is None:
+            return parts, None
+        current_size = dsl_exit._position_finite_float_or_zero(getattr(tracker, "size", 0))
+        current_entry = dsl_exit._position_finite_float_or_zero(getattr(tracker, "entry_px", 0))
+        if (current_size is None or current_entry is None
+                or current_size != expected or current_entry != parts["entry_px"]):
+            return parts, None
+        return parts, tracker
+
+
+def _adopt_scale_out_tracker(rec: Dict[str, Any]) -> None:
+    """Adopt a shrink only after its durable ledger row exists."""
+    from hermes_trader.agents import dsl_exit
+    try:
+        parts, tracker = _scale_out_tracker_for(rec, rec.get("old_size"))
+        if tracker is None:
+            # rehydrate may already have adopted the new size; accept that
+            # exact state too, but never overwrite a different scale.
+            parts, tracker = _scale_out_tracker_for(rec, rec.get("new_size"))
+        if tracker is None:
+            return
+        with dsl_exit._registry_lock:
+            if dsl_exit._active_positions.get(f"{parts['coin']}_{parts['side']}") is not tracker:
+                return
+            tracker.size = parts["new_size"]
+            dsl_exit._save_state()
+    except Exception as e:
+        logger.warning(f"[scale-out] tracker size adoption failed for {rec.get('coin')}: {e}")
+
+
+def _restore_scale_out_tracker(rec: Dict[str, Any]) -> None:
+    """Undo a rehydrate pre-adoption when settlement did not become durable."""
+    from hermes_trader.agents import dsl_exit
+    try:
+        parts, tracker = _scale_out_tracker_for(rec, rec.get("new_size"))
+        if tracker is None:
+            return
+        with dsl_exit._registry_lock:
+            if dsl_exit._active_positions.get(f"{parts['coin']}_{parts['side']}") is not tracker:
+                return
+            tracker.size = parts["old_size"]
+            dsl_exit._save_state()
+    except Exception as e:
+        logger.warning(f"[scale-out] tracker size restore failed for {rec.get('coin')}: {e}")
 
 
 def settle_scale_outs(scale_recs: List[Dict[str, Any]], *,
@@ -925,10 +1096,15 @@ def settle_scale_outs(scale_recs: List[Dict[str, Any]], *,
         for rec in scale_recs:
             if not isinstance(rec.get("coin"), str) or not rec.get("coin"):
                 logger.warning("[scale-out] malformed record coin; skipping")
+                _restore_scale_out_tracker(rec)
                 continue
             est_px = (mids or {}).get(rec["coin"])
             computed = _compute_scale_out(rec, fills, est_px, now_ms=now_ms)
             if not computed:
+                # A rehydrate may have adopted the live size already.  If no
+                # durable row was produced, restore the old size so the next
+                # cycle can regenerate and retry the same shrink evidence.
+                _restore_scale_out_tracker(rec)
                 continue
             # LEDGER ONLY — deliberately NOT memory.record_close. The outcome
             # store is the per-TRADE realized source (duel_store._model_stats /
@@ -936,29 +1112,46 @@ def settle_scale_outs(scale_recs: List[Dict[str, Any]], *,
             # a half-row there would double-count TP-scaled trades in win-rate
             # and halve avg_pnl. The SCALE_OUT ledger event is the complete
             # record; net P/L = sum(CLOSE) + sum(SCALE_OUT).
+            durable = False
+            already_booked = False
             try:
                 with _SCALE_OUT_DEDUPE_LOCK:
                     with _scale_out_file_lock():
+                        _validate_ledger_jsonl()
                         if _scale_out_already_booked(computed):
+                            durable = True
+                            already_booked = True
                             logger.info(f"[scale-out] {computed['coin']}_{computed['side']} "
                                         "already booked; skipping duplicate")
-                            continue
-                        try:
-                            booked = record_scale_out(**computed)
-                        except Exception as e:
-                            logger.warning(f"[scale-out] ledger append failed for "
-                                           f"{computed['coin']}: {e}")
-                            continue
-                        if booked is not True:
-                            raise OSError("ledger append reported failure")
-                        # ledger._append_event logs write errors internally;
-                        # do not report the settlement as booked unless the
-                        # durable row can actually be read back.
-                        if not _scale_out_already_booked(computed):
-                            raise OSError("ledger append was not verified")
+                        else:
+                            try:
+                                booked = record_scale_out(**computed)
+                            except Exception as e:
+                                logger.warning(f"[scale-out] ledger append failed for "
+                                               f"{computed['coin']}: {e}")
+                                booked = False
+                            if booked is not True:
+                                raise OSError("ledger append reported failure")
+                            # Do not report settlement as booked unless the
+                            # durable row can actually be read back.
+                            if not _scale_out_already_booked(computed):
+                                raise OSError("ledger append was not verified")
+                            durable = True
             except Exception as e:
+                durable = False
                 logger.warning(f"[scale-out] ledger dedupe/append failed for "
                                f"{computed.get('coin', 'unknown')}: {e}")
+            if not durable:
+                _restore_scale_out_tracker(rec)
+                continue
+            # Adoption happens only after the durable check/append.  If the
+            # row already existed, this also prevents a retry loop after a
+            # process restart; if the append failed, the old size was restored.
+            _adopt_scale_out_tracker(rec)
+            if already_booked:
+                # Preserve the legacy API: only newly appended rows are
+                # returned, while an existing durable row still lets the
+                # tracker adopt the new scale.
                 continue
             logger.warning(
                 f"[scale-out] booked SCALE_OUT {computed['coin']}_{computed['side']}: "

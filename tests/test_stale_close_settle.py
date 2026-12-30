@@ -224,8 +224,10 @@ def test_newest_first_fill_order_handled(ledger_file):
     last fill, not the first element of the response."""
     mem = FakeMemory()
     now = time.time()
-    fills = [_fill(px=0.03815, closed_pnl="-6.00", ts=now - 5),   # newest first
-             _fill(px=0.03811, closed_pnl="-5.92", ts=now - 40)]
+    # Split fills must sum to the dropped tracker's 9241.7 size; closedPnl
+    # remains authoritative for the aggregate PnL assertion below.
+    fills = [_fill(px=0.03815, sz="4000", closed_pnl="-6.00", ts=now - 5),  # newest first
+             _fill(px=0.03811, sz="5241.7", closed_pnl="-5.92", ts=now - 40)]
     settled = settle_stale_closes(
         [_stale_rec(entry_time=now - 900)],
         fetch_fills=lambda: fills, memory=mem,
@@ -428,3 +430,35 @@ def test_stale_close_rejects_non_string_coin(ledger_file):
     assert settled == []
     assert not ledger_file.exists() or _read(ledger_file) == []
     assert mem.closes == []
+
+
+def test_stale_close_partial_fill_size_does_not_book_full_close(ledger_file):
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec(size=100.0)], fetch_fills=lambda: [_fill(sz="1.0")],
+        memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert mem.closes == [] and mem.cooldowns == {}
+    assert not ledger_file.exists() or _read(ledger_file) == []
+
+
+def test_incomplete_open_row_blocks_stale_close_append(ledger_file):
+    ledger_file.write_text('{"event":"OPEN"}\n')
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec()], fetch_fills=lambda: [_fill()], memory=mem,
+        read_agent_config=lambda: {})
+    assert settled == []
+    assert mem.closes == [] and mem.cooldowns == {}
+    assert ledger_file.read_text() == '{"event":"OPEN"}\n'
+
+
+def test_stale_close_empty_leverage_uses_legacy_default(ledger_file):
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec(leverage="")], fetch_fills=lambda: [_fill()],
+        memory=mem, read_agent_config=lambda: {})
+    assert len(settled) == 1
+    assert settled[0]["leverage"] == 1
+    assert len(_read(ledger_file)) == 1
+    assert _read(ledger_file)[0]["leverage"] == 1

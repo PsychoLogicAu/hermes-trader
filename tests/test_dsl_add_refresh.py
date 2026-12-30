@@ -12,6 +12,7 @@ average and clamps peak_px to the new basis.
 
 from __future__ import annotations
 
+import json
 import time
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -408,3 +409,36 @@ def test_rehydrate_missing_leverage_uses_default_for_shrink(
     assert records[0]["kind"] == "scale_out"
     assert records[0]["leverage"] == 5
     assert tracker.size == 0.06
+
+
+@pytest.mark.parametrize("bad_szi", [True, "1e-4000"])
+def test_rehydrate_rejects_boolean_and_underflow_size(bad_szi):
+    tracker = _track("BTC", "long", 100.0, 10.0)
+    records = dsl_exit.rehydrate_from_exchange([{
+        "position": {"coin": "BTC", "szi": bad_szi, "entryPx": "100"}
+    }])
+    assert records == []
+    assert dsl_exit._active_positions["BTC_long"] is tracker
+    assert tracker.size == 10.0
+
+
+def test_rehydrate_malformed_row_preserves_whole_registry():
+    tracker = _track("BTC", "long", 100.0, 10.0)
+    records = dsl_exit.rehydrate_from_exchange([
+        _pos("BTC", 5, 100.0), None,
+    ])
+    assert records == []
+    assert dsl_exit._active_positions["BTC_long"] is tracker
+    assert tracker.size == 10.0
+
+
+def test_state_loader_skips_boolean_size(tmp_path):
+    tracker = _track("BTC", "long", 100.0, 10.0)
+    row = dsl_exit._tracker_to_dict(tracker)
+    row["size"] = True
+    with open(dsl_exit.DSL_STATE_FILE, "w") as handle:
+        json.dump({"positions": [row]}, handle)
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = False
+    dsl_exit.load_state(force=True)
+    assert dsl_exit._active_positions == {}

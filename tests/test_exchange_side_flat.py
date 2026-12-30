@@ -507,7 +507,7 @@ def test_preclose_missing_fills_uses_close_path_mid_estimate(
 
 
 @pytest.mark.parametrize("mode", ["raise", "empty"])
-def test_preclose_settlement_failure_is_nonfatal_and_adopts_size(
+def test_preclose_settlement_failure_is_nonfatal_and_preserves_size_for_retry(
         fakes, ledger_file, monkeypatch, mode):
     global _ORDER_RESULT
     _ORDER_RESULT = {"ok": True}  # no fill evidence: position remains open
@@ -526,11 +526,14 @@ def test_preclose_settlement_failure_is_nonfatal_and_adopts_size(
 
     assert res["noop"] == "no_fill_position_still_open"
     tracker = dsl_exit._active_positions["UNI_short"]
-    assert tracker.size == pytest.approx(5.6)
+    # Failed/ambiguous settlement must not destroy the evidence needed for a
+    # later retry.  Adoption happens only after a durable SCALE_OUT row exists.
+    assert tracker.size == pytest.approx(11.2)
     assert not ledger_file.exists() or _rows(ledger_file) == []
 
 
-@pytest.mark.parametrize("bad_szi", [float("inf"), float("-inf"), float("nan"), 0.0])
+@pytest.mark.parametrize("bad_szi", [float("inf"), float("-inf"), float("nan"), 0.0,
+                                    True, "1e-4000"])
 def test_preclose_rejects_invalid_exchange_size(clean_state, monkeypatch, bad_szi):
     tracker = _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
                        leverage=5)
@@ -548,3 +551,114 @@ def test_preclose_rejects_invalid_exchange_size(clean_state, monkeypatch, bad_sz
     assert result == []
     assert calls == []
     assert tracker.size == pytest.approx(11.2)
+
+
+def test_close_malformed_account_rows_preserve_tracker(fakes, ledger_file):
+    _tracker()
+    fakes.states.append({"asset_positions": [None]})
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False and res["error"] == "account_state_failed"
+    assert "UNI_short" in dsl_exit._active_positions
+    assert fakes.orders == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_close_boolean_exchange_size_is_not_flat_evidence(fakes, ledger_file):
+    _tracker()
+    fakes.states.append(_pos_state(szi=True))
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False and res["error"] == "bad_szi"
+    assert "UNI_short" in dsl_exit._active_positions
+    assert fakes.orders == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_flat_read_with_boolean_tracker_size_keeps_tracker(fakes, ledger_file):
+    tracker = _tracker()
+    tracker.size = True
+    fakes.states.append(_flat_state())
+    fakes.fills.append(_close_fill())
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["noop"] == "already_flat_settle_pending"
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.orders == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_failed_scale_out_append_restores_size_and_retries(
+        fakes, ledger_file, monkeypatch):
+    tracker = _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+                       leverage=5)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="6.9493")
+    monkeypatch.setattr(dsl_exit, "_loaded_from_disk", True)
+    recs = dsl_exit.rehydrate_from_exchange(state["asset_positions"])
+    assert len(recs) == 1
+    real_append = ledger._append_event
+    failed = [True]
+
+    def fail_first_append(*args, **kwargs):
+        if failed[0]:
+            failed[0] = False
+            return False
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(ledger, "_append_event", fail_first_append)
+    fills = [_close_fill(sz="5.6")]
+    first = stale_close_settle.settle_scale_outs(
+        recs, fetch_fills=lambda: fills, mids={"UNI": 7.3})
+    assert first == []
+    assert tracker.size == pytest.approx(11.2)
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+    # The next reconciliation sees the old size again and can book the same
+    # shrink evidence instead of permanently losing it.
+    retry_recs = dsl_exit.rehydrate_from_exchange(state["asset_positions"])
+    assert len(retry_recs) == 1
+    second = stale_close_settle.settle_scale_outs(
+        retry_recs, fetch_fills=lambda: fills, mids={"UNI": 7.3})
+    assert len(second) == 1
+    assert len(_rows(ledger_file)) == 1
+    assert tracker.size == pytest.approx(5.6)
+
+
+@pytest.mark.parametrize("response", [
+    None,
+    [],
+    {"ok": "yes", "avg_px": 7.3084, "total_sz": 5.6},
+    {"ok": True, "avg_px": True, "total_sz": 5.6},
+    {"ok": True, "avg_px": 7.3084, "total_sz": True},
+    {"ok": True, "avg_px": 7.3084, "total_sz": 0},
+    {"ok": True, "avg_px": 7.3084, "total_sz": 6.0},
+])
+def test_close_rejects_malformed_order_or_fill_response(
+        fakes, ledger_file, monkeypatch, response):
+    tracker = _tracker()
+    fakes.states.append(_pos_state())
+
+    def bad_order(**kwargs):
+        fakes.orders.append(kwargs)
+        return response
+
+    monkeypatch.setattr(executor, "place_hl_order", bad_order)
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.memory.closes == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_close_no_fill_with_malformed_post_read_keeps_tracker(
+        fakes, ledger_file, monkeypatch):
+    tracker = _tracker()
+    fakes.states.append(_pos_state())
+    fakes.states.append({"asset_positions": [None], "equity": "150"})
+
+    def no_fill_order(**kwargs):
+        fakes.orders.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(executor, "place_hl_order", no_fill_order)
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["noop"] == "no_fill_postread_failed"
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert not ledger_file.exists() or _rows(ledger_file) == []

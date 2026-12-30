@@ -332,3 +332,54 @@ def test_scale_out_rejects_non_string_coin(ledger_file):
                                 mids={"123": 287.0})
     assert settled == []
     assert _read(ledger_file) == []
+
+
+def test_scale_out_estimate_then_actual_is_one_event(ledger_file):
+    rec = _scale_rec()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [],
+                              mids={"TAO": 287.0})
+    second = settle_scale_outs([rec], fetch_fills=lambda: [_fill()],
+                               mids={"TAO": 288.0})
+    assert len(first) == 1
+    assert second == []
+    rows = _read(ledger_file)
+    assert len(rows) == 1
+    assert rows[0]["source"] == "tp_scale_out_est"
+
+
+def test_scale_out_actual_then_estimate_is_one_event(ledger_file):
+    rec = _scale_rec()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [_fill()])
+    second = settle_scale_outs([rec], fetch_fills=lambda: [],
+                               mids={"TAO": 288.0})
+    assert len(first) == 1
+    assert second == []
+    rows = _read(ledger_file)
+    assert len(rows) == 1
+    assert rows[0]["source"] == "tp_scale_out"
+
+
+def test_scale_out_mismatched_relevant_fill_never_estimates(ledger_file):
+    settled = settle_scale_outs(
+        [_scale_rec()], fetch_fills=lambda: [_fill(sz="0.01")],
+        mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_incomplete_open_row_blocks_scale_out_append(ledger_file):
+    ledger_file.write_text('{"event":"OPEN"}\n')
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [_fill()],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert ledger_file.read_text() == '{"event":"OPEN"}\n'
+
+
+def test_scale_out_empty_leverage_uses_legacy_default(ledger_file):
+    settled = settle_scale_outs(
+        [_scale_rec(leverage="")], fetch_fills=lambda: [_fill()],
+        mids={"TAO": 287.0})
+    assert len(settled) == 1
+    assert settled[0]["leverage"] == 1
+    assert len(_read(ledger_file)) == 1
+    assert _read(ledger_file)[0]["leverage"] == 1
