@@ -1042,6 +1042,11 @@ def _validate_tape_state_snapshot_history(btc_history: Any) -> Optional[List[Any
         timestamp = _state_admission_snapshot_integer(
             bar[0], "tape_history_timestamp")
         close = _state_admission_snapshot_input(bar[1], "tape_history_close")
+        # The live producer filters non-positive bars.  In strict snapshot
+        # mode they are malformed present data, not a silent gap sentinel.
+        if close <= 0:
+            raise SnapshotOnlyMarketError(
+                "state-admission tape history close must be positive")
         out.append((timestamp, close))
     return out
 
@@ -1147,6 +1152,14 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
 
     try:
         if strict_snapshot:
+            # The snapshot preflight validates this field before any side or
+            # band early return.  Keep direct strict admission aligned, while
+            # preserving None/absent as the intentional recovery-data gap.
+            _raw_net6h = analysis.get("btc_net_6h")
+            if _raw_net6h is not None:
+                analysis = dict(analysis)
+                analysis["btc_net_6h"] = _state_admission_snapshot_input(
+                    _raw_net6h, "btc_net_6h")
             conf = _number(analysis.get("confidence"), "confidence", producer=True)
         else:
             conf = float(analysis.get("confidence", 0) or 0)
@@ -1217,13 +1230,20 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # ``btc_history_1h`` ONLY when the block exists (no fetch cost
             # otherwise); fail-open to 'no-history' on a candle gap.
             _st = ""
+            _strict_arms = None
             _tapecfg = sub.get("tape_state") if isinstance(sub.get("tape_state"), dict) else None
             if _tapecfg is not None:
-                if strict_snapshot and bool(_tapecfg.get("require_arm", False)):
+                if strict_snapshot:
                     _tapecfg = _normalize_tape_state_snapshot_config(_tapecfg)
                     analysis = dict(analysis)
                     analysis["btc_history_1h"] = _validate_tape_state_snapshot_history(
                         analysis.get("btc_history_1h"))
+                    # Validate the same arm/derived arithmetic even when the
+                    # arm is only an annotation.  Its result is not a gate in
+                    # stamp-only mode, but malformed raw data must not pass.
+                    _strict_arms = tape_state_arms(
+                        analysis.get("btc_history_1h"), _tapecfg, band_max=_mx,
+                        strict=True)
                 _st = " tape [" + tape_state_stamp(
                     analysis.get("btc_history_1h"), _tapecfg, band_max=_mx) + "]"
             # Arm GATE (t_860f95f8, 2026-10-30, owner ruling): the short band
@@ -1239,9 +1259,7 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # stamp stays fail-open because it is log-only; a gate is not).
             if _tapecfg is not None and bool(_tapecfg.get("require_arm", False)):
                 if strict_snapshot:
-                    _arms = tape_state_arms(
-                        analysis.get("btc_history_1h"), _tapecfg, band_max=_mx,
-                        strict=True)
+                    _arms = _strict_arms
                 else:
                     _arms = tape_state_arms(
                         analysis.get("btc_history_1h"), _tapecfg, band_max=_mx)
@@ -5189,9 +5207,10 @@ def _prepare_state_admission_snapshot(
                        and tape_cfg.get("require_arm", False))
     if isinstance(tape_cfg, dict):
         # The pure helper renders the stamp before evaluating arm/recovery.
-        # Preserve that annotation; only a required arm makes a gap strict.
-        # Log-only gaps use a non-recording optional snapshot reader and retain
-        # the legacy no-history behaviour.
+        # Preserve that annotation.  Missing/stale log-only gaps use the
+        # non-recording optional reader; a fresh raw value is retained unchanged
+        # so strict state_admission validates it and its derived arithmetic
+        # before stamping instead of silently converting it to no-history.
         from hermes_trader.client.hl_client import (
             SnapshotOnlyMarketError, _candle_read_only, _snapshot_cached_optional,
         )
@@ -5199,8 +5218,8 @@ def _prepare_state_admission_snapshot(
             if require_arm or not _candle_read_only():
                 history = market_regime.btc_tape_history()
             else:
-                # Keep the public helper's signature and ordinary behavior
-                # unchanged; only the nested annotation read is fail-open.
+                # Missing/stale annotation remains fail-open.  Fresh values
+                # are returned unchanged for strict admission validation.
                 history = _snapshot_cached_optional(
                     "tape_hist_cache", market_regime._TAPE_HIST_TTL_S,
                     "BTC tape-history snapshot")
@@ -5275,7 +5294,9 @@ def _prepare_state_admission_snapshot(
                             spread, "expert_spread_pct")
                 elif signal_key == "chronos":
                     from hermes_trader.client.hl_client import SnapshotOnlyMarketError
-                    tail_cfg = config.get("chronos_tail_trigger_gate") or {}
+                    # Only an absent block gets the legacy default.  A present
+                    # falsy scalar/container is malformed, not an empty dict.
+                    tail_cfg = config.get("chronos_tail_trigger_gate", {})
                     if not isinstance(tail_cfg, dict):
                         raise SnapshotOnlyMarketError(
                             "state-admission chronos window config is malformed")

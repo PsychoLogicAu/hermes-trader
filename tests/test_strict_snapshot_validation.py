@@ -46,9 +46,11 @@ CLAUSE = {"shadow": False, "short": {
 }}
 
 
-def _direct(history, clause=CLAUSE):
+def _direct(history, clause=CLAUSE, *, drift=-1.0, net6h=None):
     analysis = {"side": "short", "confidence": 0.30,
-                "btc_drift_24h": -1.0, "btc_history_1h": history}
+                "btc_drift_24h": drift, "btc_history_1h": history}
+    if net6h is not None:
+        analysis["btc_net_6h"] = net6h
     return risk_gates.state_admission(
         analysis, clause, True, strict_snapshot=True)
 
@@ -69,10 +71,12 @@ def _ctx(clause):
     return ctx
 
 
-def _real(history, clause=CLAUSE):
+def _real(history, clause=CLAUSE, *, tape=None):
     ctx = _ctx(clause)
+    if tape is None:
+        tape = {"drift": -1.0, "net6h": 0.0}
     snapshot = {
-        "tape_cache": ({"drift": -1.0, "net6h": 0.0}, time.time()),
+        "tape_cache": (tape, time.time()),
         "tape_hist_cache": (history, time.time()),
     }
     with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
@@ -159,7 +163,78 @@ def test_derived_tape_drift_overflow_is_rejected(close):
         _real(hist, clause)
 
 
-def _quality_real(window_steps):
+def _stamp_clause(require_arm=False):
+    clause = _disarm_clause(1)
+    tape = clause["short"]["tape_state"]
+    tape["require_arm"] = require_arm
+    tape["disarm_above_pct"] = None
+    tape["disarm_hard_above_pct"] = None
+    return clause
+
+
+@pytest.mark.parametrize("history", [
+    {bar: None for bar in VALID}, set(VALID), "not-a-history",
+])
+def test_stamp_only_rejects_malformed_history_containers(history):
+    clause = _stamp_clause()
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(history, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(history, clause)
+
+
+@pytest.mark.parametrize("close", [
+    True, float("nan"), float("inf"), "banana", 1e308, 0.0, -1.0,
+])
+@pytest.mark.parametrize("require_arm", [False, True])
+def test_strict_history_rejects_malformed_or_nonpositive_closes(close, require_arm):
+    hist = VALID + [(VALID[-1][0] + H, close)]
+    clause = _stamp_clause(require_arm)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(hist, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(hist, clause)
+
+
+@pytest.mark.parametrize("history", [None, [], VALID[:10]])
+def test_strict_stamp_only_gaps_remain_inert(history):
+    clause = _stamp_clause()
+    admit, why, _ = _direct(history, clause)
+    assert admit and "no-history" in why
+    result = _real(history, clause)
+    assert result["pass"] is True and "no-history" in result["clause_why"]
+
+
+def _recovery_clause():
+    return {"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+        "net6h_recovery_max_pct": 2.0,
+    }}
+
+
+@pytest.mark.parametrize("clause,drift", [
+    (_recovery_clause(), 1.0),
+    ({"shadow": False, "short": {
+        "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
+    }}, -1.5),
+])
+def test_present_malformed_net6h_is_aligned(clause, drift):
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause, drift=drift, net6h=True)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause, tape={"drift": drift, "net6h": True})
+
+
+def test_missing_net6h_remains_inert():
+    clause = _recovery_clause()
+    assert _direct(VALID, clause, drift=-1.5)[0] is True
+    assert _real(VALID, clause, tape={"drift": -1.5})["pass"] is True
+
+
+_MISSING = object()
+
+
+def _quality_real(window_steps=6, *, tail_cfg=_MISSING):
     clause = {"shadow": False, "short": {
         "btc24_min_pct": -3.0, "btc24_max_pct": 0.0,
         "quality": {"max_chronos_tail_pct": 500.0},
@@ -168,10 +243,12 @@ def _quality_real(window_steps):
     ctx.decision_signal_snapshot = {
         "chronos": SimpleNamespace(error=None, q90_path_pct=[1.0] * 6),
     }
+    if tail_cfg is _MISSING:
+        tail_cfg = {"window_steps": window_steps}
     config = {
         "runner_entry_gate": {"allow_shorts": True},
         "chronos_signal": {"enabled": True},
-        "chronos_tail_trigger_gate": {"window_steps": window_steps},
+        "chronos_tail_trigger_gate": tail_cfg,
     }
     snapshot = {"tape_cache": ({"drift": -1.5, "net6h": 0.0}, time.time())}
     with _read_only_candle_scope(snapshot=snapshot, ledger_open={}):
@@ -189,3 +266,9 @@ def test_chronos_window_steps_require_exact_integers(raw):
 
 def test_chronos_window_integer_string_remains_valid():
     assert _quality_real("6")["pass"] is True
+
+
+@pytest.mark.parametrize("raw", [[], False, 0, "", None])
+def test_falsy_chronos_tail_config_is_rejected(raw):
+    with pytest.raises(SnapshotOnlyMarketError):
+        _quality_real(tail_cfg=raw)
