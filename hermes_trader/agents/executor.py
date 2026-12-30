@@ -23,6 +23,7 @@ from hermes_trader.agents.config_store import (
     apply_seat_gate_bars,
     canonical_config_key,
     canonicalize_neutral_keys,
+    copy_config_preserving_raw_neutral,
     effective_conf_floor,
     inherit_raw_neutral_provenance,
     is_neutral_config_key,
@@ -1551,7 +1552,8 @@ def _profile_gate_bars(
     bars = canonicalize_neutral_keys((profile or {}).get("gate_bars"))
     if not isinstance(bars, dict) or not bars:
         return config
-    out = canonicalize_neutral_keys(dict(config))
+    out = canonicalize_neutral_keys(
+        copy_config_preserving_raw_neutral(config))
     for key, bar in bars.items():
         key = canonical_config_key(key)
         if key == "tape_age_gate":
@@ -1921,8 +1923,8 @@ def _resolve_decision_snapshot(
         profiles[primary_model] = cached_primary_profile
     primary_profile = profile_for(primary_model)
     resolved = _profile_gate_bars(
-        config, primary_model, primary_profile) if primary_model else dict(config)
-    resolved = dict(resolved or {})
+        config, primary_model, primary_profile) if primary_model else copy_config_preserving_raw_neutral(config)
+    resolved = copy_config_preserving_raw_neutral(resolved or {})
     resolved = inherit_raw_neutral_provenance(resolved, config)
     floor, floor_source = _profile_conf_floor(
         resolved, analysis.get("side", "long") or "long", primary_model,
@@ -2760,7 +2762,7 @@ def maybe_execute(
             config = {}
         else:
             # One decision must use one config snapshot, including seat gate bars.
-            config = dict(_probe_config)
+            config = copy_config_preserving_raw_neutral(_probe_config)
         decision_profile_snapshot = probe_context.get("profile_snapshot")
         profile_snapshot_error = _validate_decision_profile_snapshot(
             decision_profile_snapshot)
@@ -2798,12 +2800,12 @@ def maybe_execute(
         # resume only the model workers immediately; the ordinary shadow launch
         # below will use this executor config at its legacy location.
         authority_read_failed = bool(deferred.get("authority_read_failed"))
-        deferred["runtime_config"] = dict(config)
+        deferred["runtime_config"] = copy_config_preserving_raw_neutral(config)
         if authority_read_failed:
             # A transient loop read failure may have recorded false enablement
             # for a startup-disabled worker.  The executor's successful read is
             # newer authority; re-resolve against it plus the startup config.
-            deferred["config"] = dict(config)
+            deferred["config"] = copy_config_preserving_raw_neutral(config)
             deferred["model_enabled"] = None
         deferred.pop("authority_read_failed", None)
         if not _accrual_armed_outer:
@@ -2854,7 +2856,7 @@ def maybe_execute(
     # open the order and then crash in select_exit_params before the backup SL
     # or the DSL tracker was registered.
     try:
-        config = dict(config)
+        config = copy_config_preserving_raw_neutral(config)
         config["dsl_exit"] = normalize_dsl_config(config.get("dsl_exit"))
     except (DslConfigError, OverflowError) as _dsl_cfg_e:
         logger.warning(
@@ -2934,7 +2936,7 @@ def maybe_execute(
     if not _runner_shadow_probe and not _accrual_armed_outer:
         if isinstance(analysis.get("_deferred_shadow_warmup"), dict):
             try:
-                analysis["_deferred_shadow_warmup"]["config"] = dict(config)
+                analysis["_deferred_shadow_warmup"]["config"] = copy_config_preserving_raw_neutral(config)
                 _resume_deferred_shadow_warmup(analysis)
                 shadow_dispatched = True
             except Exception as _warmup_e:
@@ -2946,7 +2948,7 @@ def maybe_execute(
         # the authoritative decision; a blocked decision discards it.
         if accrual_shadow_marker is None:
             accrual_shadow_marker = {}
-        accrual_shadow_marker["config"] = dict(config)
+        accrual_shadow_marker["config"] = copy_config_preserving_raw_neutral(config)
     elif (not _runner_shadow_probe
             and bool(_shadow_cfg.get("enabled", False))
             and not shadow_dispatched):

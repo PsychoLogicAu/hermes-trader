@@ -197,6 +197,16 @@ def _wrap_raw_neutral(value: Any) -> Any:
     return value
 
 
+def copy_config_preserving_raw_neutral(config: Any) -> Any:
+    """Shallow-copy a config dict without dropping raw-neutral metadata."""
+    if not isinstance(config, dict):
+        return config
+    raw = getattr(config, "_raw_neutral", None)
+    if raw is None:
+        return dict(config)
+    return _RawNeutralConfig(config, raw_neutral=raw)
+
+
 def inherit_raw_neutral_provenance(target: Any, source: Any) -> Any:
     """Carry source raw-neutral metadata through a snapshot copy."""
     raw = getattr(source, "_raw_neutral", None)
@@ -529,7 +539,7 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
     )
     if not isinstance(bars, dict) or not bars:
         return config
-    out = canonicalize_neutral_keys(dict(config))
+    out = canonicalize_neutral_keys(copy_config_preserving_raw_neutral(config))
 
     # Tape-age SHORT quality bar is a global entry filter (owner ruling
     # 2026-12-17/18): seat-profile gate_bars must not override/loosen it
