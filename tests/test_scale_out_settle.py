@@ -224,3 +224,111 @@ def test_user_fills_fetch_uses_hl_client_seam(monkeypatch):
 
     assert fills == [{"coin": "TAO"}]
     assert calls == [("/info", {"type": "userFills", "user": "0xUSER"}, 15)]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("entry_px", "nan"), ("entry_px", "inf"), ("entry_px", 0),
+    ("size_delta", "nan"), ("size_delta", 0), ("size_delta", -0.06),
+    ("old_size", "nan"), ("new_size", "inf"),
+    ("leverage", "inf"), ("leverage", 0), ("leverage", "junk"),
+    ("leverage", True), ("size_delta", True), ("entry_time", "nan"),
+    ("entry_time", True),
+])
+def test_scale_out_rejects_invalid_record_numbers(ledger_file, field, value):
+    rec = _scale_rec()
+    rec[field] = value
+    settled = settle_scale_outs(
+        [rec], fetch_fills=lambda: [_fill()], mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("px", "nan"), ("px", "inf"), ("px", 0), ("px", -1), ("px", "junk"),
+    ("sz", "nan"), ("sz", "inf"), ("sz", 0), ("sz", -0.06), ("sz", "junk"),
+    ("closedPnl", "nan"), ("closedPnl", "junk"), ("closedPnl", True),
+    ("time", "nan"), ("time", None), ("time", 0), ("time", False),
+    ("time", 1.5),
+])
+def test_scale_out_rejects_invalid_fill_numbers(ledger_file, field, value):
+    fill = _fill()
+    fill[field] = value
+    settled = settle_scale_outs(
+        [_scale_rec()], fetch_fills=lambda: [fill], mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_repeated_call_is_deduped_by_ledger(ledger_file):
+    rec = _scale_rec()
+    fill = _fill()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [fill],
+                              mids={"TAO": 287.0})
+    second = settle_scale_outs([rec], fetch_fills=lambda: [fill],
+                               mids={"TAO": 287.0})
+    assert len(first) == 1
+    assert second == []
+    assert len(_read(ledger_file)) == 1
+
+
+def test_scale_out_rejects_non_dict_records(ledger_file):
+    settled = settle_scale_outs([None], fetch_fills=lambda: [],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+@pytest.mark.parametrize("fills", [
+    {"coin": "TAO"}, [None], "not-a-fill-list",
+])
+def test_scale_out_rejects_malformed_fill_response_without_estimate(
+        ledger_file, fills):
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: fills,
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_missing_fill_time_does_not_fall_back_to_mid(ledger_file):
+    fill = _fill()
+    fill.pop("time")
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [fill],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_malformed_ledger_fails_closed(ledger_file):
+    ledger_file.write_text("not-json\n")
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert ledger_file.read_text() == "not-json\n"
+
+
+def test_scale_out_estimate_dedupe_survives_mid_movement(ledger_file):
+    rec = _scale_rec()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [],
+                              mids={"TAO": 287.0})
+    second = settle_scale_outs([rec], fetch_fills=lambda: [],
+                               mids={"TAO": 288.0})
+    assert len(first) == 1
+    assert second == []
+    assert len(_read(ledger_file)) == 1
+
+
+def test_scale_out_append_failure_is_not_reported(
+        ledger_file, monkeypatch):
+    monkeypatch.setattr(ledger, "_append_event", lambda *args: False)
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [_fill()])
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_rejects_non_string_coin(ledger_file):
+    rec = _scale_rec(coin=123)
+    fill = _fill(coin="123")
+    settled = settle_scale_outs([rec], fetch_fills=lambda: [fill],
+                                mids={"123": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []

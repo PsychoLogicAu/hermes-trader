@@ -34,8 +34,8 @@ LEDGER_FILE = os.environ.get(
 )
 
 
-def _append_event(event_type: str, data: Dict[str, Any]) -> None:
-    """Write a single event to the ledger file (atomic append)."""
+def _append_event(event_type: str, data: Dict[str, Any]) -> bool:
+    """Write one event and report whether the append actually succeeded."""
     record = {
         "event": event_type,
         "ts": int(time.time() * 1000),
@@ -48,6 +48,8 @@ def _append_event(event_type: str, data: Dict[str, Any]) -> None:
             f.write(line + "\n")
     except Exception as e:
         logger.warning(f"[ledger] append failed (non-fatal): {e}")
+        return False
+    return True
 
 
 def record_open(
@@ -97,7 +99,7 @@ def record_scale_out(
     hold_minutes: float | None = None,
     fill_ts_ms: int | None = None,
     source: str = "tp_scale_out",
-) -> None:
+) -> bool:
     """Record a partial (scale-out) close — the TP half taken server-side.
 
     The exchange-side TP trigger (`tp_scale_fraction`, executor entry bracket)
@@ -133,7 +135,7 @@ def record_scale_out(
         rec["fill_ts_ms"] = fill_ts_ms
         rec["fill_ts_iso"] = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(fill_ts_ms / 1000))
-    _append_event("SCALE_OUT", rec)
+    return _append_event("SCALE_OUT", rec)
 
 
 def record_close(
@@ -152,14 +154,14 @@ def record_close(
     exit_reason: str | None = None,
     exit_type: str | None = None,
     perception_id: str | None = None,
-) -> None:
+) -> bool:
     """Record a closing trade with full realized details.
 
     perception_id carries the join key back to the duel perception log so
     closed rows can be mapped to the paired A/B verdict directly (no
     .agent-memory.json bridge).
     """
-    _append_event("CLOSE", {
+    return _append_event("CLOSE", {
         "coin": coin,
         "side": side,
         "entry_px": entry_px,

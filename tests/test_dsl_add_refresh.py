@@ -276,3 +276,135 @@ def test_entry_wobble_within_tolerance_is_noop():
     dsl_exit.rehydrate_from_exchange([_pos("ETH", 10, 100.05, lev=5)])
     assert t.entry_px == 100.0 and t.size == 10.0
     assert t.peak_px == 101.5
+
+
+@pytest.mark.parametrize("field,value", [
+    ("szi", "nan"), ("szi", "inf"), ("szi", "junk"),
+    ("szi", "1e-9999"),
+    ("entryPx", "nan"), ("entryPx", "inf"), ("entryPx", "0"),
+    ("entryPx", "1e-9999"),
+    ("entryPx", "junk"),
+    ("leverage", {"value": "inf"}), ("leverage", {"value": "0"}),
+    ("leverage", {"value": "junk"}), ("leverage", {"value": "2.5"}),
+])
+def test_rehydrate_invalid_exchange_numbers_preserve_tracker(
+        monkeypatch, tmp_path, field, value):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0.06, 278.35, lev=5)
+    position["position"][field] = value
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert records == []
+    assert tracker.size == 0.12
+    assert tracker.entry_px == 278.35
+    assert tracker.leverage == 5
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+def test_rehydrate_zero_size_row_is_valid_flat_evidence(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0, 0)
+    position["position"].pop("leverage")
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "stale_close"
+    assert records[0]["coin"] == "TAO"
+    assert "TAO_long" not in dsl_exit._active_positions
+
+
+@pytest.mark.parametrize("rows", [
+    [None],
+    ["not-a-row"],
+    [{"position": "not-a-dict"}],
+    [{"position": {}}],
+    [{"position": {"coin": "TAO"}}],
+    [{"position": {"coin": "TAO", "szi": None, "entryPx": "1"}}],
+    [{"position": {"coin": "TAO", "szi": "0", "entryPx": None}}],
+])
+def test_rehydrate_malformed_position_containers_preserve_tracker(
+        monkeypatch, tmp_path, rows):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+
+    records = dsl_exit.rehydrate_from_exchange(rows, default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+    assert tracker.size == 0.12
+
+
+@pytest.mark.parametrize("positions", [None, {}, "", set()])
+def test_rehydrate_malformed_outer_response_preserves_tracker(
+        monkeypatch, tmp_path, positions):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+
+    records = dsl_exit.rehydrate_from_exchange(positions, default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+def test_rehydrate_malformed_flat_leverage_preserves_tracker(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0, 0)
+    position["position"]["leverage"] = {"value": True}
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+@pytest.mark.parametrize("field,value", [
+    ("size", True), ("entry_px", True), ("leverage", True),
+    ("entry_time", True), ("size", "nan"), ("entry_px", "inf"),
+])
+def test_rehydrate_invalid_tracker_numbers_preserve_tracker(
+        monkeypatch, tmp_path, field, value):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    setattr(tracker, field, value)
+
+    records = dsl_exit.rehydrate_from_exchange(
+        [_pos("TAO", 0.06, 278.35, lev=5)], default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+def test_rehydrate_missing_leverage_uses_default_for_shrink(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0.06, 278.35)
+    position["position"].pop("leverage")
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "scale_out"
+    assert records[0]["leverage"] == 5
+    assert tracker.size == 0.06

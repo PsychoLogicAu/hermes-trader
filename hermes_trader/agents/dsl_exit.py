@@ -1213,6 +1213,50 @@ def _policy_from_config() -> ExitPolicy:
         return ExitPolicy()
 
 
+def _position_finite_float(value: Any) -> Optional[float]:
+    """Parse a position number without accepting JSON booleans or non-finite values."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if number == 0.0:
+        # A nonzero value that underflowed to zero is malformed evidence, not
+        # a legitimate flat position or zero size.
+        try:
+            if Decimal(str(value)) != 0:
+                return None
+        except (InvalidOperation, TypeError, ValueError, OverflowError):
+            pass
+    return number
+
+
+def _position_finite_float_or_zero(value: Any) -> Optional[float]:
+    """Parse a tracker number, treating only missing/empty legacy values as zero."""
+    if isinstance(value, bool):
+        return None
+    if value is None or (isinstance(value, str) and value == ""):
+        return 0.0
+    return _position_finite_float(value)
+
+
+def _position_leverage(value: Any, default_leverage: Any) -> Optional[int]:
+    """Parse exchange leverage, distinguishing a missing value from zero."""
+    if isinstance(value, dict):
+        raw = value.get("value")
+    else:
+        raw = value
+    if raw is None or raw == "":
+        raw = default_leverage
+    number = _position_finite_float(raw)
+    if number is None or number <= 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
 def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                             policy: Optional[ExitPolicy] = None,
                             default_leverage: int = 1,
@@ -1246,38 +1290,108 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
     # Hierarchy: registry → check (never the reverse), so no deadlock.
     with _registry_lock:
         live_keys = set()
+        # A malformed row for a coin is not evidence that its old tracker
+        # disappeared.  Remember only those coins; a valid zero-size row is
+        # flat evidence and must still allow the stale-close path to run.
+        preserve_coins = set()
+        preserve_all = False
         added = 0
         _stale_close_records: List[Dict[str, Any]] = []
-        for p in asset_positions or []:
-            pos = p.get("position", {}) if isinstance(p, dict) else {}
+        if asset_positions is None or isinstance(
+                asset_positions, (str, bytes, dict, set)):
+            logger.warning("[dsl] malformed exchange position response; preserving trackers")
+            return []
+        try:
+            rows = list(asset_positions)
+        except Exception as e:
+            logger.warning(f"[dsl] malformed exchange position iterable; preserving trackers: {e}")
+            return []
+        for p in rows:
+            if not isinstance(p, dict):
+                preserve_all = True
+                continue
+            pos = p.get("position", {})
+            if not isinstance(pos, dict):
+                preserve_all = True
+                continue
             coin = pos.get("coin")
-            if not coin:
+            if not isinstance(coin, str) or not coin:
+                preserve_all = True
                 continue
-            try:
-                szi = float(pos.get("szi", "0") or 0)
-                entry = float(pos.get("entryPx") or 0)
-            except (TypeError, ValueError):
+            if "szi" not in pos:
+                preserve_coins.add(coin)
                 continue
-            if szi == 0 or entry <= 0:
+            raw_szi = pos["szi"]
+            if raw_szi is None or (isinstance(raw_szi, str) and raw_szi == ""):
+                preserve_coins.add(coin)
+                continue
+            if "entryPx" in pos:
+                raw_entry = pos["entryPx"]
+                if raw_entry is None or (isinstance(raw_entry, str) and raw_entry == ""):
+                    preserve_coins.add(coin)
+                    continue
+            else:
+                # A missing entry price is harmless only for an explicit flat
+                # row; a nonzero position will be rejected below.
+                raw_entry = 0
+            szi = _position_finite_float(raw_szi)
+            entry = _position_finite_float(raw_entry)
+            if szi is None or entry is None or entry < 0:
+                preserve_coins.add(coin)
+                continue
+            if szi == 0:
+                # A flat row needs no entry price or leverage.  If leverage is
+                # present, however, malformed values still make the row unsafe
+                # to use as flat evidence; zero/missing leverage remains the
+                # legacy flat-row representation.
+                raw_lev = pos.get("leverage", {})
+                if isinstance(raw_lev, dict):
+                    raw_lev = raw_lev.get("value")
+                if raw_lev is not None and not (
+                        isinstance(raw_lev, str) and raw_lev == ""):
+                    lev_number = _position_finite_float(raw_lev)
+                    if (lev_number is None or lev_number < 0
+                            or (lev_number > 0 and not lev_number.is_integer())):
+                        preserve_coins.add(coin)
+                        continue
+                continue
+            if entry <= 0:
+                preserve_coins.add(coin)
+                continue
+            lev = _position_leverage(pos.get("leverage", {}), default_leverage)
+            if lev is None:
+                preserve_coins.add(coin)
                 continue
             side = "long" if szi > 0 else "short"
             key = f"{coin}_{side}"
             live_keys.add(key)
-            pos_leverage = pos.get("leverage", {})
-            lev = int(pos_leverage.get("value", 0) or 0) if isinstance(pos_leverage, dict) else int(pos_leverage or 0)
-            if not lev:
-                lev = default_leverage
             if key in _active_positions:
                 # Size reconciliation (upstream f94156259ec5): detect position
                 # ADDS so the entry basis can be refreshed to the exchange's
                 # average. Floors/stops derive from entry_px fresh each tick,
                 # so only the basis fields need updating here.
                 t = _active_positions[key]
+                tracker_size = _position_finite_float_or_zero(getattr(t, "size", 0))
+                tracker_entry = _position_finite_float_or_zero(getattr(t, "entry_px", 0))
+                tracker_leverage = _position_finite_float_or_zero(getattr(t, "leverage", 0))
+                tracker_entry_time = _position_finite_float_or_zero(getattr(t, "entry_time", 0))
+                if (tracker_size is None or tracker_size < 0
+                        or tracker_entry is None or tracker_entry <= 0
+                        or tracker_leverage is None or tracker_leverage <= 0
+                        or not tracker_leverage.is_integer()
+                        or tracker_entry_time is None or tracker_entry_time < 0):
+                    logger.warning(f"[dsl] {key} has invalid tracker numerics; preserving it")
+                    continue
                 live_sz = abs(szi)
+                size_add_threshold = tracker_size * 1.005
+                entry_ratio = entry / tracker_entry
+                if not math.isfinite(size_add_threshold) or not math.isfinite(entry_ratio):
+                    logger.warning(f"[dsl] {key} reconciliation overflow; preserving it")
+                    continue
                 # Capture shrink evidence before any entry-basis refresh: that
                 # refresh also adopts live_sz and would erase the old size needed
                 # to book an exchange-side scale-out exactly once.
-                shrink = t.size > 0 and is_position_shrink(t.size, live_sz)
+                shrink = tracker_size > 0 and is_position_shrink(tracker_size, live_sz)
                 # Leverage drift. The tracker's leverage is what every ROE-based
                 # stop divides by, so a stale value silently rescales the exit:
                 # max_loss_roe_pct 15 held against leverage 1 fires at a 15% PRICE
@@ -1304,22 +1418,22 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                 # stop on no evidence. That case adopts the size below and leaves
                 # the basis alone, which is what test_legacy_unknown_size_adopted_
                 # without_entry_refresh exists to hold.
-                if (t.size > 0 and entry > 0 and t.entry_px > 0
-                        and abs(entry / t.entry_px - 1) > 0.001):
+                if (tracker_size > 0 and entry > 0 and tracker_entry > 0
+                        and abs(entry_ratio - 1) > 0.001):
                     old_entry = t.entry_px
-                    basis_size = t.size if shrink else live_sz
+                    basis_size = tracker_size if shrink else live_sz
                     t.refresh_entry_basis(entry, basis_size)
                     added += 1
                     logger.warning(
                         f"[dsl] {key} entry basis moved {old_entry} -> {entry} at "
                         f"{'pre-shrink size' if shrink else 'unchanged size'} "
                         "(re-open?); floors refreshed")
-                if t.size <= 0:
+                if tracker_size <= 0:
                     # legacy tracker predating size tracking — adopt silently;
                     # entry_px came from this same exchange field at registration
                     t.size = live_sz
                     added += 1   # force a state save
-                elif live_sz > t.size * 1.005:
+                elif live_sz > size_add_threshold:
                     # position ADD (manual or bot) — the tracker's entry basis is
                     # stale; every floor/stop/PnL read is wrong until refreshed
                     old_entry, old_size = t.entry_px, t.size
@@ -1340,9 +1454,9 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                         "kind": "scale_out",
                         "coin": t.coin, "side": t.side,
                         "entry_px": t.entry_px,
-                        "size_delta": abs(t.size) - live_sz,
-                        "old_size": abs(t.size), "new_size": live_sz,
-                        "leverage": int(getattr(t, "leverage", 0) or 1),
+                        "size_delta": tracker_size - live_sz,
+                        "old_size": tracker_size, "new_size": live_sz,
+                        "leverage": int(lev),
                         "entry_time": t.entry_time,
                     })
                     logger.info(
@@ -1374,8 +1488,12 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
             dex = coin.split(":", 1)[0] if ":" in coin else ""
             return dex in queried_dexes
 
+        def _coin_in_preserve_scope(k: str) -> bool:
+            return k.rpartition("_")[0] in preserve_coins
+
         stale = [k for k in _active_positions
-                 if k not in live_keys and _key_in_queried_scope(k)]
+                 if not preserve_all and k not in live_keys
+                 and not _coin_in_preserve_scope(k) and _key_in_queried_scope(k)]
         for k in stale:
             # Capture the entry context BEFORE deleting: an exchange-side
             # SL/TP fill that the bot never routed through close_position_market
@@ -1383,17 +1501,29 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
             # attribute a closing fill to it (no CLOSE row, no loss cooldown —
             # ZETA 2026-09-13). The loop hands these to settle_stale_closes().
             _t = _active_positions[k]
+            stale_size = _position_finite_float_or_zero(getattr(_t, "size", 0))
+            stale_entry = _position_finite_float_or_zero(getattr(_t, "entry_px", 0))
+            stale_lev = _position_finite_float_or_zero(getattr(_t, "leverage", 0))
+            stale_entry_time = _position_finite_float_or_zero(getattr(_t, "entry_time", 0))
+            if (stale_size is None or stale_size < 0
+                    or stale_entry is None or stale_entry <= 0
+                    or stale_lev is None or stale_lev <= 0
+                    or not stale_lev.is_integer()
+                    or stale_entry_time is None or stale_entry_time < 0):
+                logger.warning(f"[dsl] {k} has invalid stale-tracker numerics; preserving it")
+                continue
             _stale_close_records.append({
                 "kind": "stale_close",
                 "coin": _t.coin, "side": _t.side,
-                "entry_px": _t.entry_px, "size": abs(_t.size),
-                "leverage": int(getattr(_t, "leverage", 0) or 1),
-                "entry_time": _t.entry_time,
+                "entry_px": stale_entry, "size": stale_size,
+                "leverage": int(stale_lev),
+                "entry_time": stale_entry_time,
             })
             del _active_positions[k]
             logger.info(f"[dsl] Dropped stale tracker {k} (no live exchange position)")
         skipped = [k for k in _active_positions
-                   if k not in live_keys and not _key_in_queried_scope(k)]
+                   if not preserve_all and k not in live_keys
+                   and not _coin_in_preserve_scope(k) and not _key_in_queried_scope(k)]
         if skipped:
             logger.warning(
                 f"[dsl] Preserving {len(skipped)} tracker(s) whose dex query failed "

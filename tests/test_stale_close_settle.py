@@ -316,3 +316,115 @@ def test_unrelated_stale_close_still_books(ledger_file, monkeypatch):
         assert mem.closes and mem.closes[0]["coin"] == "ZETA"
     finally:
         executor._recently_closed_full.clear()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("entry_px", "nan"), ("entry_px", "inf"), ("entry_px", 0),
+    ("size", "nan"), ("size", -1), ("size", True), ("size", "1e-9999"),
+    ("leverage", "inf"), ("leverage", 0), ("leverage", "junk"),
+    ("leverage", True), ("entry_time", "nan"), ("entry_time", True),
+])
+def test_stale_close_rejects_invalid_record_numbers(ledger_file, field, value):
+    rec = _stale_rec()
+    rec[field] = value
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [rec], fetch_fills=lambda: [_fill()], memory=mem,
+        read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("px", "nan"), ("px", "inf"), ("px", 0), ("px", -1), ("px", "junk"),
+    ("sz", "nan"), ("sz", "inf"), ("sz", 0), ("sz", -1), ("sz", "junk"),
+    ("closedPnl", "nan"), ("closedPnl", "junk"), ("closedPnl", True),
+    ("time", "nan"), ("time", None), ("time", 0), ("time", False),
+    ("time", 1.5),
+])
+def test_stale_close_rejects_invalid_fill_numbers(ledger_file, field, value):
+    fill = _fill()
+    fill[field] = value
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec()], fetch_fills=lambda: [fill], memory=mem,
+        read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+@pytest.mark.parametrize("records", [[None], ["not-a-record"]])
+def test_stale_close_rejects_non_dict_records(ledger_file, records):
+    mem = FakeMemory()
+    settled = settle_stale_closes(records, fetch_fills=lambda: [], memory=mem,
+                                  read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+@pytest.mark.parametrize("fills", [
+    {"coin": "ZETA"}, [None], "not-a-fill-list",
+])
+def test_stale_close_rejects_malformed_fill_response(ledger_file, fills):
+    mem = FakeMemory()
+    settled = settle_stale_closes([_stale_rec()], fetch_fills=lambda: fills,
+                                  memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+def test_stale_close_missing_fill_time_does_not_book(ledger_file):
+    fill = _fill()
+    fill.pop("time")
+    mem = FakeMemory()
+    settled = settle_stale_closes([_stale_rec()], fetch_fills=lambda: [fill],
+                                  memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+def test_stale_close_append_failure_does_not_mutate_outcome(
+        ledger_file, monkeypatch):
+    monkeypatch.setattr(ledger, "_append_event", lambda *args: False)
+    mem = FakeMemory()
+    now = time.time()
+    settled = settle_stale_closes(
+        [_stale_rec(entry_time=now - 1500)],
+        fetch_fills=lambda: [_fill(ts=now - 60)], memory=mem,
+        read_agent_config=lambda: {"loss_cooldown_min": 180},
+        now_ms=int(now * 1000))
+    assert settled == []
+    assert mem.closes == []
+    assert mem.cooldowns == {}
+    assert not ledger_file.exists() or _read(ledger_file) == []
+
+
+def test_stale_close_malformed_ledger_fails_closed(ledger_file):
+    ledger_file.write_text("not-json\n")
+    mem = FakeMemory()
+    now = time.time()
+    settled = settle_stale_closes(
+        [_stale_rec(entry_time=now - 1500)],
+        fetch_fills=lambda: [_fill(ts=now - 60)], memory=mem,
+        read_agent_config=lambda: {"loss_cooldown_min": 180},
+        now_ms=int(now * 1000))
+    assert settled == []
+    assert mem.closes == []
+    assert mem.cooldowns == {}
+    assert ledger_file.read_text() == "not-json\n"
+
+
+def test_stale_close_rejects_non_string_coin(ledger_file):
+    rec = _stale_rec(coin=123)
+    fill = _fill(coin="123")
+    mem = FakeMemory()
+    settled = settle_stale_closes([rec], fetch_fills=lambda: [fill],
+                                  memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
