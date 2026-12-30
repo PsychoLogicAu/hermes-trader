@@ -131,8 +131,13 @@ _CONFIDENCE_FLOOR_KEYS = frozenset({
     "counter_regime_min_conf", "counterRegimeMinConf",
     "crowded_with_min_conf", "crowdedWithMinConf",
     "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
+    "neutral_low_conf_max", "neutralLowConfMax",
 })
-_LOSSLESS_CONFIG_KEYS = _NEUTRAL_CONFIG_KEYS | _CONFIDENCE_FLOOR_KEYS
+# Cohort admission values are confidence floors keyed by "<model>/<tag>".
+# Preserve their source text as well; the map itself is not a scalar floor.
+_LOSSLESS_CONFIG_KEYS = (
+    _NEUTRAL_CONFIG_KEYS | _CONFIDENCE_FLOOR_KEYS | {"cohort_admissions"}
+)
 _NEUTRAL_CONFLICT = "<conflicting neutral config aliases>"
 
 
@@ -268,7 +273,10 @@ def config_jsonable(value: Any, key: Any = None) -> Any:
         normalized = canonicalize_neutral_keys(value)
         return {
             config_jsonable(item_key): config_jsonable(
-                item, key if is_neutral_config_key(key) else item_key
+                item,
+                key if (
+                    is_neutral_config_key(key) or key == "cohort_admissions"
+                ) else item_key,
             )
             for item_key, item in normalized.items()
         }

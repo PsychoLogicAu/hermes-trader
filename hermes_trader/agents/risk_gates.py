@@ -30,6 +30,63 @@ logger = logging.getLogger(__name__)
 
 _BAD_CFG = object()
 
+# These bars are consumed directly by nested classic gates.  The general and
+# side-specific runner floors are deliberately excluded: their resolver has
+# documented fail-through precedence, and re-validating the raw values here
+# would change that contract.  aligned_min_conf also keeps its existing
+# decision_profile_snapshot_aligned_min_conf_invalid error path.
+_STRICT_NESTED_CONFIDENCE_KEYS = frozenset({
+    "min_conf", "minConf",
+    "counter_regime_min_conf", "counterRegimeMinConf",
+    "crowded_with_min_conf", "crowdedWithMinConf",
+    "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
+    "neutral_low_conf_max", "neutralLowConfMax",
+})
+
+
+def _strict_nested_confidence_bar(raw: Any, key: str) -> float:
+    """Return a finite [0,1] bar or fail the strict nested evaluation."""
+    value = parse_confidence_floor(raw, allow_zero=True)
+    if value is None:
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(
+            f"nested snapshot confidence bar {key} is invalid")
+    return value
+
+
+def _normalize_strict_nested_confidence_config(value: Any) -> Any:
+    """Copy a snapshot config with strict gate-owned confidence bars parsed.
+
+    JSON write/read can expose underflow as either JsonUnderflowFloat or its
+    source string.  Parsing before any gate's legacy float()/or-default logic
+    prevents both a zero gate-off bypass and a downstream TypeError.  Missing
+    keys remain absent; cohort_admissions is a map of per-cohort floors.
+    """
+    if isinstance(value, dict):
+        normalized = {}
+        for key, item in value.items():
+            if key == "cohort_admissions":
+                if not isinstance(item, dict):
+                    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                    raise SnapshotOnlyMarketError(
+                        "nested snapshot cohort_admissions is invalid")
+                normalized[key] = {
+                    admission_key: _strict_nested_confidence_bar(
+                        admission_value, f"cohort_admissions.{admission_key}")
+                    for admission_key, admission_value in item.items()
+                }
+            elif key in _STRICT_NESTED_CONFIDENCE_KEYS:
+                normalized[key] = _strict_nested_confidence_bar(item, key)
+            else:
+                normalized[key] = _normalize_strict_nested_confidence_config(item)
+        return normalized
+    if isinstance(value, list):
+        return [_normalize_strict_nested_confidence_config(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_strict_nested_confidence_config(item) for item in value)
+    return value
+
+
 
 def _as_bool(raw: Any, default: bool = False) -> Any:
     """Strict config boolean: absent -> default; explicit false/true parsed;
@@ -5578,11 +5635,12 @@ def eval_all_gates(
             raise ValueError("nested gate evaluation requires a config snapshot")
         if not isinstance(getattr(ctx, "decision_signal_snapshot", None), dict):
             raise ValueError("nested gate evaluation requires a decision signal snapshot")
-        _preflight_snapshot_market(ctx, profile_snapshot["config"])
+        effective_config = _normalize_strict_nested_confidence_config(
+            profile_snapshot["config"])
+        _preflight_snapshot_market(ctx, effective_config)
         # Only the explicit nested decision context may use the resolved
         # profile/config snapshot.  Ordinary callers, including config={}, keep
         # the legacy runtime-config fallback and hot profile resolution.
-        effective_config = profile_snapshot["config"]
         min_conf = profile_snapshot.get("confidence_floor")
         if min_conf is None:
             raise ValueError("resolved snapshot has no confidence floor")

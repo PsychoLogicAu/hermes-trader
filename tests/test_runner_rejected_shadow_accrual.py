@@ -2301,7 +2301,8 @@ def test_snapshot_long_bounds_reject_nonfinite_or_boolean(
 
 
 def _run_snapshot_eval_without_state_preparation(
-        monkeypatch, ctx, config, *, regime="neutral", floor=0.65):
+        monkeypatch, ctx, config, *, regime="neutral", floor=0.65,
+        funding=None):
     from hermes_trader.agents import hyperfeed, market_regime, risk_gates
 
     ctx.decision_profile_snapshot = {
@@ -2322,7 +2323,9 @@ def _run_snapshot_eval_without_state_preparation(
     monkeypatch.setattr(
         market_regime, "regime_divergence", lambda coin: {})
     monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
-    monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
+    monkeypatch.setattr(
+        hyperfeed, "market_get_funding_regime",
+        lambda: {} if funding is None else funding)
     return risk_gates.eval_all_gates(ctx, config)
 
 
@@ -2356,6 +2359,115 @@ def test_nested_aligned_confidence_override_preserves_valid_controls(
     results = _run_snapshot_eval_without_state_preparation(
         monkeypatch, ctx, config, regime="up", floor=0.80)
     assert results["results"]["confidence"]["pass"] is expected_pass
+
+
+def _roundtrip_confidence_config(tmp_path, monkeypatch, text, name="agent.json"):
+    from hermes_trader.agents import config_store
+
+    path = tmp_path / name
+    raw = json.loads(text, parse_float=config_store.parse_json_float)
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(path))
+    config_store.write_agent_config(raw)
+    return config_store.read_agent_config()
+
+
+def test_roundtrip_counter_regime_underflow_rejects_nested_eval(
+        tmp_path, monkeypatch):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    config = _roundtrip_confidence_config(
+        tmp_path, monkeypatch,
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"counter_regime_min_conf":1e-999,'
+        '"runner_entry_gate":{"allow_shorts":true}}')
+    assert config["counter_regime_min_conf"] == "1e-999"
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.85)
+    with pytest.raises(SnapshotOnlyMarketError, match="counter_regime_min_conf"):
+        _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, regime="down", floor=0.8)
+
+
+def test_roundtrip_crowded_underflow_rejects_nested_eval(tmp_path, monkeypatch):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    config = _roundtrip_confidence_config(
+        tmp_path, monkeypatch,
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"counter_regime_min_conf":0.8,"crowded_with_min_conf":1e-999,'
+        '"runner_entry_gate":{"allow_shorts":true}}')
+    assert config["crowded_with_min_conf"] == "1e-999"
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.85)
+    with pytest.raises(SnapshotOnlyMarketError, match="crowded_with_min_conf"):
+        _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, regime="up", floor=0.8,
+            funding={"regime": "LONG_CROWDED"})
+
+
+def test_roundtrip_crowded_valid_control_still_blocks(tmp_path, monkeypatch):
+    config = _roundtrip_confidence_config(
+        tmp_path, monkeypatch,
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"counter_regime_min_conf":0.8,"crowded_with_min_conf":0.9,'
+        '"runner_entry_gate":{"allow_shorts":true}}')
+    ctx = _snapshot_state_ctx({}, primary_model=None, confidence=0.85)
+    result = _run_snapshot_eval_without_state_preparation(
+        monkeypatch, ctx, config, regime="up", floor=0.8,
+        funding={"regime": "LONG_CROWDED"})
+    assert result["results"]["market_regime"]["pass"] is False
+    assert result["blocked"] is True
+
+
+@pytest.mark.parametrize("token,invalid", [("1e-999", True), ("0.9", False)])
+def test_roundtrip_chronos3_min_conf_fails_closed_or_blocks(
+        tmp_path, monkeypatch, token, invalid):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"chronos3_mismatch_gate":{"enabled":true,"shadow_mode":false,'
+        '"min_conf":' + token +
+        ',"min_composite":60,"min_abs_median_pct":0.5}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    ctx = _snapshot_state_ctx(
+        {}, primary_model=None, confidence=0.85, chronos3_median_pct=-2.0)
+    if invalid:
+        with pytest.raises(SnapshotOnlyMarketError, match="min_conf"):
+            _run_snapshot_eval_without_state_preparation(
+                monkeypatch, ctx, config, floor=0.8)
+    else:
+        result = _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, floor=0.8)
+        assert result["results"]["chronos3_mismatch"]["pass"] is False
+        assert result["blocked"] is True
+
+
+@pytest.mark.parametrize("token,invalid", [("1e-999", True), ("0.40", False)])
+def test_roundtrip_cohort_floor_cannot_bypass_confidence(
+        tmp_path, monkeypatch, token, invalid):
+    from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+
+    text = (
+        '{"mode":"shadow","min_ai_confidence":0.8,'
+        '"runner_entry_gate":{"allow_shorts":true,'
+        '"cohort_admissions":{"seat/aligned":' + token + '}}}'
+    )
+    config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
+    admissions = config["runner_entry_gate"]["cohort_admissions"]
+    if invalid:
+        assert admissions["seat/aligned"] == "1e-999"
+    ctx = _snapshot_state_ctx(
+        {}, primary_model="seat", confidence=0.50, cohort_tag="aligned")
+    if invalid:
+        with pytest.raises(SnapshotOnlyMarketError, match="cohort_admissions"):
+            _run_snapshot_eval_without_state_preparation(
+                monkeypatch, ctx, config, floor=0.8)
+    else:
+        result = _run_snapshot_eval_without_state_preparation(
+            monkeypatch, ctx, config, floor=0.8)
+        assert result["results"]["confidence"]["pass"] is True
+        assert result["results"]["confidence"]["via"] == (
+            "cohort_admission:seat/aligned")
 
 
 def test_aligned_confidence_pass_never_prepares_state_clause(monkeypatch):

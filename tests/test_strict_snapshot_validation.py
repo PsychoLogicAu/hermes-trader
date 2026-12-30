@@ -402,3 +402,36 @@ def test_ordinary_null_config_behavior_is_unchanged():
     admit, _, _ = risk_gates.state_admission(
         analysis, clause, True, strict_snapshot=False)
     assert admit is True
+
+
+@pytest.mark.parametrize("config", [
+    {"counter_regime_shadow_admission": {"conf_bar": "1e-999"}},
+    {"counter_regime_shadow_admission": {"neutral_low_conf_max": "1e-999"}},
+    {"runner_entry_gate": {"cohort_admissions": []}},
+    {"chronos3_mismatch_gate": {"min_conf": None}},
+    {"counter_regime_min_conf": True},
+])
+def test_strict_nested_confidence_config_rejects_malformed_bars(config):
+    with pytest.raises(SnapshotOnlyMarketError):
+        risk_gates._normalize_strict_nested_confidence_config(config)
+
+
+@pytest.mark.parametrize("raw", [0, 0.0, "0", "-0.0", "0e-999"])
+def test_strict_nested_confidence_zero_controls_remain_valid(raw):
+    normalized = risk_gates._normalize_strict_nested_confidence_config({
+        "counter_regime_min_conf": raw,
+        "crowded_with_min_conf": raw,
+        "chronos3_mismatch_gate": {"min_conf": raw},
+    })
+    assert normalized["counter_regime_min_conf"] == 0.0
+    assert normalized["crowded_with_min_conf"] == 0.0
+    assert normalized["chronos3_mismatch_gate"]["min_conf"] == 0.0
+
+
+def test_strict_nested_confidence_valid_numeric_string_is_normalized():
+    normalized = risk_gates._normalize_strict_nested_confidence_config({
+        "counter_regime_min_conf": "0.65",
+        "chronos3_mismatch_gate": {"min_conf": "0.90"},
+    })
+    assert normalized["counter_regime_min_conf"] == 0.65
+    assert normalized["chronos3_mismatch_gate"]["min_conf"] == 0.90
