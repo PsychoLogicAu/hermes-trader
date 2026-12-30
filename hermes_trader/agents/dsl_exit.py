@@ -37,6 +37,7 @@ from dataclasses import asdict, dataclass, field
 from decimal import (
     Decimal, InvalidOperation, MAX_EMAX, MAX_PREC, MIN_EMIN, localcontext,
 )
+from fractions import Fraction
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_trader.agents.risk_gates import _shadow_finite_float
@@ -49,10 +50,19 @@ _POSITION_SHRINK_FACTOR = Decimal("0.995")
 def is_position_shrink(old_size: Any, new_size: Any) -> bool:
     """Return whether a positive size shrank by strictly more than 0.5%.
 
-    Decimal operands make the exact 0.995 boundary independent of binary-float
-    multiplication rounding.  Non-numeric, non-finite, and non-positive inputs
-    are not shrink evidence.
+    Decimal and Fraction operands make the exact 0.995 boundary independent of
+    binary-float multiplication rounding and caller decimal context.  Non-numeric,
+    non-finite, and non-positive inputs are not shrink evidence.
     """
+    if isinstance(old_size, Fraction) or isinstance(new_size, Fraction):
+        try:
+            old_exact = Fraction(str(old_size))
+            new_exact = Fraction(str(new_size))
+        except (ArithmeticError, TypeError, ValueError):
+            return False
+        if old_exact <= 0 or new_exact <= 0 or new_exact > old_exact:
+            return False
+        return new_exact < old_exact * Fraction(199, 200)
     try:
         old = Decimal(str(old_size))
         new = Decimal(str(new_size))

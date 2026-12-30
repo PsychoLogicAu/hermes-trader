@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 from decimal import Decimal, localcontext
+from fractions import Fraction
 
 import pytest
 
@@ -128,6 +129,21 @@ def test_position_shrink_ignores_decimal_context_precision(old_text, boundary_te
         below = boundary - Decimal("1e-100")
     assert dsl_exit.is_position_shrink(old, boundary) is False
     assert dsl_exit.is_position_shrink(old, below) is True
+
+
+@pytest.mark.parametrize("old_size,new_size,expected", [
+    (Fraction(1, 1), Fraction(199, 200), False),
+    (Fraction(1, 1), Fraction(
+        994999999999999999999999999999,
+        1000000000000000000000000000000), True),
+    (Fraction(1, 1), Fraction(
+        995000000000000000000000000001,
+        1000000000000000000000000000000), False),
+])
+def test_position_shrink_fraction_boundary_is_exact(old_size, new_size, expected):
+    with localcontext() as ctx:
+        ctx.prec = 2
+        assert dsl_exit.is_position_shrink(old_size, new_size) is expected
 
 
 @pytest.mark.parametrize("old_text,new_text", [
