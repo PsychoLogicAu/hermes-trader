@@ -56,8 +56,13 @@ def is_position_shrink(old_size: Any, new_size: Any) -> bool:
     """
     if isinstance(old_size, Fraction) or isinstance(new_size, Fraction):
         try:
-            old_exact = Fraction(str(old_size))
-            new_exact = Fraction(str(new_size))
+            # Existing Fraction operands need no string round-trip.  Avoiding
+            # that round-trip prevents Python's integer-string digit limit from
+            # turning a valid large rational below-boundary shrink into False.
+            old_exact = (old_size if isinstance(old_size, Fraction)
+                         else Fraction(str(old_size)))
+            new_exact = (new_size if isinstance(new_size, Fraction)
+                         else Fraction(str(new_size)))
         except (ArithmeticError, TypeError, ValueError):
             return False
         if old_exact <= 0 or new_exact <= 0 or new_exact > old_exact:

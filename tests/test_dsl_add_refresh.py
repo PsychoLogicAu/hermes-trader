@@ -146,6 +146,16 @@ def test_position_shrink_fraction_boundary_is_exact(old_size, new_size, expected
         assert dsl_exit.is_position_shrink(old_size, new_size) is expected
 
 
+def test_position_shrink_large_fraction_below_boundary_is_exact():
+    old = Fraction(10**5000, 3)
+    boundary = old * Fraction(199, 200)
+    below = boundary - Fraction(1, 10**5100)
+    with localcontext() as ctx:
+        ctx.prec = 2
+        assert dsl_exit.is_position_shrink(old, boundary) is False
+        assert dsl_exit.is_position_shrink(old, below) is True
+
+
 @pytest.mark.parametrize("old_text,new_text", [
     ("1E+999999", "9.95E+999998"),
     ("1E+1000000", "9.95E+999999"),
