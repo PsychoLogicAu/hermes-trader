@@ -1243,6 +1243,10 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                 # so only the basis fields need updating here.
                 t = _active_positions[key]
                 live_sz = abs(szi)
+                # Capture shrink evidence before any entry-basis refresh: that
+                # refresh also adopts live_sz and would erase the old size needed
+                # to book an exchange-side scale-out exactly once.
+                shrink = t.size > 0 and is_position_shrink(t.size, live_sz)
                 # Leverage drift. The tracker's leverage is what every ROE-based
                 # stop divides by, so a stale value silently rescales the exit:
                 # max_loss_roe_pct 15 held against leverage 1 fires at a 15% PRICE
@@ -1272,11 +1276,13 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                 if (t.size > 0 and entry > 0 and t.entry_px > 0
                         and abs(entry / t.entry_px - 1) > 0.001):
                     old_entry = t.entry_px
-                    t.refresh_entry_basis(entry, live_sz)
+                    basis_size = t.size if shrink else live_sz
+                    t.refresh_entry_basis(entry, basis_size)
                     added += 1
                     logger.warning(
                         f"[dsl] {key} entry basis moved {old_entry} -> {entry} at "
-                        f"unchanged size (re-open?); floors refreshed")
+                        f"{'pre-shrink size' if shrink else 'unchanged size'} "
+                        "(re-open?); floors refreshed")
                 if t.size <= 0:
                     # legacy tracker predating size tracking — adopt silently;
                     # entry_px came from this same exchange field at registration
@@ -1292,12 +1298,12 @@ def rehydrate_from_exchange(asset_positions: Iterable[Dict[str, Any]],
                         f"[dsl] {key} position ADD detected ({old_size:g} -> {live_sz:g}): "
                         f"entry basis refreshed {old_entry} -> {entry} (exchange avg); "
                         f"floors now run off the true basis")
-                elif is_position_shrink(t.size, live_sz):
-                    # partial close / TP scale-out — size shrinks, basis unchanged
-                    # Capture the delta BEFORE overwriting so the caller can book
-                    # the banked half (exchange-side TP trigger fills run with no
-                    # bot code; without this the SCALE_OUT never reaches the
-                    # ledger and the final CLOSE books only the remainder —
+                elif shrink:
+                    # partial close / TP scale-out — capture the delta BEFORE
+                    # overwriting so the caller can book the banked half
+                    # (exchange-side TP trigger fills run with no bot code;
+                    # without this the SCALE_OUT never reaches the ledger and
+                    # the final CLOSE books only the remainder —
                     # TAO 2026-09-21: +$0.44 booked, ~+$0.54 invisible).
                     _stale_close_records.append({
                         "kind": "scale_out",

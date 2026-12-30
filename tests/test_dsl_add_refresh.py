@@ -87,6 +87,19 @@ def test_partial_close_updates_size_not_entry():
     assert t.size == 5.0 and t.entry_px == 50.0 and t.peak_px == 60.0
 
 
+def test_rehydrate_shrink_with_entry_drift_books_scale_out():
+    t = _track("UNI", "short", 6.9493, 11.2, lev=5)
+    records = dsl_exit.rehydrate_from_exchange(
+        [_pos("UNI", -5.6, 10.0, lev=3)])
+    assert len(records) == 1
+    record = records[0]
+    assert record["kind"] == "scale_out"
+    assert record["old_size"] == 11.2 and record["new_size"] == 5.6
+    assert record["size_delta"] == 5.6
+    assert record["entry_px"] == 10.0 and record["leverage"] == 3
+    assert t.entry_px == 10.0 and t.size == 5.6 and t.leverage == 3
+
+
 @pytest.mark.parametrize("old_size,new_size,expected", [
     (1.0, 0.995, False),
     (1.0, 0.994, True),
