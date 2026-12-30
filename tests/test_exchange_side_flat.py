@@ -293,6 +293,77 @@ def test_fast_exit_half_close_books_scale_out_before_remainder(
     assert fakes.fills_calls == 1
 
 
+def test_preclose_reconciles_entry_basis_and_leverage_before_settlement(
+        fakes, ledger_file):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 5.6,
+                     "order_id": "basis-close"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
+             leverage=5)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="10.0")
+    state["asset_positions"][0]["position"]["leverage"] = {"value": "3"}
+    fakes.states.append(state)
+    fakes.fills.append(_close_fill(coin="UNI", dirn="Close Short", px=6.8,
+                                   sz=5.6, closed_pnl="1.2",
+                                   ts=time.time() - 60))
+
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True and res["leverage"] == 3
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["SCALE_OUT", "CLOSE"]
+    assert rows[0]["entry_px"] == pytest.approx(10.0)
+    assert rows[1]["entry_px"] == pytest.approx(10.0)
+    assert rows[0]["notional_usd"] == pytest.approx(56.0)
+    assert rows[1]["notional_usd"] == pytest.approx(56.0)
+    assert rows[0]["leverage"] == 3 and rows[1]["leverage"] == 3
+    assert fakes.fills_calls == 1
+
+
+def test_close_reconciles_same_size_entry_without_scale_out(
+        fakes, ledger_file):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 5.6,
+                     "order_id": "reentry-close"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=5.6,
+             leverage=5)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="10.0")
+    state["asset_positions"][0]["position"]["leverage"] = {"value": "3"}
+    fakes.states.append(state)
+
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True and res["leverage"] == 3
+    assert fakes.fills_calls == 0, "same-size entry drift is not a scale-out"
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["CLOSE"]
+    assert rows[0]["entry_px"] == pytest.approx(10.0)
+    assert rows[0]["notional_usd"] == pytest.approx(56.0)
+    assert rows[0]["leverage"] == 3
+
+
+def test_close_reconciles_position_add_without_scale_out(
+        fakes, ledger_file):
+    global _ORDER_RESULT
+    _ORDER_RESULT = {"ok": True, "avg_px": 7.3084, "total_sz": 11.2,
+                     "order_id": "add-close"}
+    _tracker(coin="UNI", side="short", entry_px=6.9493, size=5.6,
+             leverage=5)
+    state = _pos_state(coin="UNI", szi="-11.2", entry_px="10.0")
+    state["asset_positions"][0]["position"]["leverage"] = {"value": "3"}
+    fakes.states.append(state)
+
+    res = executor.close_position_market("UNI", "max_loss")
+
+    assert res["ok"] is True and res["leverage"] == 3
+    assert fakes.fills_calls == 0, "an add is not an exchange-side scale-out"
+    rows = _rows(ledger_file)
+    assert [r["event"] for r in rows] == ["CLOSE"]
+    assert rows[0]["entry_px"] == pytest.approx(10.0)
+    assert rows[0]["notional_usd"] == pytest.approx(112.0)
+    assert rows[0]["leverage"] == 3
+
+
 def test_regular_full_close_does_not_attempt_scale_out_settlement(
         fakes, ledger_file):
     global _ORDER_RESULT

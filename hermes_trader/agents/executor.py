@@ -7973,6 +7973,86 @@ def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
     return False
 
 
+def _reconcile_close_tracker_basis(tracker: Any, exchange_szi: float,
+                                  entry_px: float, position: Dict[str, Any]) -> None:
+    """Reconcile a live close without hiding its pre-close shrink delta.
+
+    The exchange is authoritative for entry basis and leverage.  When the size
+    is shrinking, refresh the basis but retain the old size until
+    ``_settle_preclose_scale_out`` has captured the scale-out record.
+    """
+    if tracker is None:
+        return
+    from hermes_trader.agents import dsl_exit
+    key = f"{getattr(tracker, 'coin', '')}_{getattr(tracker, 'side', '')}"
+    with dsl_exit._registry_lock:
+        if dsl_exit._active_positions.get(key) is not tracker:
+            return
+        changed = False
+        raw_lev = position.get("leverage", {}) if isinstance(position, dict) else {}
+        try:
+            lev = (int(raw_lev.get("value", 0) or 0)
+                   if isinstance(raw_lev, dict) else int(raw_lev or 0))
+        except (TypeError, ValueError, OverflowError):
+            lev = 0
+        try:
+            current_lev = int(getattr(tracker, "leverage", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            current_lev = 0
+        if lev > 0 and current_lev != lev:
+            tracker.leverage = lev
+            changed = True
+            logger.warning(
+                f"[dsl] {key} LEVERAGE changed {current_lev}x -> {lev}x "
+                "before close settlement"
+            )
+        try:
+            tracker_size = float(getattr(tracker, "size", 0) or 0)
+            exchange_size = abs(float(exchange_szi))
+        except (TypeError, ValueError, OverflowError):
+            return
+        if (not math.isfinite(tracker_size) or tracker_size <= 0
+                or not math.isfinite(exchange_size) or exchange_size <= 0):
+            if changed:
+                dsl_exit._save_state()
+            return
+        try:
+            tracker_entry = float(getattr(tracker, "entry_px", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            tracker_entry = 0.0
+        entry_drift = (
+            math.isfinite(entry_px) and entry_px > 0
+            and math.isfinite(tracker_entry) and tracker_entry > 0
+            and abs(entry_px / tracker_entry - 1) > 0.001
+        )
+        position_add = exchange_size > tracker_size * 1.005
+        try:
+            if entry_drift:
+                # Preserve the old size on a shrink so the settlement helper
+                # can still book the exchange-side slice exactly once.
+                basis_size = tracker_size if exchange_size < tracker_size else exchange_size
+                old_entry = tracker_entry
+                tracker.refresh_entry_basis(entry_px, basis_size)
+                changed = True
+                logger.warning(
+                    f"[dsl] {key} entry basis moved {old_entry} -> {entry_px} "
+                    "before close settlement"
+                )
+            elif position_add:
+                old_entry, old_size = tracker_entry, tracker_size
+                tracker.refresh_entry_basis(entry_px, exchange_size)
+                changed = True
+                logger.warning(
+                    f"[dsl] {key} position ADD detected ({old_size:g} -> "
+                    f"{exchange_size:g}); entry basis refreshed"
+                )
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.warning(f"[dsl] {key} close basis reconciliation failed: {exc}")
+            return
+        if changed:
+            dsl_exit._save_state()
+
+
 def _settle_preclose_scale_out(coin: str, side: str, exchange_szi: float,
                                tracker: Any, mid_price: float,
                                user: str) -> List[Dict[str, Any]]:
@@ -8112,6 +8192,8 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
     # at the right multiplier even after deregister.
     from hermes_trader.agents import dsl_exit
     tracker = dsl_exit._active_positions.get(f"{coin}_{side}")
+    _reconcile_close_tracker_basis(
+        tracker, szi, entry_px, pos.get("position") or {})
     leverage = tracker.leverage if tracker else 1
 
     # A fast exit can close the remainder before the next rehydrate observes
