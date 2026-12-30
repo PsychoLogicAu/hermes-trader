@@ -13,6 +13,7 @@ average and clamps peak_px to the new basis.
 from __future__ import annotations
 
 import time
+from decimal import Decimal, localcontext
 
 import pytest
 
@@ -109,6 +110,32 @@ def test_rehydrate_shrink_with_entry_drift_books_scale_out():
 ])
 def test_position_shrink_boundary_is_decimal_exact(old_size, new_size, expected):
     assert dsl_exit.is_position_shrink(old_size, new_size) is expected
+
+
+@pytest.mark.parametrize("old_text,boundary_text", [
+    ("1.0000000000000000000000000001",
+     "0.9950000000000000000000000000995"),
+    ("0.123456789012345678901234567890123456789",
+     "0.122839505067283950506728395050672839505055"),
+    ("999999999999999999999999999.9999999999999999999999999999",
+     "994999999999999999999999999.9999999999999999999999999999005"),
+])
+def test_position_shrink_ignores_decimal_context_precision(old_text, boundary_text):
+    old = Decimal(old_text)
+    boundary = Decimal(boundary_text)
+    with localcontext() as ctx:
+        ctx.prec = 200
+        below = boundary - Decimal("1e-100")
+    assert dsl_exit.is_position_shrink(old, boundary) is False
+    assert dsl_exit.is_position_shrink(old, below) is True
+
+
+@pytest.mark.parametrize("old_text,new_text", [
+    ("1E+999999", "9.95E+999998"),
+    ("1E+1000000", "9.95E+999999"),
+])
+def test_position_shrink_extreme_exponents_stay_exact(old_text, new_text):
+    assert dsl_exit.is_position_shrink(Decimal(old_text), Decimal(new_text)) is False
 
 
 def test_legacy_unknown_size_adopted_without_entry_refresh():

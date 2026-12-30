@@ -34,7 +34,9 @@ import os
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import (
+    Decimal, InvalidOperation, MAX_EMAX, MAX_PREC, MIN_EMIN, localcontext,
+)
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from hermes_trader.agents.risk_gates import _shadow_finite_float
@@ -59,7 +61,21 @@ def is_position_shrink(old_size: Any, new_size: Any) -> bool:
     if (not old.is_finite() or not new.is_finite()
             or old <= 0 or new <= 0):
         return False
-    return new < old * _POSITION_SHRINK_FACTOR
+    try:
+        with localcontext() as ctx:
+            # The product needs the old coefficient's digits plus the three
+            # significant digits in 0.995.  Include the new operand's digits
+            # as headroom and never inherit a caller's reduced precision.
+            ctx.prec = min(
+                MAX_PREC,
+                max(28, len(old.as_tuple().digits)
+                    + len(new.as_tuple().digits) + 10),
+            )
+            ctx.Emax = MAX_EMAX
+            ctx.Emin = MIN_EMIN
+            return new < old * _POSITION_SHRINK_FACTOR
+    except (ArithmeticError, ValueError):
+        return False
 
 
 # Persist tracker state so a daemon restart doesn't lose peak/floor ratchets.
