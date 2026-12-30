@@ -334,3 +334,71 @@ def test_present_null_chronos_window_steps_is_rejected():
 
 def test_absent_chronos_window_steps_uses_default():
     assert _quality_real(tail_cfg={})["pass"] is True
+
+
+def test_present_null_recovery_ceiling_is_rejected():
+    clause = _recovery_clause()
+    clause["short"]["net6h_recovery_max_pct"] = None
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause, drift=-1.5, net6h=9.9)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause, tape={"drift": -1.5, "net6h": 9.9})
+
+
+def test_absent_recovery_ceiling_remains_inert():
+    clause = _recovery_clause()
+    clause["short"].pop("net6h_recovery_max_pct")
+    assert _direct(VALID, clause, drift=-1.5, net6h=9.9)[0] is True
+    assert _real(VALID, clause,
+                 tape={"drift": -1.5, "net6h": 9.9})["pass"] is True
+
+
+def test_present_null_min_conf_is_rejected():
+    clause = _stamp_clause()
+    clause["short"]["min_conf"] = None
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause)
+
+
+def test_present_null_quality_limit_is_rejected():
+    clause = _recovery_clause()
+    clause["short"]["quality"] = {"max_expert_spread_pct": None}
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause, drift=-1.5)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause, tape={"drift": -1.5, "net6h": 0.0})
+
+
+@pytest.mark.parametrize("key", ["tape_state", "quality"])
+@pytest.mark.parametrize("value", [None, [], "bad", 0, False])
+def test_strict_rejects_malformed_nested_config_containers(key, value):
+    clause = _stamp_clause()
+    clause["short"][key] = value
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause)
+
+
+@pytest.mark.parametrize("value", [None, "false", 0, 1])
+def test_strict_rejects_nonboolean_require_arm(value):
+    clause = _stamp_clause()
+    clause["short"]["tape_state"]["require_arm"] = value
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause)
+
+
+def test_ordinary_null_config_behavior_is_unchanged():
+    clause = _stamp_clause()
+    clause["short"]["min_conf"] = None
+    clause["short"]["quality"] = {"max_expert_spread_pct": None}
+    clause["short"]["tape_state"] = None
+    analysis = {"side": "short", "confidence": 0.30,
+                "btc_drift_24h": -1.0, "btc_history_1h": VALID}
+    admit, _, _ = risk_gates.state_admission(
+        analysis, clause, True, strict_snapshot=False)
+    assert admit is True

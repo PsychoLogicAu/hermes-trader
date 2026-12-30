@@ -1020,9 +1020,17 @@ def _normalize_tape_state_snapshot_config(tape_cfg: Dict[str, Any]) -> Dict[str,
             "deep_arm_pct", "deep_arm_clock_h",
             "shallow_arm_pct", "shallow_arm_clock_h",
             "disarm_above_pct", "disarm_hard_above_pct"):
-        raw = out.get(key)
-        if raw is not None:
-            out[key] = _state_admission_snapshot_input(raw, f"tape_state.{key}")
+        if key not in out:
+            continue
+        raw = out[key]
+        # Live disarm legs intentionally allow None to disable that leg.
+        # The arm thresholds do not: a present null is malformed, not absent.
+        if raw is None and key in ("disarm_above_pct", "disarm_hard_above_pct"):
+            continue
+        out[key] = _state_admission_snapshot_input(raw, f"tape_state.{key}")
+    if "require_arm" in out and not isinstance(out["require_arm"], bool):
+        raise SnapshotOnlyMarketError(
+            "state-admission tape_state.require_arm snapshot is not boolean")
     raw_count = out.get("disarm_confirm_bars")
     if raw_count is not None:
         out["disarm_confirm_bars"] = _state_admission_snapshot_integer(
@@ -1077,7 +1085,8 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
               reproduced on the d3 scale; >10% THIN movers — flag off — are
               the best cell, so the flag, not dmove, is the discriminator).
               No conf band: optional `min_conf` survives only as a
-              re-narrowing knob (default 0.0 = open envelope).
+              re-narrowing knob (default 0.0 = open envelope; strict
+              snapshots reject a present null rather than defaulting it).
       SHORT — BTC 24h drift in [btc24_min_pct, btc24_max_pct) (kept cell
               [-3, 0): joint n=57 BN2 alpha +6.83; drift [0, 3) negative).
               Inert until BOTH tape keys are set — an unbounded sub-floor
@@ -1088,7 +1097,9 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
               binding constraint; 121-cohort book 98.3% WR, 0 max_loss).
               Absent sub-block = byte-identical pre-filter behavior; a
               leg whose key is set but whose read is missing SKIPs
-              (refuse-only: quality can never rescue).
+              (refuse-only: quality can never rescue).  Strict snapshot
+              ingestion rejects present-null/malformed nested blocks and
+              limits instead of treating them as absent.
               Optional ``net6h_recovery_max_pct`` (t_4a4ccea1, 2026-12-01):
               recovery ceiling on the injected ``btc_net_6h`` read — the
               band/arm clocks lag a V-bottom recovery, so once the 6h leg
@@ -1180,7 +1191,8 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # Negative floors are nonsense: clamp (config-authoring guard,
             # 2026-10-31 review) so a typo can never widen the rescue envelope.
             min_conf = max(0.0, _number(
-                sub.get("min_conf", 0.0), "min_conf", zero_if_none=True))
+                sub.get("min_conf", 0.0), "min_conf",
+                zero_if_none=(not strict_snapshot or "min_conf" not in sub)))
             if conf < min_conf:
                 return False, f"conf {conf:.2f} < clause sanity floor {min_conf:.2f}", shadow
             _mx = sub.get("btc24_max_pct")
@@ -1208,7 +1220,8 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # Negative floors are nonsense: clamp (config-authoring guard,
             # 2026-10-31 review) so a typo can never widen the rescue envelope.
             min_conf = max(0.0, _number(
-                sub.get("min_conf", 0.0), "min_conf", zero_if_none=True))
+                sub.get("min_conf", 0.0), "min_conf",
+                zero_if_none=(not strict_snapshot or "min_conf" not in sub)))
             if conf < min_conf:
                 return False, f"conf {conf:.2f} < clause sanity floor {min_conf:.2f}", shadow
             _mn, _mx = sub.get("btc24_min_pct"), sub.get("btc24_max_pct")
@@ -1235,7 +1248,13 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # otherwise); fail-open to 'no-history' on a candle gap.
             _st = ""
             _strict_arms = None
-            _tapecfg = sub.get("tape_state") if isinstance(sub.get("tape_state"), dict) else None
+            _tapecfg = sub.get("tape_state")
+            if strict_snapshot and "tape_state" in sub and not isinstance(_tapecfg, dict):
+                from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                raise SnapshotOnlyMarketError(
+                    "state-admission tape_state snapshot is not an object")
+            if not isinstance(_tapecfg, dict):
+                _tapecfg = None
             if _tapecfg is not None:
                 if strict_snapshot:
                     _tapecfg = _normalize_tape_state_snapshot_config(_tapecfg)
@@ -1297,13 +1316,12 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # ceiling refuses the rescue once BTC's 6h net has climbed
             # strictly ABOVE ``net6h_recovery_max_pct`` (equal passes —
             # same boundary convention as tape_eval.depth_exceeded).
-            # Key absent = byte-identical prior behavior. Malformed /
-            # bool / non-finite value or missing net6h read = INERT:
-            # a protective refusal never fires off a data gap
-            # (gate-knob §5 observation polarity); rollback = delete
-            # the key (hot, profile file, no restart).
-            if strict_snapshot and sub.get("net6h_recovery_max_pct") is not None:
-                _rec = _number(sub.get("net6h_recovery_max_pct"),
+            # Key absent = byte-identical prior behavior.  On the ordinary
+            # path, malformed / bool / non-finite values and a missing net6h
+            # read remain inert.  Strict snapshots distinguish an absent key
+            # from a present null/invalid value instead of disabling the veto.
+            if strict_snapshot and "net6h_recovery_max_pct" in sub:
+                _rec = _number(sub["net6h_recovery_max_pct"],
                                "net6h_recovery_max_pct")
             else:
                 _rec = None if isinstance(sub.get("net6h_recovery_max_pct"), bool) \
@@ -1331,6 +1349,10 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
             # (fail-closed on this side only: a quality veto can only
             # refuse, never rescue).
             q = sub.get("quality")
+            if strict_snapshot and "quality" in sub and not isinstance(q, dict):
+                from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                raise SnapshotOnlyMarketError(
+                    "state-admission quality snapshot is not an object")
             if isinstance(q, dict):
                 _legs = (("max_expert_spread_pct", "expert_spread_pct",
                           "expert consensus spread"),
@@ -1342,6 +1364,11 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                 for _kq, _ka, _lbl in _legs:
                     _lim = q.get(_kq)
                     if _lim is None:
+                        if strict_snapshot and _kq in q:
+                            # Present null is malformed strict config, not an
+                            # absent optional leg; _number raises the strict
+                            # SnapshotOnlyMarketError before any admission.
+                            _lim = _number(None, _kq)
                         continue
                     _val = analysis.get(_ka)
                     if _val is None:
