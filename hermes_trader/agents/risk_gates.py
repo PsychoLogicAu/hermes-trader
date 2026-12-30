@@ -147,11 +147,35 @@ def _validate_raw_neutral_provenance(value: Any) -> None:
         raw = getattr(value, "_raw_neutral", None)
         if raw:
             _normalize_strict_nested_confidence_config(raw)
+        # A plain handoff may still contain the original aliases.  Validate
+        # those keys too; provenance metadata is an additional raw-source
+        # channel, not a substitute for validating the mapping itself.
+        direct = {
+            key: item for key, item in value.items()
+            if is_neutral_config_key(key)
+        }
+        if direct:
+            _normalize_strict_nested_confidence_config(direct)
         for item in value.values():
             _validate_raw_neutral_provenance(item)
     elif isinstance(value, (list, tuple)):
         for item in value:
             _validate_raw_neutral_provenance(item)
+
+
+def _require_raw_neutral_provenance(value: Any) -> None:
+    """Fail closed if a provenance-required snapshot was flattened to dict."""
+    if isinstance(value, dict):
+        if any(is_neutral_config_key(key) for key in value) and not getattr(
+                value, "_raw_neutral", None):
+            from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+            raise SnapshotOnlyMarketError(
+                "nested snapshot raw neutral provenance is missing")
+        for item in value.values():
+            _require_raw_neutral_provenance(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _require_raw_neutral_provenance(item)
 
 
 
@@ -5737,6 +5761,10 @@ def eval_all_gates(
             raise ValueError("nested gate evaluation requires a config snapshot")
         if not isinstance(getattr(ctx, "decision_signal_snapshot", None), dict):
             raise ValueError("nested gate evaluation requires a decision signal snapshot")
+        if profile_snapshot.get("_raw_neutral_provenance_required"):
+            _require_raw_neutral_provenance(profile_snapshot)
+            if config:
+                _require_raw_neutral_provenance(config)
         _validate_raw_neutral_provenance(profile_snapshot)
         effective_config = _normalize_strict_nested_confidence_config(
             profile_snapshot["config"])

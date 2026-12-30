@@ -495,8 +495,11 @@ def resolve_model_slot(slot: Any) -> Any:
     if not isinstance(slot, dict) or "model_profile" not in slot:
         return slot
     inline = {k: v for k, v in slot.items() if k != "model_profile"}
-    merged = dict(read_model_profile(slot.get("model_profile") or ""))
+    profile = read_model_profile(slot.get("model_profile") or "")
+    merged = copy_config_preserving_raw_neutral(profile)
     merged.update(inline)
+    if not getattr(merged, "_raw_neutral", None):
+        merged = inherit_raw_neutral_provenance(merged, slot)
     return merged
 
 

@@ -1943,11 +1943,15 @@ def _resolve_decision_snapshot(
         filename = str(raw_decision_voice_slot.get("model_profile") or "").strip()
         # Match resolve_model_slot's shallow merge exactly, but use the cached
         # base profile rather than reading the file again.
-        decision_voice_slot = dict(profile_files[filename])
+        decision_voice_slot = copy_config_preserving_raw_neutral(
+            profile_files[filename])
         decision_voice_slot.update({
             key: value for key, value in raw_decision_voice_slot.items()
             if key != "model_profile"
         })
+        if not getattr(decision_voice_slot, "_raw_neutral", None):
+            decision_voice_slot = inherit_raw_neutral_provenance(
+                decision_voice_slot, raw_decision_voice_slot)
     elif raw_decision_voice_slot is not None or bool(
             (config.get("decision_voice_gate") or {}).get("enabled", False)):
         decision_voice_slot = resolve_model_slot(raw_decision_voice_slot)
@@ -1961,6 +1965,7 @@ def _resolve_decision_snapshot(
         "confidence_floor": floor,
         "confidence_floor_source": floor_source,
         "decision_voice_slot": decision_voice_slot,
+        "_raw_neutral_provenance_required": True,
     }
 
 

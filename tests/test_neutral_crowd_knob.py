@@ -1253,3 +1253,34 @@ def test_strict_eval_rejects_raw_neutral_aliases_before_canonicalization(
     monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
     with pytest.raises(SnapshotOnlyMarketError, match=key):
         rg.eval_all_gates(ctx, config={})
+
+
+@pytest.mark.parametrize("flatten_snapshot,flatten_local", [
+    (True, False),
+    (False, True),
+])
+def test_strict_eval_rejects_flattened_provenance_required_snapshot(
+        monkeypatch, flatten_snapshot, flatten_local):
+    from hermes_trader.agents import config_store
+
+    raw = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": False,
+    })
+    snapshot_config = dict(raw) if flatten_snapshot else raw
+    local_config = dict(raw) if flatten_local else {}
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": snapshot_config,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+        "_raw_neutral_provenance_required": True,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached without provenance validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match="provenance"):
+        rg.eval_all_gates(ctx, config=local_config)
