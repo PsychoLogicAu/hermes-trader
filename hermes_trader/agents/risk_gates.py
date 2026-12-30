@@ -613,7 +613,11 @@ def tape_state_arms(btc_history: Any, tape_cfg: Dict[str, Any],
                          "active": (age is not None and age <= clock
                                     and not disarmed)}
         return out
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError) as exc:
+        if strict:
+            from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+            raise SnapshotOnlyMarketError(
+                "state-admission tape arm arithmetic is malformed") from exc
         return "malformed"
 
 
@@ -1244,6 +1248,10 @@ def state_admission(analysis: Dict[str, Any], clause_cfg: Any,
                     _strict_arms = tape_state_arms(
                         analysis.get("btc_history_1h"), _tapecfg, band_max=_mx,
                         strict=True)
+                    if _strict_arms == "malformed":
+                        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                        raise SnapshotOnlyMarketError(
+                            "state-admission tape arm result is malformed")
                 _st = " tape [" + tape_state_stamp(
                     analysis.get("btc_history_1h"), _tapecfg, band_max=_mx) + "]"
             # Arm GATE (t_860f95f8, 2026-10-30, owner ruling): the short band
@@ -5300,12 +5308,14 @@ def _prepare_state_admission_snapshot(
                     if not isinstance(tail_cfg, dict):
                         raise SnapshotOnlyMarketError(
                             "state-admission chronos window config is malformed")
-                    raw_steps = tail_cfg.get("window_steps", 6)
-                    if raw_steps is None:
+                    if "window_steps" not in tail_cfg:
                         steps = 6
                     else:
+                        # Strict mode distinguishes an absent default from a
+                        # present null/malformed value.
                         steps = _state_admission_snapshot_integer(
-                            raw_steps, "chronos_tail_trigger_gate.window_steps")
+                            tail_cfg["window_steps"],
+                            "chronos_tail_trigger_gate.window_steps")
                         if steps < 1:
                             raise SnapshotOnlyMarketError(
                                 "state-admission chronos window_steps is invalid")

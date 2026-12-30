@@ -33,6 +33,18 @@ VALID = _drift_hist(FRESH)
 ONE_DRIFT = ([0.0] * 40 + _ramp(0.0, -6.0, 20)
              + _ramp(-6.0, -1.0, 20) + [0.8] + [-1.2] * 7)
 ONE_HIST = _drift_hist(ONE_DRIFT)
+
+
+def _huge_timestamp_history():
+    hist = list(VALID)
+    hist.append((T0 + 96 * H, VALID[72][1] * 0.96))
+    hist.append((T0 + 97 * H, VALID[73][1] * 0.99))
+    huge = 10**400
+    hist.append((huge, hist[-1][1] * 0.1))
+    hist.append((huge + H, hist[-1][1] * 0.05))
+    return hist
+
+
 TAPE = {
     "deep_arm_pct": -3.0,
     "deep_arm_clock_h": 48.0,
@@ -287,3 +299,38 @@ def test_chronos_validates_all_present_path_items(path):
 def test_chronos_valid_extra_item_does_not_expand_window():
     assert _quality_real(
         chronos_path=[1.0] * 6 + [100.0])["pass"] is True
+
+
+@pytest.mark.parametrize("require_arm", [False, True])
+def test_strict_huge_timestamp_arithmetic_is_error(require_arm):
+    hist = _huge_timestamp_history()
+    clause = _stamp_clause(require_arm)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(hist, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(hist, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        risk_gates.tape_state_arms(
+            hist, clause["short"]["tape_state"], band_max=0.0, strict=True)
+    # The legacy non-strict result remains the old malformed annotation.
+    assert risk_gates.tape_state_arms(
+        hist, clause["short"]["tape_state"], band_max=0.0) == "malformed"
+
+
+@pytest.mark.parametrize("key", ["deep_arm_pct", "shallow_arm_clock_h"])
+def test_present_null_arm_threshold_is_rejected(key):
+    clause = _stamp_clause()
+    clause["short"]["tape_state"][key] = None
+    with pytest.raises(SnapshotOnlyMarketError):
+        _direct(VALID, clause)
+    with pytest.raises(SnapshotOnlyMarketError):
+        _real(VALID, clause)
+
+
+def test_present_null_chronos_window_steps_is_rejected():
+    with pytest.raises(SnapshotOnlyMarketError):
+        _quality_real(window_steps=None)
+
+
+def test_absent_chronos_window_steps_uses_default():
+    assert _quality_real(tail_cfg={})["pass"] is True
