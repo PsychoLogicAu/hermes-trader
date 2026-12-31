@@ -1093,6 +1093,9 @@ def _validate_raw_policy_fields(raw: Dict[str, Any]) -> None:
         deep_raw = raw["stale_flat_deep_release"]
         if not isinstance(deep_raw, dict):
             raise ValueError("tracker policy stale_flat_deep_release must be an object")
+        extra = set(deep_raw) - {"enabled", "depth_pct"}
+        if extra:
+            raise ValueError("tracker policy stale_flat_deep_release may only carry enabled/depth_pct")
         if "enabled" in deep_raw and not isinstance(deep_raw["enabled"], bool):
             raise ValueError("tracker deep-release enabled must be boolean")
         if "depth_pct" in deep_raw and _position_finite_float(deep_raw["depth_pct"]) is None:

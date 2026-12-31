@@ -171,3 +171,24 @@ def test_hip3_aggregation_keeps_valid_open_control(monkeypatch):
     assert state["aggregate_invalid"] is False
     assert state["equity"] == 120.0
     assert state["asset_positions"][0]["position"]["coin"] == "xyz:TOKEN"
+
+
+def test_account_read_shape_rejects_malformed_failed_dexes():
+    from hermes_trader.agents import executor
+    assert executor._account_read_shape_valid(
+        {"asset_positions": [], "failed_dexes": True}) is False
+    assert executor._account_read_shape_valid(
+        {"asset_positions": [], "failed_dexes": [1]}) is False
+    assert executor._account_read_shape_valid(
+        {"asset_positions": [], "failed_dexes": ["xyz"]}) is True
+    assert executor._account_read_shape_valid(
+        {"asset_positions": [], "failed_dexes": None}) is True
+
+
+def test_hl_strict_account_number_rejects_non_json_numeric_forms():
+    from hermes_trader.client import hl_client
+    for lexeme in ("+5.6", ".5", "1."):
+        assert hl_client._strict_account_number(lexeme) is None
+    assert hl_client._strict_account_number("0.5") == pytest.approx(0.5)
+    assert hl_client._strict_account_number("-5.6") == pytest.approx(-5.6)
+    assert hl_client._strict_account_number("+5.6", nonnegative=True) is None

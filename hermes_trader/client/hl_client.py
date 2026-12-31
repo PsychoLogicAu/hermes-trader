@@ -1070,39 +1070,12 @@ _ACCOUNT_MISSING = object()
 
 
 def _strict_account_number(raw: Any, *, nonnegative: bool = False) -> Optional[float]:
-    """Parse a producer number without bool/null/underflow/overflow laundering."""
-    if raw is None or isinstance(raw, bool) or isinstance(
-            raw, (dict, list, tuple, set, bytes, bytearray)):
+    """Parse a producer number via shared ledger strict ASCII/Decimal parsing."""
+    from hermes_trader import ledger
+    value = ledger._finite_number_float(raw)
+    if value is None:
         return None
-    try:
-        if isinstance(raw, str):
-            if not raw or not raw.isascii() or not _ACCOUNT_NUMBER_RE.fullmatch(raw):
-                return None
-            decimal_value = Decimal(raw)
-        elif isinstance(raw, int):
-            decimal_value = Decimal(raw)
-        elif isinstance(raw, float):
-            if not math.isfinite(raw):
-                return None
-            decimal_value = Decimal(str(raw))
-        elif isinstance(raw, Decimal):
-            decimal_value = raw
-        else:
-            return None
-    except (InvalidOperation, TypeError, ValueError, OverflowError):
-        return None
-    if not decimal_value.is_finite():
-        return None
-    if nonnegative and decimal_value < 0:
-        return None
-    try:
-        value = float(decimal_value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(value):
-        return None
-    # An exact zero is valid; a nonzero decimal that becomes 0.0 is underflow.
-    if value == 0.0 and decimal_value != 0:
+    if nonnegative and value < 0:
         return None
     return value
 

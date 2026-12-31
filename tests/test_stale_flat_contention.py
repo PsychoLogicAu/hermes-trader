@@ -275,6 +275,7 @@ def test_exit_policy_pin_catches_aliased_positional_and_star_constructions():
     ("stale_flat_deep_release", []),
     ("stale_flat_deep_release", True),
     ("stale_flat_deep_release", {"depth_pct": " 2"}),
+    ("stale_flat_deep_release", {"enabled": True, "depth_pct": 2, "extra": 1}),
 ])
 def test_raw_policy_values_are_validated_before_coercion(raw_field, raw_value):
     rec = {

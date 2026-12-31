@@ -238,10 +238,50 @@ def test_parse_order_result_extracts_avg_px_and_total_sz():
     ("whitespace_fill_number", {"status": "ok", "response": {"data": {"statuses": [
         {"filled": {"oid": 1, "avgPx": " 7.3", "totalSz": "5.6"}}
     ]}}}),
+    ("plus_fill_number", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": "123", "avgPx": "+7.3", "totalSz": "5.6"}}
+    ]}}}),
+    ("leading_dot_fill_number", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": "123", "avgPx": "7.3", "totalSz": ".5"}}
+    ]}}}),
+    ("trailing_dot_fill_number", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": "123", "avgPx": "7.", "totalSz": "5.6"}}
+    ]}}}),
+    ("mixed_response_resting_sibling", {"status": "ok", "response": {
+        "data": {"statuses": [{"filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"}}]},
+        "resting": {"oid": "123"},
+    }}),
+    ("mixed_response_filled_sibling", {"status": "ok", "response": {
+        "data": {"statuses": [{"resting": {"oid": "123"}}]},
+        "filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"},
+    }}),
+    ("mixed_data_resting_sibling", {"status": "ok", "response": {"data": {
+        "statuses": [{"filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"}}],
+        "resting": {"oid": "123"},
+    }}}),
 ])
 def test_parse_order_result_rejects_raw_malformed_shapes(name, raw):
     from hermes_trader.client.exchange import _parse_order_result
     assert _parse_order_result(raw)["ok"] is False, name
+
+
+@pytest.mark.parametrize("raw", [
+    {"status": "ok", "response": {
+        "data": {"statuses": [{"filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"}}]},
+        "resting": {"oid": "123"},
+    }},
+    {"status": "ok", "response": {
+        "data": {"statuses": [{"resting": {"oid": "123"}}]},
+        "filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"},
+    }},
+    {"status": "ok", "response": {"data": {
+        "statuses": [{"filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"}}],
+        "resting": {"oid": "123"},
+    }}},
+])
+def test_parse_order_result_rejects_mixed_outcome_envelopes_with_accept_resting(raw):
+    from hermes_trader.client.exchange import _parse_order_result
+    assert _parse_order_result(raw, accept_resting=True)["ok"] is False
 
 
 def test_parse_order_result_preserves_valid_controls():

@@ -722,3 +722,18 @@ def test_flat_read_with_whitespace_fill_price_preserves_tracker(fakes, ledger_fi
     assert fakes.memory.closes == []
     assert fakes.memory.cooldowns == {}
     assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+@pytest.mark.parametrize("failed_dexes", [True, [1]])
+def test_close_malformed_failed_dexes_rejects_read(fakes, ledger_file, failed_dexes):
+    tracker = _tracker(size=11.2)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="6.9493")
+    state["failed_dexes"] = failed_dexes
+    fakes.states.append(state)
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False and res["error"] == "account_state_failed"
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.orders == []
+    assert fakes.memory.closes == []
+    assert fakes.memory.cooldowns == {}
+    assert not ledger_file.exists() or _rows(ledger_file) == []

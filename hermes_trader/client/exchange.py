@@ -481,42 +481,13 @@ _ORDER_MISSING = object()
 
 
 def _order_number_details(raw: Any) -> Optional[Tuple[float, Decimal]]:
-    """Return a finite float and its exact decimal value, or None if invalid.
-
-    Decimal is used before float conversion so a nonzero value that underflows
-    to 0.0 cannot be mistaken for an explicit zero.  The lexical check also
-    keeps Python's permissive float() spellings (whitespace, Unicode digits,
-    NaN/infinity and underscores) out of the SDK boundary.
-    """
-    if raw is None or isinstance(raw, bool) or isinstance(
-            raw, (dict, list, tuple, set, bytes, bytearray)):
+    """Return a finite float and its exact decimal value via shared ledger parsing."""
+    from hermes_trader import ledger
+    decimal_value = ledger._ledger_number(raw)
+    if decimal_value is None:
         return None
-    try:
-        if isinstance(raw, str):
-            if not raw or not raw.isascii() or not _ORDER_NUMBER_RE.fullmatch(raw):
-                return None
-            decimal_value = Decimal(raw)
-        elif isinstance(raw, int):
-            decimal_value = Decimal(raw)
-        elif isinstance(raw, float):
-            if not math.isfinite(raw):
-                return None
-            decimal_value = Decimal(str(raw))
-        elif isinstance(raw, Decimal):
-            decimal_value = raw
-        else:
-            return None
-    except (InvalidOperation, TypeError, ValueError, OverflowError):
-        return None
-    if not decimal_value.is_finite():
-        return None
-    try:
-        value = float(decimal_value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(value):
-        return None
-    if value == 0.0 and decimal_value != 0:
+    value = ledger._finite_number_float(raw)
+    if value is None:
         return None
     return value, decimal_value
 
@@ -579,6 +550,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     ids: list[str] = []
     numeric_values: Dict[str, list[Decimal]] = {"avg": [], "total": []}
     status_values: list[Any] = []
+    outcome_kinds: list[str] = []
     stack = [result]
     seen: set[int] = set()
     while stack:
@@ -600,6 +572,9 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
                         if key in node and (key != "error" or node[key] is not None)]
             if len(outcomes) > 1:
                 problems.append("contradictory outcomes")
+            for key in outcomes:
+                if key in ("filled", "resting"):
+                    outcome_kinds.append(key)
             for key in ("oid", "order_id", "orderId"):
                 if key in node:
                     value = _order_id(node[key])
@@ -697,6 +672,9 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
                 or record["id"] != first["id"]
                 or record["numbers"] != first["numbers"]):
             return fail("contradictory statuses")
+    for kind in outcome_kinds:
+        if kind != first["kind"]:
+            return fail("contradictory outcomes across response scopes")
     for status in status_values:
         if status in ("filled", "resting") and status != first["kind"]:
             return fail("contradictory status across response scopes")

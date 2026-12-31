@@ -330,3 +330,16 @@ def test_numeric_string_ledger_identity_is_rejected_on_read():
     row["size_coin"] = "5.6"
     with pytest.raises(ValueError):
         ledger._validate_ledger_record(row)
+
+
+def test_scale_out_huge_timestamp_fails_without_row(ledger_file):
+    args = _scale_out_args(10**400)
+    assert ledger.record_scale_out(**args) is False
+    assert not ledger_file.exists() or _read(ledger_file) == []
+
+
+def test_close_huge_fill_timestamp_fails_without_row(ledger_file):
+    args = _retry_close_args()
+    args["fill_ts_ms"] = 10**400
+    assert ledger.record_close(**args) is False
+    assert not ledger_file.exists() or _read(ledger_file) == []

@@ -553,3 +553,11 @@ def test_shared_strict_numeric_keeps_valid_ascii_numeric_strings():
     from hermes_trader import stale_close_settle
     assert stale_close_settle._positive_float("5.6") == pytest.approx(5.6)
     assert dsl_exit._position_finite_float("-5.6") == pytest.approx(-5.6)
+
+
+def test_fill_sizes_reconcile_keeps_strict_ascii_lexemes():
+    from hermes_trader import stale_close_settle
+    assert stale_close_settle._fill_sizes_reconcile([{"sz": "5.6"}], "5.6") is True
+    assert stale_close_settle._fill_sizes_reconcile(
+        [{"sz": "1e-4000"}], "1e-4000") is True
+    assert stale_close_settle._fill_sizes_reconcile([{"sz": " 5.6"}], "5.6") is False
