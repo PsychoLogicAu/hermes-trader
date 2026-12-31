@@ -27,6 +27,7 @@ import time
 import copy
 import functools
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import requests
@@ -1062,6 +1063,69 @@ def fetch_hl_candles(
     return candles[-count:] if len(candles) > count else candles
 
 
+_ACCOUNT_NUMBER_RE = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+)
+_ACCOUNT_MISSING = object()
+
+
+def _strict_account_number(raw: Any, *, nonnegative: bool = False) -> Optional[float]:
+    """Parse a producer number via shared ledger strict ASCII/Decimal parsing."""
+    from hermes_trader import ledger
+    value = ledger._finite_number_float(raw)
+    if value is None:
+        return None
+    if nonnegative and value < 0:
+        return None
+    return value
+
+
+def _validated_asset_positions(state_resp: Any, *, require_coin: bool = True) -> Optional[list]:
+    """Return ``(row, szi, unrealized_pnl)`` tuples after full validation.
+
+    Missing and null ``assetPositions`` are malformed reads, unlike an explicit
+    empty list.  The parsed numeric values are returned so aggregation never
+    has to coerce an already-bad raw row a second time.
+    """
+    if not isinstance(state_resp, dict):
+        return None
+    positions = state_resp.get("assetPositions", _ACCOUNT_MISSING)
+    if positions is _ACCOUNT_MISSING or positions is None or not isinstance(positions, list):
+        return None
+    validated = []
+    for row in positions:
+        if not isinstance(row, dict):
+            return None
+        pos = row.get("position", _ACCOUNT_MISSING)
+        if not isinstance(pos, dict) or "szi" not in pos:
+            return None
+        szi = _strict_account_number(pos["szi"])
+        if szi is None:
+            return None
+        coin = pos.get("coin", _ACCOUNT_MISSING)
+        if require_coin:
+            if not isinstance(coin, str) or not coin:
+                return None
+        elif coin is not _ACCOUNT_MISSING and (not isinstance(coin, str) or not coin):
+            return None
+        # Missing optional values retain the legacy aggregation default.  A
+        # present null/empty/malformed value is never converted with `or 0`.
+        for key in ("entryPx", "unrealizedPnl"):
+            if key not in pos:
+                continue
+            value = _strict_account_number(
+                pos[key], nonnegative=(key == "entryPx"))
+            if value is None:
+                return None
+        unrealized_pnl = 0.0
+        if "unrealizedPnl" in pos:
+            unrealized_pnl = _strict_account_number(pos["unrealizedPnl"])
+            if unrealized_pnl is None:
+                return None
+        validated.append((row, szi, unrealized_pnl))
+    return validated
+
+
 def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]]:
     """Return validated dex margin fields, or None for malformed state data."""
     if not isinstance(state_resp, dict):
@@ -1070,51 +1134,18 @@ def _parse_dex_clearinghouse_state(state_resp: Any) -> Optional[Dict[str, float]
     if not isinstance(ms, dict) or not ms:
         return None
 
-    def _number(raw: Any, *, nonnegative: bool = False) -> Optional[float]:
-        if raw is None or isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
-            return None
-        try:
-            value = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if not math.isfinite(value) or (nonnegative and value < 0):
-            return None
-        return value
-
     values: Dict[str, float] = {}
     for key in ("accountValue", "totalNtlPos", "totalMarginUsed"):
         if key not in ms:
             return None
-        value = _number(ms[key], nonnegative=True)
+        value = _strict_account_number(ms[key], nonnegative=True)
         if value is None:
             return None
         values[key] = value
 
-    positions = state_resp.get("assetPositions")
-    if positions is None:
-        positions = []
-    if not isinstance(positions, list):
+    # In particular, None is a failed read, not a valid flat account.
+    if _validated_asset_positions(state_resp) is None:
         return None
-    for position in positions:
-        if not isinstance(position, dict):
-            return None
-        pos = position.get("position")
-        if not isinstance(pos, dict) or "szi" not in pos:
-            return None
-        if _number(pos["szi"]) is None:
-            return None
-        coin = pos.get("coin")
-        if not isinstance(coin, str) or not coin:
-            return None
-        # These fields are consumed by position/close accounting. Missing
-        # optional values retain the legacy zero default; present values must
-        # be finite and entryPx cannot be negative.
-        for key in ("entryPx", "unrealizedPnl"):
-            if key not in pos or pos[key] is None:
-                continue
-            value = _number(pos[key], nonnegative=(key == "entryPx"))
-            if value is None:
-                return None
     return values
 
 
@@ -1147,35 +1178,30 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     spot = _http_post("/info", {"type": "spotClearinghouseState", "user": user})
     # Distinguish a failed read from a valid empty/zero response. The executor
     # uses this to avoid stacking its zero-equity retries on marketd's ladder.
-    main_fetch_failed = perp is None or spot is None
+    perp_transport_failed = perp is None
+    spot_transport_failed = spot is None
+    main_fetch_failed = perp_transport_failed or spot_transport_failed
     fetch_failed = main_fetch_failed
     main_invalid = False
 
     def _main_number(raw: Any, default: float = 0.0) -> float:
         nonlocal main_invalid
-        if raw is None:
-            return default
-        if isinstance(raw, bool) or isinstance(raw, (dict, list, tuple, set)):
-            main_invalid = True
-            return default
-        try:
-            value = float(raw)
-        except (TypeError, ValueError, OverflowError):
-            main_invalid = True
-            return default
-        if not math.isfinite(value):
+        value = _strict_account_number(raw)
+        if value is None:
             main_invalid = True
             return default
         return value
 
-    if not perp:
+    # None means a failed transport read.  Other falsey/malformed containers
+    # must not be replaced with {} before their shape is checked.
+    if perp is None:
         perp = {}
-    if not spot:
-        spot = {}
-    if not isinstance(perp, dict):
+    elif not isinstance(perp, dict):
         main_invalid = True
         perp = {}
-    if not isinstance(spot, dict):
+    if spot is None:
+        spot = {}
+    elif not isinstance(spot, dict):
         main_invalid = True
         spot = {}
 
@@ -1187,8 +1213,10 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     total_ntl = _main_number(margin_summary.get("totalNtlPos", "0"))
     total_margin_used = _main_number(margin_summary.get("totalMarginUsed", "0"))
 
-    raw_balances = spot.get("balances", []) or []
-    if not isinstance(raw_balances, list):
+    raw_balances = spot.get("balances", _ACCOUNT_MISSING)
+    if raw_balances is _ACCOUNT_MISSING:
+        raw_balances = []
+    elif not isinstance(raw_balances, list):
         main_invalid = True
         raw_balances = []
     spot_balances = []
@@ -1198,26 +1226,26 @@ def fetch_account_state(user: str, include_hip3: bool = False,
             continue
         if balance.get("coin", "") in ("USDC", "USDT", "USDT0", "USDE", "USDH", "USD"):
             spot_balances.append(balance)
-    spot_usdc = sum(_main_number(b.get("total", "0") or 0) for b in spot_balances)
+    spot_usdc = sum(_main_number(b.get("total", "0")) for b in spot_balances)
 
-    raw_positions = perp.get("assetPositions", []) or []
-    if not isinstance(raw_positions, list):
-        main_invalid = True
-        raw_positions = []
+    # Validate the complete position list once.  A missing/null list or any
+    # malformed row invalidates the main read instead of becoming a flat book.
+    if perp_transport_failed:
+        # The transport failure is already marked by main_fetch_failed; do not
+        # turn the placeholder {} into a second, differently-flagged read.
+        validated_positions = []
+    else:
+        validated_positions = _validated_asset_positions(perp, require_coin=False)
+        if validated_positions is None:
+            main_invalid = True
+            validated_positions = []
     asset_positions = []
     perp_upnl_values = []
-    for p in raw_positions:
-        if not isinstance(p, dict):
-            main_invalid = True
-            continue
-        pos = p.get("position", {})
-        if not isinstance(pos, dict):
-            main_invalid = True
-            continue
-        if _main_number(pos.get("szi", "0") or 0) != 0:
+    for p, szi_value, unrealized_pnl in validated_positions:
+        if szi_value != 0:
             asset_positions.append(p)
-        perp_upnl_values.append(_main_number(pos.get("unrealizedPnl", "0") or 0))
-    spot_held = sum(_main_number(b.get("hold", "0") or 0) for b in spot_balances)
+        perp_upnl_values.append(unrealized_pnl)
+    spot_held = sum(_main_number(b.get("hold", "0")) for b in spot_balances)
     perp_uPnL = sum(perp_upnl_values)
 
     # Unified and portfolio-margin responses carry
@@ -1260,7 +1288,9 @@ def fetch_account_state(user: str, include_hip3: bool = False,
     if main_invalid or not main_values_finite:
         main_fetch_failed = True
         fetch_failed = True
-    if not main_values_finite:
+        # A malformed main response is not a valid zero/flat aggregate.  Keep
+        # the numeric fallback values finite, but make the degraded state
+        # explicit to every consumer.
         aggregate_invalid = True
 
     if include_hip3:
@@ -1294,11 +1324,17 @@ def fetch_account_state(user: str, include_hip3: bool = False,
             with ThreadPoolExecutor(max_workers=min(8, len(dexes)),
                                     thread_name_prefix="hl-dex") as pool:
                 for dex, dex_state in pool.map(_fetch_dex, dexes):
+                    dex_positions = _validated_asset_positions(dex_state)
                     dex_values = _parse_dex_clearinghouse_state(dex_state)
-                    if dex_values is None:
+                    if dex_values is None or dex_positions is None:
                         # Query failed or returned a malformed/non-finite state;
                         # omit its equity and report the degraded aggregate.
                         failed_dexes.add(dex)
+                        # A None response is a transport failure already carried
+                        # by failed_dexes/fetch_failed; a malformed payload also
+                        # makes the numeric aggregate itself invalid.
+                        if dex_state is not None:
+                            aggregate_invalid = True
                         continue
                     dex_value = dex_values["accountValue"]
                     dex_ntl = dex_values["totalNtlPos"]
@@ -1321,13 +1357,15 @@ def fetch_account_state(user: str, include_hip3: bool = False,
                     equity = next_equity
                     total_ntl = next_total_ntl
                     available_aggregated = next_available
-                    for p in (dex_state.get("assetPositions") or []):
-                        pos = p.get("position", {}) or {}
-                        if float(pos.get("szi", "0") or 0) == 0:
+                    # Use the values validated by _validated_asset_positions;
+                    # never float()-coerce a raw row after a degraded read.
+                    for p, szi_value, _unrealized_pnl in dex_positions:
+                        if szi_value == 0:
                             continue
-                        coin = pos.get("coin", "") or ""
+                        pos = p["position"]  # validated dict above
+                        coin = pos["coin"]  # required by dex validation above
                         # HL HIP-3 endpoints return bare or namespaced — normalize.
-                        if coin and ":" not in coin:
+                        if ":" not in coin:
                             pos["coin"] = f"{dex}:{coin}"
                         asset_positions.append(p)
 

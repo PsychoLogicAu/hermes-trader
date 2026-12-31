@@ -23,7 +23,11 @@ from hermes_trader.agents.config_store import (
     apply_seat_gate_bars,
     canonical_config_key,
     canonicalize_neutral_keys,
+    _drop_shadowed_neutral_gate_bars,
+    copy_config_preserving_raw_neutral,
     effective_conf_floor,
+    inherit_raw_neutral_provenance,
+    merge_raw_neutral_provenance,
     is_neutral_config_key,
     parse_confidence_floor,
     read_agent_config,
@@ -1550,7 +1554,13 @@ def _profile_gate_bars(
     bars = canonicalize_neutral_keys((profile or {}).get("gate_bars"))
     if not isinstance(bars, dict) or not bars:
         return config
-    out = canonicalize_neutral_keys(dict(config))
+    out = canonicalize_neutral_keys(
+        copy_config_preserving_raw_neutral(config))
+    overlay = copy_config_preserving_raw_neutral(bars)
+    for key in list(overlay):
+        if canonical_config_key(key) == "tape_age_gate":
+            overlay.pop(key, None)
+    nested_keys = set()
     for key, bar in bars.items():
         key = canonical_config_key(key)
         if key == "tape_age_gate":
@@ -1561,9 +1571,14 @@ def _profile_gate_bars(
         if is_neutral_config_key(key):
             bar = canonicalize_neutral_keys(bar)
         base = out.get(key)
-        out[key] = ({**base, **bar}
-                    if isinstance(base, dict) and isinstance(bar, dict) else bar)
-    return out
+        if isinstance(base, dict) and isinstance(bar, dict):
+            out[key] = {**base, **bar}
+            nested_keys.add(key)
+        else:
+            out[key] = bar
+    merged = merge_raw_neutral_provenance(
+        out, config, overlay, nested_keys=nested_keys)
+    return _drop_shadowed_neutral_gate_bars(merged, bars)
 
 
 def _profile_conf_floor(
@@ -1920,8 +1935,10 @@ def _resolve_decision_snapshot(
         profiles[primary_model] = cached_primary_profile
     primary_profile = profile_for(primary_model)
     resolved = _profile_gate_bars(
-        config, primary_model, primary_profile) if primary_model else dict(config)
-    resolved = dict(resolved or {})
+        config, primary_model, primary_profile) if primary_model else copy_config_preserving_raw_neutral(config)
+    resolved = copy_config_preserving_raw_neutral(resolved or {})
+    if getattr(resolved, "_raw_neutral", None) is None:
+        resolved = inherit_raw_neutral_provenance(resolved, config)
     floor, floor_source = _profile_conf_floor(
         resolved, analysis.get("side", "long") or "long", primary_model,
         primary_profile, general_key="min_ai_confidence", default_general=0.8)
@@ -1939,11 +1956,15 @@ def _resolve_decision_snapshot(
         filename = str(raw_decision_voice_slot.get("model_profile") or "").strip()
         # Match resolve_model_slot's shallow merge exactly, but use the cached
         # base profile rather than reading the file again.
-        decision_voice_slot = dict(profile_files[filename])
+        decision_voice_slot = copy_config_preserving_raw_neutral(
+            profile_files[filename])
         decision_voice_slot.update({
-            key: value for key, value in raw_decision_voice_slot.items()
-            if key != "model_profile"
+            k: v for k, v in raw_decision_voice_slot.items()
+            if k != "model_profile"
         })
+        decision_voice_slot = merge_raw_neutral_provenance(
+            decision_voice_slot, profile_files[filename],
+            raw_decision_voice_slot)
     elif raw_decision_voice_slot is not None or bool(
             (config.get("decision_voice_gate") or {}).get("enabled", False)):
         decision_voice_slot = resolve_model_slot(raw_decision_voice_slot)
@@ -1957,6 +1978,7 @@ def _resolve_decision_snapshot(
         "confidence_floor": floor,
         "confidence_floor_source": floor_source,
         "decision_voice_slot": decision_voice_slot,
+        "_raw_neutral_provenance_required": True,
     }
 
 
@@ -2758,7 +2780,7 @@ def maybe_execute(
             config = {}
         else:
             # One decision must use one config snapshot, including seat gate bars.
-            config = dict(_probe_config)
+            config = copy_config_preserving_raw_neutral(_probe_config)
         decision_profile_snapshot = probe_context.get("profile_snapshot")
         profile_snapshot_error = _validate_decision_profile_snapshot(
             decision_profile_snapshot)
@@ -2796,12 +2818,12 @@ def maybe_execute(
         # resume only the model workers immediately; the ordinary shadow launch
         # below will use this executor config at its legacy location.
         authority_read_failed = bool(deferred.get("authority_read_failed"))
-        deferred["runtime_config"] = dict(config)
+        deferred["runtime_config"] = copy_config_preserving_raw_neutral(config)
         if authority_read_failed:
             # A transient loop read failure may have recorded false enablement
             # for a startup-disabled worker.  The executor's successful read is
             # newer authority; re-resolve against it plus the startup config.
-            deferred["config"] = dict(config)
+            deferred["config"] = copy_config_preserving_raw_neutral(config)
             deferred["model_enabled"] = None
         deferred.pop("authority_read_failed", None)
         if not _accrual_armed_outer:
@@ -2852,7 +2874,7 @@ def maybe_execute(
     # open the order and then crash in select_exit_params before the backup SL
     # or the DSL tracker was registered.
     try:
-        config = dict(config)
+        config = copy_config_preserving_raw_neutral(config)
         config["dsl_exit"] = normalize_dsl_config(config.get("dsl_exit"))
     except (DslConfigError, OverflowError) as _dsl_cfg_e:
         logger.warning(
@@ -2932,7 +2954,7 @@ def maybe_execute(
     if not _runner_shadow_probe and not _accrual_armed_outer:
         if isinstance(analysis.get("_deferred_shadow_warmup"), dict):
             try:
-                analysis["_deferred_shadow_warmup"]["config"] = dict(config)
+                analysis["_deferred_shadow_warmup"]["config"] = copy_config_preserving_raw_neutral(config)
                 _resume_deferred_shadow_warmup(analysis)
                 shadow_dispatched = True
             except Exception as _warmup_e:
@@ -2944,7 +2966,7 @@ def maybe_execute(
         # the authoritative decision; a blocked decision discards it.
         if accrual_shadow_marker is None:
             accrual_shadow_marker = {}
-        accrual_shadow_marker["config"] = dict(config)
+        accrual_shadow_marker["config"] = copy_config_preserving_raw_neutral(config)
     elif (not _runner_shadow_probe
             and bool(_shadow_cfg.get("enabled", False))
             and not shadow_dispatched):
@@ -7898,6 +7920,27 @@ def was_recently_booked_close(coin: str, side: str, entry_px: float) -> bool:
     return (time.monotonic() - _recently_closed_full.get(key, 0.0)) < _RECENTLY_CLOSED_WINDOW_S
 
 
+def _account_read_shape_valid(state: Any) -> bool:
+    """Validate account-read flags without truthiness-based fail-open parsing."""
+    if not isinstance(state, dict):
+        return False
+    for name in ("aggregate_invalid", "fetch_failed", "main_fetch_failed"):
+        if name in state and not isinstance(state[name], bool):
+            return False
+    if "asset_positions" not in state:
+        return False
+    positions = state["asset_positions"]
+    if positions is None or not isinstance(positions, (list, tuple)):
+        return False
+    failed = state.get("failed_dexes")
+    if failed is not None:
+        if isinstance(failed, bool) or not isinstance(failed, (set, list, tuple)):
+            return False
+        if not all(isinstance(item, str) for item in failed):
+            return False
+    return True
+
+
 def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
     """Flat exchange read + LIVE DSL tracker = an exchange-side close.
 
@@ -7931,24 +7974,35 @@ def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
     False when it is safe for the caller to drop them.
     """
     from hermes_trader.agents import dsl_exit
+    if not isinstance(state, dict):
+        return True
     recs = []
+    invalid_tracker = False
     for side in ("long", "short"):
         t = dsl_exit._active_positions.get(f"{coin}_{side}")
         if t is not None:
+            size = dsl_exit._position_finite_float_or_zero(getattr(t, "size", 0))
+            entry_px = dsl_exit._position_finite_float_or_zero(getattr(t, "entry_px", 0))
+            leverage = dsl_exit._position_leverage(getattr(t, "leverage", 1), 1)
+            entry_time = dsl_exit._position_finite_float_or_zero(getattr(t, "entry_time", 0))
+            if (size is None or size < 0 or entry_px is None or entry_px <= 0
+                    or leverage is None or entry_time is None or entry_time < 0):
+                invalid_tracker = True
+                logger.warning(f"[executor] {coin}_{side}: invalid tracker numerics; keeping tracker")
+                continue
             recs.append({
                 "kind": "stale_close",
                 "coin": t.coin, "side": t.side,
-                "entry_px": t.entry_px, "size": abs(t.size),
-                "leverage": int(getattr(t, "leverage", 0) or 1),
-                "entry_time": t.entry_time,
+                "entry_px": entry_px, "size": size,
+                "leverage": leverage,
+                "entry_time": entry_time,
             })
     if not recs:
-        return False
-    try:
-        equity = float(state.get("equity") or 0)
-    except (TypeError, ValueError, AttributeError):
-        equity = 0.0
-    if equity <= 0:
+        # An invalid live tracker is evidence that must be preserved, not a
+        # licence for the caller to deregister it as an already-flat position.
+        return invalid_tracker
+    equity = dsl_exit._position_finite_float(state.get("equity"))
+    if equity is None or equity <= 0:
         logger.warning(
             f"[executor] {coin}: exchange read flat but {len(recs)} live "
             f"tracker(s) and equity read untrusted — trackers KEPT "
@@ -7965,7 +8019,7 @@ def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
         _c, _, _side = k.rpartition("_")
         if _c == coin and _side in ("long", "short"):
             deregister_position(coin, _side)
-    if len(settled) < len(recs):
+    if invalid_tracker or len(settled) < len(recs):
         logger.warning(
             f"[executor] {coin}: exchange-side close not attributable to a "
             f"fill yet — remaining tracker(s) KEPT for next-cycle settle")
@@ -7973,9 +8027,98 @@ def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
     return False
 
 
+def _reconcile_close_tracker_basis(tracker: Any, exchange_szi: float,
+                                  entry_px: float, position: Dict[str, Any]) -> None:
+    """Reconcile a live close without hiding its pre-close shrink delta.
+
+    The exchange is authoritative for entry basis and leverage.  When the size
+    is shrinking, refresh the basis but retain the old size until
+    ``_settle_preclose_scale_out`` has captured the scale-out record.
+    All numeric evidence is validated before any tracker mutation.
+    """
+    if tracker is None:
+        return
+    from hermes_trader.agents import dsl_exit
+    key = f"{getattr(tracker, 'coin', '')}_{getattr(tracker, 'side', '')}"
+    with dsl_exit._registry_lock:
+        if dsl_exit._active_positions.get(key) is not tracker:
+            return
+
+        raw_lev = position.get("leverage", {}) if isinstance(position, dict) else {}
+        raw_lev_value = raw_lev.get("value") if isinstance(raw_lev, dict) else raw_lev
+        if raw_lev_value is None or raw_lev_value == "":
+            lev = 0  # missing leverage means no leverage drift
+        else:
+            lev = dsl_exit._position_leverage(raw_lev_value, 0)
+            if lev is None:
+                return
+
+        current_raw_lev = getattr(tracker, "leverage", 1)
+        if isinstance(current_raw_lev, bool):
+            return
+        if current_raw_lev is None or current_raw_lev == "" or current_raw_lev == 0:
+            current_lev = 1  # legacy missing/zero leverage
+        else:
+            current_lev = dsl_exit._position_leverage(current_raw_lev, 1)
+            if current_lev is None:
+                return
+
+        tracker_size = dsl_exit._position_finite_float_or_zero(getattr(tracker, "size", 0))
+        exchange_number = dsl_exit._position_finite_float(exchange_szi)
+        tracker_entry = dsl_exit._position_finite_float_or_zero(getattr(tracker, "entry_px", 0))
+        entry_number = dsl_exit._position_finite_float(entry_px)
+        if (tracker_size is None or tracker_size <= 0
+                or exchange_number is None or tracker_entry is None or tracker_entry <= 0
+                or entry_number is None or entry_number <= 0):
+            return
+        exchange_size = abs(exchange_number)
+        if exchange_size <= 0:
+            return
+        size_add_threshold = tracker_size * 1.005
+        entry_ratio = entry_number / tracker_entry
+        if not math.isfinite(size_add_threshold) or not math.isfinite(entry_ratio):
+            return
+
+        changed = False
+        if lev > 0 and current_lev != lev:
+            tracker.leverage = lev
+            changed = True
+            logger.warning(
+                f"[dsl] {key} LEVERAGE changed {current_lev}x -> {lev}x "
+                "before close settlement"
+            )
+        entry_drift = abs(entry_ratio - 1) > 0.001
+        position_add = exchange_size > size_add_threshold
+        try:
+            if entry_drift:
+                # Preserve the old size on a shrink so the settlement helper
+                # can still book the exchange-side slice exactly once.
+                basis_size = tracker_size if exchange_size < tracker_size else exchange_size
+                old_entry = tracker_entry
+                tracker.refresh_entry_basis(entry_number, basis_size)
+                changed = True
+                logger.warning(
+                    f"[dsl] {key} entry basis moved {old_entry} -> {entry_number} "
+                    "before close settlement"
+                )
+            elif position_add:
+                old_entry, old_size = tracker_entry, tracker_size
+                tracker.refresh_entry_basis(entry_number, exchange_size)
+                changed = True
+                logger.warning(
+                    f"[dsl] {key} position ADD detected ({old_size:g} -> "
+                    f"{exchange_size:g}); entry basis refreshed"
+                )
+        except (TypeError, ValueError, OverflowError) as exc:
+            logger.warning(f"[dsl] {key} close basis reconciliation failed: {exc}")
+            return
+        if changed:
+            dsl_exit._save_state()
+
+
 def _settle_preclose_scale_out(coin: str, side: str, exchange_szi: float,
                                tracker: Any, mid_price: float,
-                               user: str) -> List[Dict[str, Any]]:
+                               user: str) -> Optional[List[Dict[str, Any]]]:
     """Settle an exchange-side partial close before the remainder close.
 
     The tracker can still carry the pre-TP size when a fast exit closes the
@@ -7988,48 +8131,56 @@ def _settle_preclose_scale_out(coin: str, side: str, exchange_szi: float,
     try:
         from hermes_trader.agents import dsl_exit
 
-        tracker_size = float(getattr(tracker, "size", 0) or 0)
-        exchange_size = float(exchange_szi)
-        # Invalid sizes must never become inf/NaN ledger rows or an unbounded
-        # fill-attribution window. Exchange size may be negative for shorts;
-        # tracker size is a magnitude and must already be positive and finite.
-        if not math.isfinite(tracker_size) or not math.isfinite(exchange_size):
-            return []
-        if tracker_size <= 0:
-            return []
+        tracker_size = dsl_exit._position_finite_float_or_zero(getattr(tracker, "size", 0))
+        exchange_number = dsl_exit._position_finite_float(exchange_szi)
+        entry_px = dsl_exit._position_finite_float_or_zero(getattr(tracker, "entry_px", 0))
+        leverage = dsl_exit._position_leverage(getattr(tracker, "leverage", 1), 1)
+        entry_time = dsl_exit._position_finite_float_or_zero(getattr(tracker, "entry_time", 0))
+        mid = dsl_exit._position_finite_float(mid_price)
+        # Invalid sizes/numerics must never become inf/NaN ledger rows or an
+        # unbounded fill-attribution window.  Exchange size may be negative for
+        # shorts; tracker size is a magnitude and must already be positive.
+        if (tracker_size is None or tracker_size <= 0 or exchange_number is None
+                or entry_px is None or entry_px <= 0 or leverage is None
+                or entry_time is None or entry_time < 0 or mid is None or mid <= 0):
+            return None
         old_size = tracker_size
-        new_size = abs(exchange_size)
-        if new_size <= 0 or not new_size < old_size * 0.995:
+        new_size = abs(exchange_number)
+        if new_size <= 0 or not dsl_exit.is_position_shrink(old_size, new_size):
             return []
         size_delta = old_size - new_size
         if not math.isfinite(size_delta) or size_delta <= 0:
-            return []
+            return None
         rec = {
             "kind": "scale_out",
             "coin": coin,
             "side": side,
-            "entry_px": float(getattr(tracker, "entry_px", 0) or 0),
+            "entry_px": entry_px,
             "size_delta": size_delta,
             "old_size": old_size,
             "new_size": new_size,
-            "leverage": int(getattr(tracker, "leverage", 0) or 1),
-            "entry_time": float(getattr(tracker, "entry_time", 0) or 0),
+            "leverage": leverage,
+            "entry_time": entry_time,
         }
-        # Adopt the live size even if settlement is ambiguous or the close is a
-        # no-op; otherwise every retry would try to book the same half again.
-        with dsl_exit._registry_lock:
-            if dsl_exit._active_positions.get(f"{coin}_{side}") is tracker:
-                tracker.size = new_size
-                dsl_exit._save_state()
+        # The settlement layer adopts the new size only after a durable row is
+        # booked (or an existing durable row is verified).  On failure it keeps
+        # the old size so the next cycle can retry the same evidence.
         from hermes_trader.stale_close_settle import settle_scale_outs
-        return settle_scale_outs(
-            [rec], resolve_user_address=lambda: user, mids={coin: mid_price}
+        settled = settle_scale_outs(
+            [rec], resolve_user_address=lambda: user, mids={coin: mid}
         )
+        # A failed append restores the old tracker size; successful settlement
+        # (including an already-booked row) adopts the new size.  Do not let the
+        # caller send the remainder close while this slice is still unresolved.
+        current_size = dsl_exit._position_finite_float(getattr(tracker, "size", None))
+        if current_size is None or current_size == old_size:
+            return None
+        return settled
     except Exception as e:
         logger.warning(
             f"[executor] pre-close scale-out settlement failed for {coin}_{side}: {e}"
         )
-        return []
+        return None
 
 
 @_serialized
@@ -8057,11 +8208,18 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
     user = resolve_user_address()
     if not user:
         return {"ok": False, "coin": coin, "error": "no_user_address"}
+    if exit_reason is None:
+        exit_reason = ""
+    if not isinstance(exit_reason, str):
+        return {"ok": False, "coin": coin, "error": "bad_exit_reason"}
 
+    from hermes_trader.agents import dsl_exit
     # include_hip3=True so we can resolve HIP-3 positions (xyz:MU, vntl:*, ...).
     # Without this every close call for a HIP-3 position would fall into the
     # `already_flat` branch even when the position is real.
-    state = fetch_account_state(user, include_hip3=True) or {}
+    state = fetch_account_state(user, include_hip3=True)
+    if not isinstance(state, dict) or not _account_read_shape_valid(state):
+        return {"ok": False, "coin": coin, "error": "account_state_failed"}
     failed_dexes = state.get("failed_dexes") or set()
     target_dex = coin.split(":", 1)[0] if ":" in coin else ""
     main_failed = state.get("main_fetch_failed")
@@ -8072,8 +8230,15 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         # A failed target read is not evidence that the position is flat;
         # keep the tracker and let reconciliation retry instead of deregistering.
         return {"ok": False, "coin": coin, "error": "account_state_failed"}
+    asset_positions = state.get("asset_positions")
+    if asset_positions is None or not isinstance(asset_positions, (list, tuple)):
+        return {"ok": False, "coin": coin, "error": "account_state_failed"}
+    # Validate every nested row, not just the target row.  A missing coin,
+    # missing szi, or malformed sibling is not proof that this coin is flat.
+    if dsl_exit._validated_exchange_position_rows(asset_positions, 1) is None:
+        return {"ok": False, "coin": coin, "error": "account_state_failed"}
     pos = next(
-        (p for p in state.get("asset_positions", [])
+        (p for p in asset_positions
          if p.get("position", {}).get("coin") == coin),
         None,
     )
@@ -8088,10 +8253,16 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         deregister_position(coin, "short")
         return {"ok": True, "coin": coin, "noop": "already_flat"}
 
-    try:
-        szi = float(pos["position"].get("szi", "0") or 0)
-        entry_px = float(pos["position"].get("entryPx") or 0)
-    except (TypeError, ValueError):
+    position = pos["position"]
+    # The whole-response validator has already required these fields.  Parse
+    # them strictly again here rather than turning a present null/empty value
+    # into zero through the legacy fallback helper.
+    szi = dsl_exit._position_finite_float(position.get("szi"))
+    raw_entry = position.get("entryPx", position.get("entry_px"))
+    entry_px = (dsl_exit._position_finite_float_or_zero(raw_entry) if szi == 0
+                else dsl_exit._position_finite_float(raw_entry))
+    if (szi is None or entry_px is None
+            or (szi != 0 and entry_px <= 0)):
         return {"ok": False, "coin": coin, "error": "bad_szi"}
     if szi == 0:
         # Same shape as `not pos` above: flat read + live tracker = an
@@ -8104,30 +8275,88 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
 
     is_long = szi > 0
     side = "long" if is_long else "short"
-    mid_price = get_hl_price(coin)
-    if mid_price <= 0:
+    exchange_leverage = dsl_exit._position_leverage(position.get("leverage", {}), 1)
+    if exchange_leverage is None:
+        return {"ok": False, "coin": coin, "error": "bad_exchange_leverage"}
+    mid_price = dsl_exit._position_finite_float(get_hl_price(coin))
+    if mid_price is None or mid_price <= 0:
         return {"ok": False, "coin": coin, "error": f"invalid_price_for_{coin}"}
 
     # Look up tracker leverage before close so the realized PnL can be computed
     # at the right multiplier even after deregister.
-    from hermes_trader.agents import dsl_exit
     tracker = dsl_exit._active_positions.get(f"{coin}_{side}")
-    leverage = tracker.leverage if tracker else 1
+    if tracker is not None:
+        raw_tracker_lev = getattr(tracker, "leverage", 1)
+        if isinstance(raw_tracker_lev, bool):
+            return {"ok": False, "coin": coin, "error": "bad_tracker_leverage"}
+        if raw_tracker_lev is None or raw_tracker_lev == "" or raw_tracker_lev == 0:
+            leverage = 1
+        else:
+            leverage = dsl_exit._position_leverage(raw_tracker_lev, 1)
+            if leverage is None:
+                return {"ok": False, "coin": coin, "error": "bad_tracker_leverage"}
+    else:
+        leverage = exchange_leverage
+    _reconcile_close_tracker_basis(
+        tracker, szi, entry_px, position)
+    # Reconciliation may have adopted a valid exchange leverage; use that value
+    # for the order/PnL rather than a stale tracker snapshot.
+    if tracker is not None:
+        raw_tracker_lev = getattr(tracker, "leverage", 1)
+        if isinstance(raw_tracker_lev, bool):
+            return {"ok": False, "coin": coin, "error": "bad_tracker_leverage"}
+        if raw_tracker_lev is None or raw_tracker_lev == "" or raw_tracker_lev == 0:
+            leverage = 1
+        else:
+            leverage = dsl_exit._position_leverage(raw_tracker_lev, leverage)
+            if leverage is None:
+                return {"ok": False, "coin": coin, "error": "bad_tracker_leverage"}
 
     # A fast exit can close the remainder before the next rehydrate observes
     # the entry TP half. Settle that half BEFORE the remainder order/fill.
-    _settle_preclose_scale_out(coin, side, szi, tracker, mid_price, user)
+    # None means evidence was malformed or the durable settlement failed;
+    # sending the remainder order now would make attribution ambiguous.
+    preclose_result = _settle_preclose_scale_out(coin, side, szi, tracker, mid_price, user)
+    if preclose_result is None:
+        return {"ok": False, "coin": coin, "side": side,
+                "error": "scale_out_settlement_failed"}
 
     # reduce_only: a close must only FLATTEN. Without it, the $10-min size floor in
     # place_hl_order overshoots a sub-$10 position and flips it to the opposite side
     # (the BIRD short<->long churn loop). reduce_only makes HL ignore the excess.
     res = place_hl_order(is_buy=not is_long, size=abs(szi), mid_price=mid_price, coin=coin,
                          reduce_only=True)
+    if not isinstance(res, dict):
+        return {"ok": False, "coin": coin, "error": "bad_order_response"}
     out: Dict[str, Any] = {**res, "coin": coin, "side": side,
                             "entry_px": entry_px, "leverage": leverage}
-
-    if res.get("ok"):
-        fill_px = res.get("avg_px")
+    if not isinstance(res.get("ok"), bool):
+        out["ok"] = False
+        out["error"] = "bad_order_response"
+        return out
+    # An error field is evidence, not a truthy/falsey detail.  Empty strings,
+    # false, zero, and contradictory ok/error combinations are all malformed.
+    if "error" in res and res.get("error") is not None:
+        out["ok"] = False
+        out["error"] = res.get("error") or "contradictory or malformed order response"
+        return out
+    if res["ok"]:
+        raw_fill_px = res.get("avg_px")
+        if raw_fill_px is None or raw_fill_px == "":
+            fill_px = None
+        else:
+            fill_px = dsl_exit._position_finite_float(raw_fill_px)
+            if fill_px is None or fill_px <= 0:
+                out["ok"] = False
+                out["error"] = "bad_fill_price"
+                return out
+            raw_order_id = res.get("order_id")
+            if (not isinstance(raw_order_id, str) or not raw_order_id
+                    or raw_order_id.strip() != raw_order_id
+                    or not raw_order_id.isascii()):
+                out["ok"] = False
+                out["error"] = "bad_order_id"
+                return out
         # A close with NO fill evidence (ok:True but no avgPx — the reduce-only
         # order matched nothing because the position was already gone) must be
         # verified against the exchange before it is treated as a close. Without
@@ -8136,8 +8365,11 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         # downstream that books a realized row on that result would record a
         # close the exchange never saw (2026-08-23: the ARB-short rows with no
         # OPEN and no matching fill).
-        if not (fill_px and entry_px > 0):
-            post = fetch_account_state(user, include_hip3=True) or {}
+        if fill_px is None:
+            post = fetch_account_state(user, include_hip3=True)
+            if not isinstance(post, dict) or not _account_read_shape_valid(post):
+                out["noop"] = "no_fill_postread_failed"
+                return out
             # An incomplete post-read cannot prove flatness. In particular,
             # strict dex validation can omit a still-open position; keep the
             # tracker and bracket instead of deregistering/cancelling.
@@ -8149,12 +8381,11 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             # asset_positions). Require positive equity to trust the read:
             # on a read failure the tracker + SL/TP bracket MUST stay —
             # rehydrate_from_exchange reconciles next cycle.
-            post_equity = 0.0
-            try:
-                post_equity = float(post.get("equity") or 0)
-            except (TypeError, ValueError):
-                post_equity = 0.0
-            if post_equity <= 0:
+            post_equity = dsl_exit._position_finite_float(post.get("equity"))
+            post_positions = post.get("asset_positions")
+            if (post_equity is None or post_equity <= 0
+                    or post_positions is None or not isinstance(post_positions, (list, tuple))
+                    or dsl_exit._validated_exchange_position_rows(post_positions, 1) is None):
                 logger.error(f"[executor] {coin} close: no fill evidence AND "
                              f"post-close account read failed/empty — cannot "
                              f"confirm flat; tracker + bracket KEPT (reconciles "
@@ -8162,16 +8393,17 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                 out["noop"] = "no_fill_postread_failed"
                 return out
             post_pos = next(
-                (p for p in post.get("asset_positions", [])
+                (p for p in post_positions
                  if p.get("position", {}).get("coin") == coin),
                 None,
             )
             post_szi = 0.0
             if post_pos:
-                try:
-                    post_szi = float(post_pos["position"].get("szi", "0") or 0)
-                except (TypeError, ValueError):
-                    post_szi = 0.0
+                post_szi = dsl_exit._position_finite_float(
+                    post_pos["position"].get("szi"))
+                if post_szi is None:
+                    out["noop"] = "no_fill_postread_failed"
+                    return out
             if post_szi != 0:
                 # Still open — the order simply didn't match. Keep the tracker
                 # and its SL/TP; monitor_exits re-evaluates next tick.
@@ -8193,21 +8425,62 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             return out
 
         # Partial-fill check: an IOC can match less than the requested size if
-        # the book thins between the L2 read and the fill. total_sz absent (0)
-        # = size unknown → treat as a full close (legacy behavior).
-        try:
-            _filled_sz = float(res.get("total_sz") or 0)
-        except (TypeError, ValueError):
-            _filled_sz = 0.0
+        # the book thins between the L2 read and the fill. Missing/empty
+        # total_sz means size unknown and retains the legacy full-close path;
+        # present malformed, boolean, non-finite, zero, or oversized evidence
+        # is not safe to interpret as a full close.
         _requested_sz = abs(szi)
-        _partial = 0 < _filled_sz < _requested_sz
+        raw_filled_sz = res.get("total_sz")
+        if raw_filled_sz is None or raw_filled_sz == "":
+            _filled_sz = _requested_sz
+        else:
+            _filled_sz = dsl_exit._position_finite_float(raw_filled_sz)
+            _size_tol = max(1e-12, _requested_sz * 1e-9)
+            if (_filled_sz is None or _filled_sz <= 0
+                    or _filled_sz > _requested_sz + _size_tol):
+                out["ok"] = False
+                out["error"] = "bad_filled_size"
+                return out
+        _size_tol = max(1e-12, _requested_sz * 1e-9)
+        _near_full = abs(_filled_sz - _requested_sz) <= _size_tol
+        _partial = _filled_sz < _requested_sz - _size_tol
+        remaining_sz = abs(szi) - _filled_sz if _partial else 0.0
         _closed_sz = _filled_sz if _partial else _requested_sz
+        if _near_full and _filled_sz != _requested_sz:
+            # Float-rounding-sized differences are not a reason to invent a
+            # residual or to book a full close blind.  Confirm the post-close
+            # account is actually flat before treating the fill as full-size.
+            try:
+                post = fetch_account_state(user, include_hip3=True)
+            except Exception:
+                post = None
+            if not isinstance(post, dict) or not _account_read_shape_valid(post):
+                out["ok"] = False
+                out["error"] = "account_state_failed"
+                return out
+            post_positions = post.get("asset_positions")
+            post_equity = dsl_exit._position_finite_float(post.get("equity"))
+            if (post.get("aggregate_invalid") or post.get("fetch_failed")
+                    or post.get("main_fetch_failed") or post.get("failed_dexes")
+                    or post_equity is None or post_equity <= 0
+                    or not isinstance(post_positions, (list, tuple))
+                    or dsl_exit._validated_exchange_position_rows(post_positions, 1) is None):
+                out["ok"] = False
+                out["error"] = "account_state_failed"
+                return out
+            post_target = next((p for p in post_positions
+                                if p["position"].get("coin") == coin), None)
+            if post_target is not None:
+                post_szi = dsl_exit._position_finite_float(post_target["position"].get("szi"))
+                if post_szi is None or abs(post_szi) > _size_tol:
+                    out["ok"] = False
+                    out["error"] = "bad_filled_size"
+                    return out
         if not _partial:
-            # Full close — drop the tracker and clear the stranded reduce-only
-            # SL/TP bracket so stale orders don't reject a future reduce-only
-            # order on this coin.
-            deregister_position(coin, side)
-            cancel_open_orders_for_coin(coin)
+            # Do not drop the tracker or cancel brackets before the durable
+            # ledger append.  A failed append must leave the old tracker as
+            # retry evidence; the order may already have flattened the
+            # exchange, but the local registry must not erase that evidence.
             # BOOKING dedupe (B.36): a second booked full close of the SAME
             # position (coin/side/entry_px) within the window books nothing.
             # The order above still went to the exchange (flatten safety),
@@ -8222,9 +8495,14 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                     f"{_now_mono - _prev_ts:.0f}s after a booked close of the "
                     f"same position (entry {entry_px}) — order sent, NOT "
                     f"re-booking (B.36 dedupe)")
+                # The prior close was already durably booked; it is safe to
+                # clean up the now-stale registry/brackets on this duplicate.
+                deregister_position(coin, side)
+                cancel_open_orders_for_coin(coin)
                 out["noop"] = "duplicate_close_recent"
                 return out
-            _recently_closed_full[_dedupe_key] = _now_mono
+            # The stamp is written only after a verified durable append below;
+            # a failed first attempt must not suppress its retry.
             # prune stale stamps
             for _k in [k for k, ts in _recently_closed_full.items()
                        if _now_mono - ts >= _RECENTLY_CLOSED_WINDOW_S]:
@@ -8255,7 +8533,11 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                 # Pull the entry-context snapshot (entry time + signals at entry +
                 # enforcement) so this outcome row is self-contained for the forward
                 # signal backtest. Empty {} for positions opened before this shipped.
-                _ec = memory.pop_entry_context(coin, side)
+                # Read the entry context without consuming it until the
+                # durable ledger append succeeds.  A failed append must leave
+                # both the tracker and entry context available for retry.
+                _entry_ctx = getattr(memory, "_entry_ctx", {})
+                _ec = (_entry_ctx.get(f"{coin}_{side}", {}) or {}) if isinstance(_entry_ctx, dict) else {}
                 _entry_time = _ec.get("entry_time")
                 _hold_min = (round((_closed_at - _entry_time) / 60000.0, 1)
                              if _entry_time else None)
@@ -8271,7 +8553,7 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                 _net_pnl_usd = _gross_pnl_usd - _fee_usd
                 if _funding_cost_usd is not None:
                     _net_pnl_usd -= _funding_cost_usd
-                memory.record_close({
+                _outcome_record = {
                     "coin": coin, "side": side,
                     "entry_px": entry_px, "exit_px": fill_px,
                     "size_coin": _closed_sz, "notional_usd": round(_notional_entry, 4),
@@ -8312,10 +8594,12 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                     # funding carry: rate_hr × hold_hrs × notional × side (long pays
                     # when rate>0). Estimate (entry-rate held constant over the hold).
                     "funding_cost_usd": _funding_cost_usd,
-                })
-                # Append-only ledger (separate from operational memory)
+                }
+                # Append-only ledger is the durable gate for every downstream
+                # mutation.  record_close verifies/reads back the row and
+                # deduplicates confirmed order/fill identities across processes.
                 try:
-                    record_close(
+                    ledger_booked = record_close(
                         coin=coin,
                         side=side,
                         entry_px=entry_px,
@@ -8331,11 +8615,43 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                         exit_reason=exit_reason or None,
                         exit_type=_exit_type(exit_reason),
                         perception_id=_ec.get("perception_id"),
+                        size_coin=_closed_sz,
+                        order_id=res.get("order_id"),
+                        fill_ts_ms=_closed_at,
+                        exit_ts_ms=_closed_at,
                     )
+                    if ledger_booked is not True:
+                        out["ok"] = False
+                        out["error"] = "ledger_booking_failed"
+                        return out
                 except Exception as _lc_e:
-                    logger.debug(f"[executor] ledger record_close failed (non-fatal): {_lc_e}")
+                    logger.warning(f"[executor] ledger record_close failed: {_lc_e}")
+                    out["ok"] = False
+                    out["error"] = "ledger_booking_failed"
+                    return out
+                # The durable row exists now; outcome-store and cooldown updates
+                # are best-effort and can never precede that gate.
+                try:
+                    memory.pop_entry_context(coin, side)
+                    memory.record_close(_outcome_record)
+                except Exception as _rc_e:
+                    logger.warning(f"[outcome-store] record_close failed for {coin} (non-fatal): {_rc_e}")
             except Exception as _rc_e:
-                logger.warning(f"[outcome-store] record_close failed for {coin} (non-fatal): {_rc_e}")
+                logger.warning(f"[executor] close booking failed for {coin}: {_rc_e}")
+                out["ok"] = False
+                out["error"] = "close_bookkeeping_failed"
+                return out
+            # Consume/adopt local state only after durable booking.
+            if not _partial:
+                if not _partial:
+                    _recently_closed_full[_dedupe_key] = time.monotonic()
+                deregister_position(coin, side)
+                cancel_open_orders_for_coin(coin)
+            elif tracker is not None and math.isfinite(remaining_sz) and remaining_sz >= 0:
+                with dsl_exit._registry_lock:
+                    if dsl_exit._active_positions.get(f"{coin}_{side}") is tracker:
+                        tracker.size = remaining_sz
+                        dsl_exit._save_state()
             # Loss cooldown: a losing close arms an extended re-entry block on
             # this coin (config `loss_cooldown_min`, 0 = off). Anti-revenge rule:
             # TON was churned 3x in one day because the standard cooldown expired

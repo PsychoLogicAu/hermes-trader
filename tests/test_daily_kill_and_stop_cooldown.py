@@ -159,7 +159,7 @@ def _dedupe_close_env(monkeypatch, coin="MON", entry_px="0.033503", szi="1000"):
     monkeypatch.setattr(executor.memory, "pop_entry_context",
                         lambda coin, side: {})
     rows = []
-    monkeypatch.setattr(executor, "record_close", lambda **kw: rows.append(kw))
+    monkeypatch.setattr(executor, "record_close", lambda **kw: rows.append(kw) or True)
     monkeypatch.setattr(executor.memory, "record_close", lambda c: None)
     return executor, rows
 
@@ -244,7 +244,7 @@ def test_partial_fill_slice_does_not_set_or_consume_dedupe(monkeypatch):
     monkeypatch.setattr(executor.memory, "record_close", lambda c: None)
     monkeypatch.setattr(executor.memory, "pop_entry_context", lambda coin, side: {})
     ledger_rows = []
-    monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw))
+    monkeypatch.setattr(executor, "record_close", lambda **kw: ledger_rows.append(kw) or True)
     monkeypatch.setattr(executor, "cancel_open_orders_for_coin", lambda c: 0)
     try:
         r1 = executor.close_position_market("ARB")

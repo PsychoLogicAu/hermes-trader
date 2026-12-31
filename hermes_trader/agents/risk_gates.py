@@ -42,6 +42,7 @@ _STRICT_NESTED_CONFIDENCE_KEYS = frozenset({
     "bypass_low_volume_min_conf", "bypassLowVolumeMinConf",
     "conf_bar", "confBar", "escape_min_conf", "escapeMinConf",
     "neutral_low_conf_max", "neutralLowConfMax",
+    "neutral_crowded_with_min_conf", "neutralCrowdedWithMinConf",
 })
 _STRICT_CONFIDENCE_ALIASES = {
     "minConf": "min_conf",
@@ -51,6 +52,13 @@ _STRICT_CONFIDENCE_ALIASES = {
     "confBar": "conf_bar",
     "escapeMinConf": "escape_min_conf",
     "neutralLowConfMax": "neutral_low_conf_max",
+    "neutralCrowdedWithMinConf": "neutral_crowded_with_min_conf",
+}
+_STRICT_NESTED_BOOLEAN_KEYS = frozenset({
+    "neutral_crowded_with_shadow", "neutralCrowdedWithShadow",
+})
+_STRICT_NESTED_BOOLEAN_ALIASES = {
+    "neutralCrowdedWithShadow": "neutral_crowded_with_shadow",
 }
 
 
@@ -63,6 +71,15 @@ def _strict_nested_confidence_bar(raw: Any, key: str) -> float:
         raise SnapshotOnlyMarketError(
             f"nested snapshot confidence bar {key} is invalid")
     return value
+
+
+def _strict_nested_boolean(raw: Any, key: str) -> bool:
+    """Require a JSON boolean instead of legacy truthiness coercion."""
+    if not isinstance(raw, bool):
+        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+        raise SnapshotOnlyMarketError(
+            f"nested snapshot boolean {key} is invalid")
+    return raw
 
 
 def _normalize_strict_nested_confidence_config(value: Any) -> Any:
@@ -88,6 +105,18 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
                             f"nested snapshot confidence alias conflict: {key}")
                     continue
                 normalized[canonical] = parsed
+            elif key in _STRICT_NESTED_BOOLEAN_ALIASES:
+                parsed = _strict_nested_boolean(item, key)
+                canonical = _STRICT_NESTED_BOOLEAN_ALIASES[key]
+                if canonical in value:
+                    canonical_value = _strict_nested_boolean(
+                        value[canonical], canonical)
+                    if canonical_value != parsed:
+                        from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+                        raise SnapshotOnlyMarketError(
+                            f"nested snapshot boolean alias conflict: {key}")
+                    continue
+                normalized[canonical] = parsed
             elif key == "cohort_admissions":
                 if not isinstance(item, dict):
                     from hermes_trader.client.hl_client import SnapshotOnlyMarketError
@@ -100,6 +129,8 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
                 }
             elif key in _STRICT_NESTED_CONFIDENCE_KEYS:
                 normalized[key] = _strict_nested_confidence_bar(item, key)
+            elif key in _STRICT_NESTED_BOOLEAN_KEYS:
+                normalized[key] = _strict_nested_boolean(item, key)
             else:
                 normalized[key] = _normalize_strict_nested_confidence_config(item)
         return normalized
@@ -108,6 +139,43 @@ def _normalize_strict_nested_confidence_config(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(_normalize_strict_nested_confidence_config(item) for item in value)
     return value
+
+
+def _validate_raw_neutral_provenance(value: Any) -> None:
+    """Validate raw neutral aliases before legacy canonicalization erases them."""
+    if isinstance(value, dict):
+        raw = getattr(value, "_raw_neutral", None)
+        if raw:
+            _normalize_strict_nested_confidence_config(raw)
+        # A plain handoff may still contain the original aliases.  Validate
+        # those keys too; provenance metadata is an additional raw-source
+        # channel, not a substitute for validating the mapping itself.
+        direct = {
+            key: item for key, item in value.items()
+            if is_neutral_config_key(key)
+        }
+        if direct:
+            _normalize_strict_nested_confidence_config(direct)
+        for item in value.values():
+            _validate_raw_neutral_provenance(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_raw_neutral_provenance(item)
+
+
+def _require_raw_neutral_provenance(value: Any) -> None:
+    """Fail closed if a provenance-required snapshot was flattened to dict."""
+    if isinstance(value, dict):
+        if any(is_neutral_config_key(key) for key in value) and not getattr(
+                value, "_raw_neutral", None):
+            from hermes_trader.client.hl_client import SnapshotOnlyMarketError
+            raise SnapshotOnlyMarketError(
+                "nested snapshot raw neutral provenance is missing")
+        for item in value.values():
+            _require_raw_neutral_provenance(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _require_raw_neutral_provenance(item)
 
 
 
@@ -5693,6 +5761,13 @@ def eval_all_gates(
             raise ValueError("nested gate evaluation requires a config snapshot")
         if not isinstance(getattr(ctx, "decision_signal_snapshot", None), dict):
             raise ValueError("nested gate evaluation requires a decision signal snapshot")
+        if profile_snapshot.get("_raw_neutral_provenance_required"):
+            if config:
+                _validate_raw_neutral_provenance(config)
+            _require_raw_neutral_provenance(profile_snapshot)
+            if config:
+                _require_raw_neutral_provenance(config)
+        _validate_raw_neutral_provenance(profile_snapshot)
         effective_config = _normalize_strict_nested_confidence_config(
             profile_snapshot["config"])
         _preflight_snapshot_market(ctx, effective_config)

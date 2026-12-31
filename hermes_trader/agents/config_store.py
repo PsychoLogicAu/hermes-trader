@@ -9,7 +9,7 @@ import os
 import re
 import unicodedata
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict
+from typing import Any, Dict, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +162,231 @@ _LOSSLESS_CONFIG_KEYS = (
 _NEUTRAL_CONFLICT = "<conflicting neutral config aliases>"
 
 
+class _RawNeutralConfig(dict):
+    """A dict with non-enumerated raw neutral values for strict snapshots.
+
+    Ordinary consumers see the same mapping keys and legacy coercions.  The
+    attribute is metadata only; it is never serialized as a config field.
+    """
+
+    def __init__(self, value=(), raw_neutral=None):
+        super().__init__(value)
+        self._raw_neutral = raw_neutral
+
+
+def _raw_neutral_values(config: Any) -> Dict[str, Any]:
+    if not isinstance(config, dict):
+        return {}
+    return {
+        key: config[key] for key in _NEUTRAL_CONFIG_KEYS if key in config
+    }
+
+
+def _wrap_raw_neutral(value: Any) -> Any:
+    """Copy config containers while retaining raw neutral producer values."""
+    if isinstance(value, dict):
+        out = _RawNeutralConfig(
+            value, raw_neutral=_raw_neutral_values(value))
+        for key, item in value.items():
+            out[key] = _wrap_raw_neutral(item)
+        return out
+    if isinstance(value, list):
+        return [_wrap_raw_neutral(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_wrap_raw_neutral(item) for item in value)
+    return value
+
+
+def copy_config_preserving_raw_neutral(config: Any) -> Any:
+    """Shallow-copy a config dict without dropping raw-neutral metadata."""
+    if not isinstance(config, dict):
+        return config
+    raw = getattr(config, "_raw_neutral", None)
+    if raw is None:
+        return dict(config)
+    return _RawNeutralConfig(config, raw_neutral=raw)
+
+
+def inherit_raw_neutral_provenance(target: Any, source: Any) -> Any:
+    """Carry source raw-neutral metadata through a snapshot copy."""
+    raw = getattr(source, "_raw_neutral", None)
+    if raw is None or not isinstance(target, dict):
+        return target
+    return _RawNeutralConfig(target, raw_neutral=raw)
+
+
+_MISSING = object()
+
+
+def _copy_raw_neutral_value(value: Any, source: Any, allow_plain: bool) -> Any:
+    """Copy one winning value without retaining the loser's raw metadata."""
+    if not isinstance(value, dict) or not isinstance(source, dict):
+        return value
+    raw = getattr(source, "_raw_neutral", None)
+    if raw is None:
+        if not allow_plain:
+            return dict(value)
+        raw = _raw_neutral_values(source)
+    out = _RawNeutralConfig(value, raw_neutral=raw)
+    for key, item in value.items():
+        if key in source:
+            out[key] = _copy_raw_neutral_value(
+                item, source[key], allow_plain)
+    return out
+
+
+def _neutral_group_present(
+        mapping: Dict[str, Any], raw: Any, canonical: str) -> bool:
+    """Whether a mapping or its raw provenance names this neutral setting."""
+    if any(canonical_config_key(key) == canonical for key in mapping):
+        return True
+    return bool(raw) and any(
+        canonical_config_key(key) == canonical for key in raw)
+
+
+def _neutral_group_items(mapping: Dict[str, Any], canonical: str) -> Dict[str, Any]:
+    """Return one source's values for a canonical neutral setting.
+
+    A single winning spelling is retained.  Multiple spellings from one source
+    go through the existing conflict-aware canonicalizer; across sources the
+    caller selects the winning source first, so a loser cannot create a conflict.
+    """
+    items = {
+        key: mapping[key] for key in mapping
+        if canonical_config_key(key) == canonical
+    }
+    if len(items) > 1:
+        return canonicalize_neutral_keys(items)
+    return items
+
+
+def _neutral_group_raw(source: Any, canonical: str) -> Dict[str, Any]:
+    """Return raw values belonging only to the selected winning source."""
+    source_raw = getattr(source, "_raw_neutral", None)
+    if source_raw is None:
+        return _neutral_group_items(source, canonical)
+    return {
+        key: value for key, value in source_raw.items()
+        if canonical_config_key(key) == canonical
+    }
+
+
+def merge_raw_neutral_provenance(
+        target: Any, base: Any, overlay: Any, *,
+        nested_keys: Iterable[str] = ()) -> Any:
+    """Merge ordinary values and raw provenance with overlay precedence.
+
+    ``target`` is the already-merged ordinary mapping.  Exact keys in
+    ``overlay`` win; ``nested_keys`` names values merged as ``{**base, **bar}``.
+    Neutral snake/camel spellings are groups for precedence purposes: a winning
+    overlay removes every losing alias from both the mapping and raw metadata.
+    Multiple raw spellings within the winning source still go through the
+    existing conflict-aware canonicalizer, so malformed or conflicting raw
+    producer values remain fail-closed.
+    """
+    if not isinstance(target, dict):
+        return target
+    base = base if isinstance(base, dict) else {}
+    overlay = overlay if isinstance(overlay, dict) else {}
+    target_raw = getattr(target, "_raw_neutral", None)
+    base_raw = getattr(base, "_raw_neutral", None)
+    overlay_raw = getattr(overlay, "_raw_neutral", None)
+    has_raw = (target_raw is not None or base_raw is not None
+               or overlay_raw is not None)
+    nested_keys = frozenset(nested_keys)
+    if not has_raw:
+        return target
+
+    raw = dict(target_raw or {})
+    out = _RawNeutralConfig(target, raw_neutral=raw)
+    canonical_groups = set()
+    for source, source_raw in (
+            (target, target_raw), (base, base_raw), (overlay, overlay_raw)):
+        for key in list(source) + list(source_raw or {}):
+            canonical = canonical_config_key(key)
+            if canonical in _NEUTRAL_CONFIG_KEYS:
+                canonical_groups.add(canonical)
+
+    for canonical in canonical_groups:
+        if _neutral_group_present(overlay, overlay_raw, canonical):
+            winner = overlay
+        elif _neutral_group_present(base, base_raw, canonical):
+            winner = base
+        else:
+            winner = target
+        group_raw = _neutral_group_raw(winner, canonical)
+        # Raw aliases can survive an earlier canonicalization.  Reconstruct
+        # from them when there are several, preserving conflict detection.
+        if len(group_raw) > 1:
+            group_items = canonicalize_neutral_keys(group_raw)
+        else:
+            group_items = _neutral_group_items(winner, canonical)
+            if not group_items and group_raw:
+                group_items = canonicalize_neutral_keys(group_raw)
+        for key in list(out):
+            if canonical_config_key(key) == canonical:
+                out.pop(key)
+        for key in list(raw):
+            if canonical_config_key(key) == canonical:
+                raw.pop(key)
+        out.update(group_items)
+        raw.update(group_raw)
+
+    for key, item in target.items():
+        if canonical_config_key(key) in _NEUTRAL_CONFIG_KEYS:
+            continue
+        base_item = base.get(key, _MISSING)
+        overlay_item = overlay.get(key, _MISSING)
+        if (key in nested_keys and isinstance(base_item, dict)
+                and isinstance(overlay_item, dict)):
+            out[key] = merge_raw_neutral_provenance(
+                item, base_item, overlay_item)
+        elif overlay_item is not _MISSING:
+            out[key] = _copy_raw_neutral_value(
+                item, overlay_item, has_raw)
+        elif base_item is not _MISSING:
+            out[key] = _copy_raw_neutral_value(
+                item, base_item, has_raw)
+    out._raw_neutral = raw
+    return out
+
+
+def _drop_shadowed_neutral_gate_bars(
+        merged: Any, bars: Dict[str, Any]) -> Any:
+    """Remove duplicate nested aliases superseded by a direct profile bar.
+
+    A profile may put a neutral bar directly in ``gate_bars``; the legacy
+    overlay promotes that bar to the top level.  If the base also carries a
+    nested copy under another spelling, retaining it would both duplicate the
+    setting and reintroduce a malformed losing raw value.  The winning direct
+    bar supersedes that nested copy.  Nested gate blocks are handled by the
+    recursive provenance merge instead.
+    """
+    if not isinstance(merged, dict):
+        return merged
+    nested = merged.get("gate_bars")
+    if not isinstance(nested, dict):
+        return merged
+    nested = copy_config_preserving_raw_neutral(nested)
+    nested_raw = getattr(nested, "_raw_neutral", None)
+    raw = dict(nested_raw) if nested_raw is not None else None
+    for key in bars:
+        canonical = canonical_config_key(key)
+        if canonical not in _NEUTRAL_CONFIG_KEYS:
+            continue
+        for nested_key in list(nested):
+            if canonical_config_key(nested_key) == canonical:
+                nested.pop(nested_key)
+        if raw is not None:
+            for raw_key in list(raw):
+                if canonical_config_key(raw_key) == canonical:
+                    raw.pop(raw_key)
+    if isinstance(nested, _RawNeutralConfig) and raw is not None:
+        nested._raw_neutral = raw
+    merged["gate_bars"] = nested
+    return merged
+
+
 def canonical_config_key(key: Any) -> Any:
     """Map a supported neutral-crowd alias to its canonical snake key."""
     return _NEUTRAL_ALIASES.get(key, key) if isinstance(key, str) else key
@@ -264,7 +489,10 @@ def canonicalize_neutral_keys(config: Any) -> Any:
     """
     if not isinstance(config, dict):
         return config
+    raw_neutral = getattr(config, "_raw_neutral", None)
     out = dict(config)
+    if raw_neutral is not None:
+        out = _RawNeutralConfig(out, raw_neutral=raw_neutral)
     for alias, canonical in _NEUTRAL_ALIASES.items():
         if alias not in config:
             continue
@@ -388,7 +616,7 @@ def read_model_profile(name: str) -> Dict[str, Any]:
         with open(path, "r") as f:
             profile = json.load(f, parse_float=parse_json_float)
         if isinstance(profile, dict):
-            return profile
+            return _wrap_raw_neutral(profile)
         logger.warning(f"[config] model profile {path} is not an object — ignored")
     except FileNotFoundError:
         logger.warning(
@@ -439,9 +667,10 @@ def resolve_model_slot(slot: Any) -> Any:
     if not isinstance(slot, dict) or "model_profile" not in slot:
         return slot
     inline = {k: v for k, v in slot.items() if k != "model_profile"}
-    merged = dict(read_model_profile(slot.get("model_profile") or ""))
+    profile = read_model_profile(slot.get("model_profile") or "")
+    merged = copy_config_preserving_raw_neutral(profile)
     merged.update(inline)
-    return merged
+    return merge_raw_neutral_provenance(merged, profile, slot)
 
 
 def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, Any]:
@@ -483,12 +712,17 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
     )
     if not isinstance(bars, dict) or not bars:
         return config
-    out = canonicalize_neutral_keys(dict(config))
+    out = canonicalize_neutral_keys(copy_config_preserving_raw_neutral(config))
+    nested_keys = set()
 
     # Tape-age SHORT quality bar is a global entry filter (owner ruling
     # 2026-12-17/18): seat-profile gate_bars must not override/loosen it
     # (reviewer adversarial probe 2026-12-18). Ignore that key loudly.
     _PROTECTED_SEAT_GATE_BARS = frozenset({"tape_age_gate"})
+    overlay = copy_config_preserving_raw_neutral(bars)
+    for key in list(overlay):
+        if canonical_config_key(key) in _PROTECTED_SEAT_GATE_BARS:
+            overlay.pop(key, None)
     for key, bar in bars.items():
         key = canonical_config_key(key)
         if key in _PROTECTED_SEAT_GATE_BARS:
@@ -502,9 +736,12 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
         base = out.get(key)
         if isinstance(base, dict) and isinstance(bar, dict):
             out[key] = {**base, **bar}
+            nested_keys.add(key)
         else:
             out[key] = bar
-    return out
+    merged = merge_raw_neutral_provenance(
+        out, config, overlay, nested_keys=nested_keys)
+    return _drop_shadowed_neutral_gate_bars(merged, bars)
 
 
 def seat_gate_cfg(config: Dict[str, Any], key: str, model_name: str,
@@ -669,9 +906,8 @@ def read_agent_config() -> Dict[str, Any]:
     """Read the agent config from .agent-config.json."""
     try:
         with open(CONFIG_PATH, "r") as f:
-            return canonicalize_neutral_keys(
-                json.load(f, parse_float=parse_json_float)
-            )
+            raw = json.load(f, parse_float=parse_json_float)
+            return canonicalize_neutral_keys(_wrap_raw_neutral(raw))
     except (FileNotFoundError, json.JSONDecodeError):
         return dict(DEFAULT_CONFIG)
 

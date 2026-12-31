@@ -12,7 +12,10 @@ average and clamps peak_px to the new basis.
 
 from __future__ import annotations
 
+import json
 import time
+from decimal import Decimal, localcontext
+from fractions import Fraction
 
 import pytest
 
@@ -85,6 +88,81 @@ def test_partial_close_updates_size_not_entry():
     t = _track("SOL", "long", 50.0, 10.0, peak=60.0)
     dsl_exit.rehydrate_from_exchange([_pos("SOL", 5, 50.0)])
     assert t.size == 5.0 and t.entry_px == 50.0 and t.peak_px == 60.0
+
+
+def test_rehydrate_shrink_with_entry_drift_books_scale_out():
+    t = _track("UNI", "short", 6.9493, 11.2, lev=5)
+    records = dsl_exit.rehydrate_from_exchange(
+        [_pos("UNI", -5.6, 10.0, lev=3)])
+    assert len(records) == 1
+    record = records[0]
+    assert record["kind"] == "scale_out"
+    assert record["old_size"] == 11.2 and record["new_size"] == 5.6
+    assert record["size_delta"] == 5.6
+    assert record["entry_px"] == 10.0 and record["leverage"] == 3
+    assert t.entry_px == 10.0 and t.size == 5.6 and t.leverage == 3
+
+
+@pytest.mark.parametrize("old_size,new_size,expected", [
+    (1.0, 0.995, False),
+    (1.0, 0.994, True),
+    (0.003, 0.002985, False),
+    (0.006, 0.00597, False),
+    (0.003, 0.002984, True),
+])
+def test_position_shrink_boundary_is_decimal_exact(old_size, new_size, expected):
+    assert dsl_exit.is_position_shrink(old_size, new_size) is expected
+
+
+@pytest.mark.parametrize("old_text,boundary_text", [
+    ("1.0000000000000000000000000001",
+     "0.9950000000000000000000000000995"),
+    ("0.123456789012345678901234567890123456789",
+     "0.122839505067283950506728395050672839505055"),
+    ("999999999999999999999999999.9999999999999999999999999999",
+     "994999999999999999999999999.9999999999999999999999999999005"),
+])
+def test_position_shrink_ignores_decimal_context_precision(old_text, boundary_text):
+    old = Decimal(old_text)
+    boundary = Decimal(boundary_text)
+    with localcontext() as ctx:
+        ctx.prec = 200
+        below = boundary - Decimal("1e-100")
+    assert dsl_exit.is_position_shrink(old, boundary) is False
+    assert dsl_exit.is_position_shrink(old, below) is True
+
+
+@pytest.mark.parametrize("old_size,new_size,expected", [
+    (Fraction(1, 1), Fraction(199, 200), False),
+    (Fraction(1, 1), Fraction(
+        994999999999999999999999999999,
+        1000000000000000000000000000000), True),
+    (Fraction(1, 1), Fraction(
+        995000000000000000000000000001,
+        1000000000000000000000000000000), False),
+])
+def test_position_shrink_fraction_boundary_is_exact(old_size, new_size, expected):
+    with localcontext() as ctx:
+        ctx.prec = 2
+        assert dsl_exit.is_position_shrink(old_size, new_size) is expected
+
+
+def test_position_shrink_large_fraction_below_boundary_is_exact():
+    old = Fraction(10**5000, 3)
+    boundary = old * Fraction(199, 200)
+    below = boundary - Fraction(1, 10**5100)
+    with localcontext() as ctx:
+        ctx.prec = 2
+        assert dsl_exit.is_position_shrink(old, boundary) is False
+        assert dsl_exit.is_position_shrink(old, below) is True
+
+
+@pytest.mark.parametrize("old_text,new_text", [
+    ("1E+999999", "9.95E+999998"),
+    ("1E+1000000", "9.95E+999999"),
+])
+def test_position_shrink_extreme_exponents_stay_exact(old_text, new_text):
+    assert dsl_exit.is_position_shrink(Decimal(old_text), Decimal(new_text)) is False
 
 
 def test_legacy_unknown_size_adopted_without_entry_refresh():
@@ -199,3 +277,168 @@ def test_entry_wobble_within_tolerance_is_noop():
     dsl_exit.rehydrate_from_exchange([_pos("ETH", 10, 100.05, lev=5)])
     assert t.entry_px == 100.0 and t.size == 10.0
     assert t.peak_px == 101.5
+
+
+@pytest.mark.parametrize("field,value", [
+    ("szi", "nan"), ("szi", "inf"), ("szi", "junk"),
+    ("szi", "1e-9999"),
+    ("entryPx", "nan"), ("entryPx", "inf"), ("entryPx", "0"),
+    ("entryPx", "1e-9999"),
+    ("entryPx", "junk"),
+    ("leverage", {"value": "inf"}), ("leverage", {"value": "0"}),
+    ("leverage", {"value": "junk"}), ("leverage", {"value": "2.5"}),
+])
+def test_rehydrate_invalid_exchange_numbers_preserve_tracker(
+        monkeypatch, tmp_path, field, value):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0.06, 278.35, lev=5)
+    position["position"][field] = value
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert records == []
+    assert tracker.size == 0.12
+    assert tracker.entry_px == 278.35
+    assert tracker.leverage == 5
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+def test_rehydrate_zero_size_row_is_valid_flat_evidence(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0, 0)
+    position["position"].pop("leverage")
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "stale_close"
+    assert records[0]["coin"] == "TAO"
+    assert "TAO_long" not in dsl_exit._active_positions
+
+
+@pytest.mark.parametrize("rows", [
+    [None],
+    ["not-a-row"],
+    [{"position": "not-a-dict"}],
+    [{"position": {}}],
+    [{"position": {"coin": "TAO"}}],
+    [{"position": {"coin": "TAO", "szi": None, "entryPx": "1"}}],
+    [{"position": {"coin": "TAO", "szi": "0", "entryPx": None}}],
+])
+def test_rehydrate_malformed_position_containers_preserve_tracker(
+        monkeypatch, tmp_path, rows):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+
+    records = dsl_exit.rehydrate_from_exchange(rows, default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+    assert tracker.size == 0.12
+
+
+@pytest.mark.parametrize("positions", [None, {}, "", set()])
+def test_rehydrate_malformed_outer_response_preserves_tracker(
+        monkeypatch, tmp_path, positions):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+
+    records = dsl_exit.rehydrate_from_exchange(positions, default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+def test_rehydrate_malformed_flat_leverage_preserves_tracker(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0, 0)
+    position["position"]["leverage"] = {"value": True}
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+@pytest.mark.parametrize("field,value", [
+    ("size", True), ("entry_px", True), ("leverage", True),
+    ("entry_time", True), ("size", "nan"), ("entry_px", "inf"),
+])
+def test_rehydrate_invalid_tracker_numbers_preserve_tracker(
+        monkeypatch, tmp_path, field, value):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    setattr(tracker, field, value)
+
+    records = dsl_exit.rehydrate_from_exchange(
+        [_pos("TAO", 0.06, 278.35, lev=5)], default_leverage=5)
+
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"] is tracker
+
+
+def test_rehydrate_missing_leverage_uses_default_for_shrink(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = True
+    tracker = _track("TAO", "long", 278.35, 0.12, lev=5)
+    position = _pos("TAO", 0.06, 278.35)
+    position["position"].pop("leverage")
+
+    records = dsl_exit.rehydrate_from_exchange([position], default_leverage=5)
+
+    assert len(records) == 1
+    assert records[0]["kind"] == "scale_out"
+    assert records[0]["leverage"] == 5
+    assert tracker.size == 0.06
+
+
+@pytest.mark.parametrize("bad_szi", [True, "1e-4000"])
+def test_rehydrate_rejects_boolean_and_underflow_size(bad_szi):
+    tracker = _track("BTC", "long", 100.0, 10.0)
+    records = dsl_exit.rehydrate_from_exchange([{
+        "position": {"coin": "BTC", "szi": bad_szi, "entryPx": "100"}
+    }])
+    assert records == []
+    assert dsl_exit._active_positions["BTC_long"] is tracker
+    assert tracker.size == 10.0
+
+
+def test_rehydrate_malformed_row_preserves_whole_registry():
+    tracker = _track("BTC", "long", 100.0, 10.0)
+    records = dsl_exit.rehydrate_from_exchange([
+        _pos("BTC", 5, 100.0), None,
+    ])
+    assert records == []
+    assert dsl_exit._active_positions["BTC_long"] is tracker
+    assert tracker.size == 10.0
+
+
+def test_state_loader_skips_boolean_size(tmp_path):
+    tracker = _track("BTC", "long", 100.0, 10.0)
+    row = dsl_exit._tracker_to_dict(tracker)
+    row["size"] = True
+    with open(dsl_exit.DSL_STATE_FILE, "w") as handle:
+        json.dump({"positions": [row]}, handle)
+    dsl_exit._active_positions.clear()
+    dsl_exit._loaded_from_disk = False
+    dsl_exit.load_state(force=True)
+    assert dsl_exit._active_positions == {}

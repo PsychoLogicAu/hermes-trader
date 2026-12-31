@@ -224,3 +224,221 @@ def test_user_fills_fetch_uses_hl_client_seam(monkeypatch):
 
     assert fills == [{"coin": "TAO"}]
     assert calls == [("/info", {"type": "userFills", "user": "0xUSER"}, 15)]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("entry_px", "nan"), ("entry_px", "inf"), ("entry_px", 0),
+    ("size_delta", "nan"), ("size_delta", 0), ("size_delta", -0.06),
+    ("old_size", "nan"), ("new_size", "inf"),
+    ("leverage", "inf"), ("leverage", 0), ("leverage", "junk"),
+    ("leverage", True), ("size_delta", True), ("entry_time", "nan"),
+    ("entry_time", True),
+])
+def test_scale_out_rejects_invalid_record_numbers(ledger_file, field, value):
+    rec = _scale_rec()
+    rec[field] = value
+    settled = settle_scale_outs(
+        [rec], fetch_fills=lambda: [_fill()], mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("px", "nan"), ("px", "inf"), ("px", 0), ("px", -1), ("px", "junk"),
+    ("sz", "nan"), ("sz", "inf"), ("sz", 0), ("sz", -0.06), ("sz", "junk"),
+    ("closedPnl", "nan"), ("closedPnl", "junk"), ("closedPnl", True),
+    ("time", "nan"), ("time", None), ("time", 0), ("time", False),
+    ("time", 1.5),
+])
+def test_scale_out_rejects_invalid_fill_numbers(ledger_file, field, value):
+    fill = _fill()
+    fill[field] = value
+    settled = settle_scale_outs(
+        [_scale_rec()], fetch_fills=lambda: [fill], mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_repeated_call_is_deduped_by_ledger(ledger_file):
+    rec = _scale_rec()
+    fill = _fill()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [fill],
+                              mids={"TAO": 287.0})
+    second = settle_scale_outs([rec], fetch_fills=lambda: [fill],
+                               mids={"TAO": 287.0})
+    assert len(first) == 1
+    assert second == []
+    assert len(_read(ledger_file)) == 1
+
+
+def test_scale_out_rejects_non_dict_records(ledger_file):
+    settled = settle_scale_outs([None], fetch_fills=lambda: [],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+@pytest.mark.parametrize("fills", [
+    {"coin": "TAO"}, [None], "not-a-fill-list",
+])
+def test_scale_out_rejects_malformed_fill_response_without_estimate(
+        ledger_file, fills):
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: fills,
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_missing_fill_time_does_not_fall_back_to_mid(ledger_file):
+    fill = _fill()
+    fill.pop("time")
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [fill],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_malformed_ledger_fails_closed(ledger_file):
+    ledger_file.write_text("not-json\n")
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert ledger_file.read_text() == "not-json\n"
+
+
+def test_scale_out_estimate_dedupe_survives_mid_movement(ledger_file):
+    rec = _scale_rec()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [],
+                              mids={"TAO": 287.0})
+    second = settle_scale_outs([rec], fetch_fills=lambda: [],
+                               mids={"TAO": 288.0})
+    assert len(first) == 1
+    assert second == []
+    assert len(_read(ledger_file)) == 1
+
+
+def test_scale_out_append_failure_is_not_reported(
+        ledger_file, monkeypatch):
+    monkeypatch.setattr(ledger, "_append_event", lambda *args: False)
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [_fill()])
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_rejects_non_string_coin(ledger_file):
+    rec = _scale_rec(coin=123)
+    fill = _fill(coin="123")
+    settled = settle_scale_outs([rec], fetch_fills=lambda: [fill],
+                                mids={"123": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_scale_out_estimate_then_actual_is_one_event(ledger_file):
+    rec = _scale_rec()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [],
+                              mids={"TAO": 287.0})
+    second = settle_scale_outs([rec], fetch_fills=lambda: [_fill()],
+                               mids={"TAO": 288.0})
+    assert len(first) == 1
+    assert second == []
+    rows = _read(ledger_file)
+    assert len(rows) == 1
+    assert rows[0]["source"] == "tp_scale_out_est"
+
+
+def test_scale_out_actual_then_estimate_is_one_event(ledger_file):
+    rec = _scale_rec()
+    first = settle_scale_outs([rec], fetch_fills=lambda: [_fill()])
+    second = settle_scale_outs([rec], fetch_fills=lambda: [],
+                               mids={"TAO": 288.0})
+    assert len(first) == 1
+    assert second == []
+    rows = _read(ledger_file)
+    assert len(rows) == 1
+    assert rows[0]["source"] == "tp_scale_out"
+
+
+def test_scale_out_mismatched_relevant_fill_never_estimates(ledger_file):
+    settled = settle_scale_outs(
+        [_scale_rec()], fetch_fills=lambda: [_fill(sz="0.01")],
+        mids={"TAO": 287.0})
+    assert settled == []
+    assert _read(ledger_file) == []
+
+
+def test_incomplete_open_row_blocks_scale_out_append(ledger_file):
+    ledger_file.write_text('{"event":"OPEN"}\n')
+    settled = settle_scale_outs([_scale_rec()], fetch_fills=lambda: [_fill()],
+                                mids={"TAO": 287.0})
+    assert settled == []
+    assert ledger_file.read_text() == '{"event":"OPEN"}\n'
+
+
+def test_scale_out_empty_leverage_uses_legacy_default(ledger_file):
+    settled = settle_scale_outs(
+        [_scale_rec(leverage="")], fetch_fills=lambda: [_fill()],
+        mids={"TAO": 287.0})
+    assert len(settled) == 1
+    assert settled[0]["leverage"] == 1
+    assert len(_read(ledger_file)) == 1
+    assert _read(ledger_file)[0]["leverage"] == 1
+
+
+def test_failed_scale_out_append_replays_persisted_evidence(monkeypatch, tmp_path,
+                                                              ledger_file):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("TAO", "long", 278.35, leverage=5)
+    tracker.size = 0.12
+    dsl_exit._save_state()
+    position = [{"position": {"coin": "TAO", "szi": "0.06",
+                              "entryPx": "278.35", "leverage": {"value": 5}}}]
+    records = dsl_exit.rehydrate_from_exchange(position)
+    scales = [rec for rec in records if rec.get("kind") == "scale_out"]
+    assert len(scales) == 1
+    tracker = dsl_exit._active_positions["TAO_long"]
+    assert tracker.size == pytest.approx(0.06)
+    assert dsl_exit._pending_reconciliations
+
+    real_record_scale_out = ledger.record_scale_out
+    monkeypatch.setattr(ledger, "record_scale_out", lambda **kwargs: False)
+    assert settle_scale_outs(scales, fetch_fills=lambda: [_fill()]) == []
+    assert tracker.size == pytest.approx(0.12)
+    assert not _read(ledger_file)
+    assert dsl_exit._pending_reconciliations
+
+    monkeypatch.setattr(ledger, "record_scale_out", real_record_scale_out)
+    dsl_exit._loaded_from_disk = False
+    replayed = dsl_exit.rehydrate_from_exchange(position)
+    replayed_scales = [rec for rec in replayed if rec.get("kind") == "scale_out"]
+    assert len(replayed_scales) == 1
+    settled = settle_scale_outs(replayed_scales, fetch_fills=lambda: [_fill()])
+    assert len(settled) == 1
+    rows = _read(ledger_file)
+    assert len(rows) == 1 and rows[0]["event"] == "SCALE_OUT"
+    assert rows[0]["size_coin"] == pytest.approx(0.06)
+    assert dsl_exit._active_positions["TAO_long"].size == pytest.approx(0.06)
+    assert not dsl_exit._pending_reconciliations
+
+
+def test_scale_out_journal_write_failure_preserves_old_size(monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("TAO", "long", 278.35, leverage=5)
+    tracker.size = 0.12
+    dsl_exit._save_state()
+    monkeypatch.setattr(dsl_exit, "_save_state", lambda: False)
+
+    records = dsl_exit.rehydrate_from_exchange(
+        [{"position": {"coin": "TAO", "szi": "0.06",
+                       "entryPx": "278.35", "leverage": {"value": 5}}}])
+    assert records == []
+    assert dsl_exit._active_positions["TAO_long"].size == pytest.approx(0.12)
+    assert not dsl_exit._pending_reconciliations

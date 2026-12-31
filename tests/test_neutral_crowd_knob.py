@@ -10,7 +10,9 @@ import pytest
 
 from hermes_trader.agents import hyperfeed, market_regime
 from hermes_trader.agents import risk_gates as rg
+from hermes_trader.agents.config_store import JsonUnderflowFloat
 from hermes_trader.agents.risk_gates import GateContext, market_regime_gate
+from hermes_trader.client.hl_client import SnapshotOnlyMarketError
 
 
 def _ctx(confidence=0.54, trade_side="short", coin="ENA", composite_score=0.0):
@@ -1131,3 +1133,265 @@ def test_nonfinite_shadow_warns_and_defaults_to_shadow(monkeypatch, caplog):
     assert any("neutral_crowded_with_shadow" in record.getMessage()
                and "malformed" in record.getMessage()
                for record in caplog.records)
+
+
+@pytest.mark.parametrize("raw", [
+    None, "junk", float("nan"), float("inf"), True, -0.1,
+    "-1e-999", "-1e-324", "1e-999",
+    "1e-9999999999999999999", "-1e-9999999999999999999",
+    JsonUnderflowFloat("1e-999"),
+])
+def test_strict_snapshot_rejects_malformed_neutral_bar(raw):
+    with pytest.raises(SnapshotOnlyMarketError):
+        rg._normalize_strict_nested_confidence_config(
+            {"neutral_crowded_with_min_conf": raw})
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (0.72, 0.72), ("0.72", 0.72), (0.0, 0.0), ("0e-999", 0.0),
+])
+def test_strict_snapshot_normalizes_neutral_bar(raw, expected):
+    normalized = rg._normalize_strict_nested_confidence_config(
+        {"neutral_crowded_with_min_conf": raw})
+    assert normalized["neutral_crowded_with_min_conf"] == expected
+
+
+def test_strict_snapshot_canonicalizes_neutral_aliases():
+    normalized = rg._normalize_strict_nested_confidence_config({
+        "neutralCrowdedWithMinConf": "0.72",
+        "neutralCrowdedWithShadow": False,
+    })
+    assert normalized == {
+        "neutral_crowded_with_min_conf": 0.72,
+        "neutral_crowded_with_shadow": False,
+    }
+
+
+@pytest.mark.parametrize("config", [
+    {"neutral_crowded_with_min_conf": 0.5,
+     "neutralCrowdedWithMinConf": 0.72},
+    {"neutral_crowded_with_shadow": False,
+     "neutralCrowdedWithShadow": True},
+])
+def test_strict_snapshot_rejects_neutral_alias_conflicts(config):
+    with pytest.raises(SnapshotOnlyMarketError, match="alias conflict"):
+        rg._normalize_strict_nested_confidence_config(config)
+
+
+@pytest.mark.parametrize("raw", [
+    None, "not-a-bool", 0, 1, float("nan"), JsonUnderflowFloat("1e-999"),
+])
+def test_strict_snapshot_rejects_malformed_neutral_shadow(raw):
+    with pytest.raises(SnapshotOnlyMarketError):
+        rg._normalize_strict_nested_confidence_config({
+            "neutral_crowded_with_min_conf": 0.72,
+            "neutral_crowded_with_shadow": raw,
+        })
+
+
+def test_strict_snapshot_neutral_absence_stays_absent():
+    assert rg._normalize_strict_nested_confidence_config({}) == {}
+
+
+@pytest.mark.parametrize("config,key", [
+    ({"neutral_crowded_with_min_conf": None},
+     "neutral_crowded_with_min_conf"),
+    ({"neutral_crowded_with_min_conf": 0.72,
+      "neutral_crowded_with_shadow": "not-a-bool"},
+     "neutral_crowded_with_shadow"),
+])
+def test_strict_eval_rejects_neutral_config_before_gate(monkeypatch, config, key):
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": config,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached before strict neutral validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match=key):
+        rg.eval_all_gates(ctx, config={})
+
+
+@pytest.mark.parametrize("raw,key", [
+    ({"neutral_crowded_with_shadow": True,
+      "neutralCrowdedWithShadow": None}, "neutralCrowdedWithShadow"),
+    ({"neutral_crowded_with_shadow": False,
+      "neutralCrowdedWithShadow": 0}, "neutralCrowdedWithShadow"),
+    ({"neutral_crowded_with_min_conf": 0.72,
+      "neutralCrowdedWithMinConf": " 0.72 "}, "neutralCrowdedWithMinConf"),
+])
+def test_strict_eval_rejects_raw_neutral_aliases_before_canonicalization(
+        tmp_path, monkeypatch, raw, key):
+    from hermes_trader.agents import config_store
+
+    config_path = tmp_path / "agent.json"
+    config_path.write_text(json.dumps(raw))
+    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
+    loaded = config_store.read_agent_config()
+    # The public mapping retains the legacy canonicalization result; raw values
+    # are metadata, not extra keys or a change to ordinary consumers.
+    assert dict(loaded) == config_store.canonicalize_neutral_keys(raw)
+
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": loaded,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached before raw alias validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match=key):
+        rg.eval_all_gates(ctx, config={})
+
+
+@pytest.mark.parametrize("flatten_snapshot,flatten_local", [
+    (True, False),
+    (False, True),
+])
+def test_strict_eval_rejects_flattened_provenance_required_snapshot(
+        monkeypatch, flatten_snapshot, flatten_local):
+    from hermes_trader.agents import config_store
+
+    raw = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": False,
+    })
+    snapshot_config = dict(raw) if flatten_snapshot else raw
+    local_config = dict(raw) if flatten_local else {}
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": snapshot_config,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+        "_raw_neutral_provenance_required": True,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached without provenance validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match="provenance"):
+        rg.eval_all_gates(ctx, config=local_config)
+
+
+def test_strict_eval_rejects_divergent_local_raw_neutral(monkeypatch):
+    from hermes_trader.agents import config_store
+
+    snapshot_config = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": False,
+    })
+    local_config = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": True,
+        "neutralCrowdedWithShadow": None,
+    })
+    ctx = _ctx()
+    ctx.require_config_snapshot = True
+    ctx.decision_profile_snapshot = {
+        "config": snapshot_config,
+        "primary_profile": {}, "duelist_profile": {},
+        "confidence_floor": 0.8,
+        "_raw_neutral_provenance_required": True,
+    }
+    ctx.decision_signal_snapshot = {}
+
+    def preflight_reached(*args, **kwargs):
+        raise AssertionError("preflight reached before local raw validation")
+
+    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
+    with pytest.raises(SnapshotOnlyMarketError, match="neutralCrowdedWithShadow"):
+        rg.eval_all_gates(ctx, config=local_config)
+
+
+def test_raw_neutral_merge_uses_winning_inline_values(monkeypatch):
+    from hermes_trader.agents import config_store
+
+    profile = config_store._wrap_raw_neutral({
+        "gate_bars": {"neutralCrowdedWithShadow": None},
+    })
+    monkeypatch.setattr(config_store, "read_model_profile", lambda name: profile)
+    valid_inline = config_store._wrap_raw_neutral({
+        "model_profile": "seat",
+        "gate_bars": {"neutralCrowdedWithShadow": True},
+    })
+    resolved = config_store.resolve_model_slot(valid_inline)
+    rg._validate_raw_neutral_provenance(resolved)
+    rg._require_raw_neutral_provenance(resolved)
+    assert resolved["gate_bars"]["neutralCrowdedWithShadow"] is True
+    assert resolved["gate_bars"]._raw_neutral == {
+        "neutralCrowdedWithShadow": True,
+    }
+
+    removed_inline = config_store._wrap_raw_neutral({
+        "model_profile": "seat", "gate_bars": {},
+    })
+    resolved = config_store.resolve_model_slot(removed_inline)
+    rg._validate_raw_neutral_provenance(resolved)
+    rg._require_raw_neutral_provenance(resolved)
+    assert resolved["gate_bars"] == {}
+
+    for key in ("neutral_crowded_with_shadow", "neutralCrowdedWithShadow"):
+        top_profile = config_store._wrap_raw_neutral({key: None})
+        monkeypatch.setattr(
+            config_store, "read_model_profile", lambda name, p=top_profile: p)
+        top_inline = config_store._wrap_raw_neutral({
+            "model_profile": "seat", key: True,
+        })
+        resolved = config_store.resolve_model_slot(top_inline)
+        rg._validate_raw_neutral_provenance(resolved)
+        rg._require_raw_neutral_provenance(resolved)
+        assert resolved[key] is True
+        assert resolved._raw_neutral[key] is True
+
+
+def test_cross_alias_overlay_uses_only_winning_source(monkeypatch):
+    from hermes_trader.agents import config_store
+    from hermes_trader.agents import risk_gates
+
+    profile = config_store._wrap_raw_neutral({
+        "neutral_crowded_with_shadow": None,
+    })
+    monkeypatch.setattr(config_store, "read_model_profile", lambda name: profile)
+    inline = config_store._wrap_raw_neutral({
+        "model_profile": "seat",
+        "neutralCrowdedWithShadow": True,
+    })
+    resolved = config_store.resolve_model_slot(inline)
+
+    assert resolved["neutralCrowdedWithShadow"] is True
+    assert "neutral_crowded_with_shadow" not in resolved
+    assert resolved._raw_neutral == {"neutralCrowdedWithShadow": True}
+    risk_gates._validate_raw_neutral_provenance(resolved)
+    risk_gates._require_raw_neutral_provenance(resolved)
+
+
+def test_direct_profile_bar_removes_shadowed_nested_alias(monkeypatch):
+    from hermes_trader.agents import config_store
+    from hermes_trader.agents import risk_gates
+
+    profile = config_store._wrap_raw_neutral({
+        "gate_bars": {"neutralCrowdedWithShadow": True},
+    })
+    monkeypatch.setattr(
+        config_store, "read_model_profile_for_model", lambda name: profile)
+    config = config_store._wrap_raw_neutral({
+        "gate_bars": {"neutral_crowded_with_shadow": None},
+    })
+    merged = config_store.apply_seat_gate_bars(config, "seat")
+
+    assert merged["neutral_crowded_with_shadow"] is True
+    assert merged["gate_bars"] == {}
+    assert merged["gate_bars"]._raw_neutral == {}
+    risk_gates._validate_raw_neutral_provenance(merged)
+    risk_gates._require_raw_neutral_provenance(merged)

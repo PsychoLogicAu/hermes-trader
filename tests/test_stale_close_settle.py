@@ -224,8 +224,10 @@ def test_newest_first_fill_order_handled(ledger_file):
     last fill, not the first element of the response."""
     mem = FakeMemory()
     now = time.time()
-    fills = [_fill(px=0.03815, closed_pnl="-6.00", ts=now - 5),   # newest first
-             _fill(px=0.03811, closed_pnl="-5.92", ts=now - 40)]
+    # Split fills must sum to the dropped tracker's 9241.7 size; closedPnl
+    # remains authoritative for the aggregate PnL assertion below.
+    fills = [_fill(px=0.03815, sz="4000", closed_pnl="-6.00", ts=now - 5),  # newest first
+             _fill(px=0.03811, sz="5241.7", closed_pnl="-5.92", ts=now - 40)]
     settled = settle_stale_closes(
         [_stale_rec(entry_time=now - 900)],
         fetch_fills=lambda: fills, memory=mem,
@@ -316,3 +318,246 @@ def test_unrelated_stale_close_still_books(ledger_file, monkeypatch):
         assert mem.closes and mem.closes[0]["coin"] == "ZETA"
     finally:
         executor._recently_closed_full.clear()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("entry_px", "nan"), ("entry_px", "inf"), ("entry_px", 0),
+    ("size", "nan"), ("size", -1), ("size", True), ("size", "1e-9999"),
+    ("leverage", "inf"), ("leverage", 0), ("leverage", "junk"),
+    ("leverage", True), ("entry_time", "nan"), ("entry_time", True),
+])
+def test_stale_close_rejects_invalid_record_numbers(ledger_file, field, value):
+    rec = _stale_rec()
+    rec[field] = value
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [rec], fetch_fills=lambda: [_fill()], memory=mem,
+        read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("px", "nan"), ("px", "inf"), ("px", 0), ("px", -1), ("px", "junk"),
+    ("sz", "nan"), ("sz", "inf"), ("sz", 0), ("sz", -1), ("sz", "junk"),
+    ("closedPnl", "nan"), ("closedPnl", "junk"), ("closedPnl", True),
+    ("time", "nan"), ("time", None), ("time", 0), ("time", False),
+    ("time", 1.5),
+])
+def test_stale_close_rejects_invalid_fill_numbers(ledger_file, field, value):
+    fill = _fill()
+    fill[field] = value
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec()], fetch_fills=lambda: [fill], memory=mem,
+        read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+@pytest.mark.parametrize("records", [[None], ["not-a-record"]])
+def test_stale_close_rejects_non_dict_records(ledger_file, records):
+    mem = FakeMemory()
+    settled = settle_stale_closes(records, fetch_fills=lambda: [], memory=mem,
+                                  read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+@pytest.mark.parametrize("fills", [
+    {"coin": "ZETA"}, [None], "not-a-fill-list",
+])
+def test_stale_close_rejects_malformed_fill_response(ledger_file, fills):
+    mem = FakeMemory()
+    settled = settle_stale_closes([_stale_rec()], fetch_fills=lambda: fills,
+                                  memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+def test_stale_close_missing_fill_time_does_not_book(ledger_file):
+    fill = _fill()
+    fill.pop("time")
+    mem = FakeMemory()
+    settled = settle_stale_closes([_stale_rec()], fetch_fills=lambda: [fill],
+                                  memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+def test_stale_close_append_failure_does_not_mutate_outcome(
+        ledger_file, monkeypatch):
+    monkeypatch.setattr(ledger, "_append_event", lambda *args: False)
+    mem = FakeMemory()
+    now = time.time()
+    settled = settle_stale_closes(
+        [_stale_rec(entry_time=now - 1500)],
+        fetch_fills=lambda: [_fill(ts=now - 60)], memory=mem,
+        read_agent_config=lambda: {"loss_cooldown_min": 180},
+        now_ms=int(now * 1000))
+    assert settled == []
+    assert mem.closes == []
+    assert mem.cooldowns == {}
+    assert not ledger_file.exists() or _read(ledger_file) == []
+
+
+def test_stale_close_malformed_ledger_fails_closed(ledger_file):
+    ledger_file.write_text("not-json\n")
+    mem = FakeMemory()
+    now = time.time()
+    settled = settle_stale_closes(
+        [_stale_rec(entry_time=now - 1500)],
+        fetch_fills=lambda: [_fill(ts=now - 60)], memory=mem,
+        read_agent_config=lambda: {"loss_cooldown_min": 180},
+        now_ms=int(now * 1000))
+    assert settled == []
+    assert mem.closes == []
+    assert mem.cooldowns == {}
+    assert ledger_file.read_text() == "not-json\n"
+
+
+def test_stale_close_rejects_non_string_coin(ledger_file):
+    rec = _stale_rec(coin=123)
+    fill = _fill(coin="123")
+    mem = FakeMemory()
+    settled = settle_stale_closes([rec], fetch_fills=lambda: [fill],
+                                  memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert mem.closes == []
+
+
+def test_stale_close_partial_fill_size_does_not_book_full_close(ledger_file):
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec(size=100.0)], fetch_fills=lambda: [_fill(sz="1.0")],
+        memory=mem, read_agent_config=lambda: {})
+    assert settled == []
+    assert mem.closes == [] and mem.cooldowns == {}
+    assert not ledger_file.exists() or _read(ledger_file) == []
+
+
+def test_incomplete_open_row_blocks_stale_close_append(ledger_file):
+    ledger_file.write_text('{"event":"OPEN"}\n')
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec()], fetch_fills=lambda: [_fill()], memory=mem,
+        read_agent_config=lambda: {})
+    assert settled == []
+    assert mem.closes == [] and mem.cooldowns == {}
+    assert ledger_file.read_text() == '{"event":"OPEN"}\n'
+
+
+def test_stale_close_empty_leverage_uses_legacy_default(ledger_file):
+    mem = FakeMemory()
+    settled = settle_stale_closes(
+        [_stale_rec(leverage="")], fetch_fills=lambda: [_fill()],
+        memory=mem, read_agent_config=lambda: {})
+    assert len(settled) == 1
+    assert settled[0]["leverage"] == 1
+    assert len(_read(ledger_file)) == 1
+    assert _read(ledger_file)[0]["leverage"] == 1
+
+
+def test_failed_close_append_replays_persisted_evidence(monkeypatch, tmp_path,
+                                                         ledger_file):
+    from hermes_trader import stale_close_settle as settle_mod
+
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("ZETA", "long", 0.0394, leverage=3)
+    position = [{"position": {"coin": "ZETA", "szi": "9241.7",
+                              "entryPx": "0.0394", "leverage": {"value": 3}}}]
+    assert dsl_exit.rehydrate_from_exchange(position) == []
+    tracker = dsl_exit._active_positions["ZETA_long"]
+    assert tracker.size == pytest.approx(9241.7)
+    tracker.entry_time = time.time() - 1500
+    dsl_exit._save_state()
+
+    records = dsl_exit.rehydrate_from_exchange([])
+    assert len(records) == 1
+    assert "ZETA_long" not in dsl_exit._active_positions
+    assert dsl_exit._pending_reconciliations
+
+    real_book_close = settle_mod._book_close
+    attempts = {"count": 0}
+
+    def fail_first_append(*args, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return False
+        return real_book_close(*args, **kwargs)
+
+    monkeypatch.setattr(settle_mod, "_book_close", fail_first_append)
+    memory = FakeMemory()
+    fills = [_fill(ts=time.time() - 30)]
+    call_kwargs = {
+        "fetch_fills": lambda: fills,
+        "memory": memory,
+        "read_agent_config": lambda: {},
+    }
+    assert settle_mod.settle_stale_closes(records, **call_kwargs) == []
+    assert attempts["count"] == 1
+    assert not ledger_file.exists() or _read(ledger_file) == []
+    assert memory.closes == []
+    assert dsl_exit._pending_reconciliations
+
+    # A process restart reloads the journal rather than the deleted tracker.
+    dsl_exit._loaded_from_disk = False
+    replayed = dsl_exit.rehydrate_from_exchange([])
+    assert len(replayed) == 1
+    settled = settle_mod.settle_stale_closes(replayed, **call_kwargs)
+    assert len(settled) == 1
+    rows = _read(ledger_file)
+    assert len(rows) == 1 and rows[0]["event"] == "CLOSE"
+    assert rows[0]["size_coin"] == pytest.approx(9241.7)
+    assert rows[0]["fill_ts_ms"] > 0
+    assert not dsl_exit._pending_reconciliations
+    assert "ZETA_long" not in dsl_exit._active_positions
+
+
+def test_journal_write_failure_preserves_stale_tracker(monkeypatch, tmp_path):
+    monkeypatch.setattr(dsl_exit, "DSL_STATE_FILE", str(tmp_path / "dsl.json"))
+    with dsl_exit._registry_lock:
+        dsl_exit._active_positions.clear()
+        dsl_exit._pending_reconciliations.clear()
+    dsl_exit._loaded_from_disk = False
+    tracker = dsl_exit.register_position("ZETA", "long", 0.0394, leverage=3)
+    tracker.size = 9241.7
+    dsl_exit._save_state()
+    monkeypatch.setattr(dsl_exit, "_save_state", lambda: False)
+
+    assert dsl_exit.rehydrate_from_exchange([]) == []
+    assert dsl_exit._active_positions["ZETA_long"].size == pytest.approx(9241.7)
+    assert not dsl_exit._pending_reconciliations
+
+
+@pytest.mark.parametrize("lexeme", [
+    " 5.6", "\t7.3", "5.6 ", "\n5.6", "５.６", "1_000",
+])
+def test_shared_strict_numeric_rejects_whitespace_unicode_underscore(lexeme):
+    from hermes_trader import stale_close_settle
+    assert stale_close_settle._positive_float(lexeme) is None
+    assert dsl_exit._position_finite_float(lexeme) is None
+
+
+def test_shared_strict_numeric_keeps_valid_ascii_numeric_strings():
+    from hermes_trader import stale_close_settle
+    assert stale_close_settle._positive_float("5.6") == pytest.approx(5.6)
+    assert dsl_exit._position_finite_float("-5.6") == pytest.approx(-5.6)
+
+
+def test_fill_sizes_reconcile_keeps_strict_ascii_lexemes():
+    from hermes_trader import stale_close_settle
+    assert stale_close_settle._fill_sizes_reconcile([{"sz": "5.6"}], "5.6") is True
+    assert stale_close_settle._fill_sizes_reconcile(
+        [{"sz": "1e-4000"}], "1e-4000") is True
+    assert stale_close_settle._fill_sizes_reconcile([{"sz": " 5.6"}], "5.6") is False
