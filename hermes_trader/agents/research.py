@@ -29,6 +29,7 @@ from hermes_trader.agents.duel_store import (
     slot_get,
 )
 from hermes_trader.agents import prompt_log
+from hermes_trader.agents import systemone_challenger
 from hermes_trader.agents.decision_voice import (
     decision_voice_verdict,
     dv_gate_block,
@@ -2406,7 +2407,7 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
         # as user_message + the answers JSON as raw_response — the same
         # self-contained shape as the decision_voice rows, so llm_ab_replay
         # prep cohorts keep working unchanged.
-        prompt_log.record_call(_archive_record(
+        primary_archive = _archive_record(
             coin=coin, perception=perception, role="primary", model=engine_cfg["model"],
             system_prompt=None, user_message=request_json,
             raw_response=ai_text, parsed=parsed,
@@ -2418,7 +2419,20 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
             prior_block_injected=False,
             prior_block_computed=bool(prior_block),
             prior_block_text=(prior_block or None),
-        ))
+        )
+        if so is not None:
+            primary_archive["request_sha256"] = so["request_sha256"]
+            primary_archive["raw_parsed"] = so["raw_parsed"]
+            primary_archive["request_complete"] = True
+        prompt_log.record_call(primary_archive)
+        # The secondary decision model is observation-only.  Dispatch the exact
+        # primary request to its own endpoint in a bounded background queue;
+        # no challenger field is allowed into analysis/gates/execution.
+        if so is not None:
+            systemone_challenger.dispatch(
+                coin=coin, perception=perception, primary=so,
+                primary_archive=primary_archive,
+            )
     else:
         ai_t0 = time.monotonic()
         ai_text, primary_server_ms = _call_ai(system_prompt, user_message)

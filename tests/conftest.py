@@ -36,6 +36,8 @@ os.environ["HERMES_DUEL_FILE"] = os.path.join(_tmp, ".hermes-trader-duel.jsonl")
 # read at import time and research() calls the hook, so an unset var would
 # let a test write rows into the live ~/.hermes-trader-dv.jsonl.
 os.environ["HERMES_DV_FILE"] = os.path.join(_tmp, ".hermes-trader-dv.jsonl")
+# Log-only systemone challenger accrual is isolated the same way.
+os.environ["HERMES_CHALLENGER_FILE"] = os.path.join(_tmp, ".hermes-trader-challenger.jsonl")
 # 2026-11-15: the persistent candle store (candlestore.py, harvested by
 # hl_client.fetch_hl_candles) — isolation by ABSENCE: the mount env unset
 # guarantees no test can write into the live ./candlestore/ dir even if the
@@ -61,6 +63,8 @@ os.environ.pop("LLM_DUEL_MODEL", None)
 # would fire a real /v1/systemone call.
 os.environ.pop("LLM_DV_BASE_URL", None)
 os.environ.pop("LLM_DV_API_KEY", None)
+os.environ.pop("LLM_CHALLENGER_BASE_URL", None)
+os.environ.pop("LLM_CHALLENGER_API_KEY", None)
 
 
 @pytest.fixture(autouse=True)

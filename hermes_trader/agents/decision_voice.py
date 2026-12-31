@@ -76,6 +76,7 @@ pattern — an evaluation artifact, never truncated, corrupt line = one row).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -567,8 +568,12 @@ def systemone_primary_verdict(
     )
     if answers is None:
         return None
-    parsed = verdict_from_answers(answers, coin, perception)
-    parsed.pop("_answers", None)  # raw probs go to the archive, not the analysis
+    raw_parsed = verdict_from_answers(answers, coin, perception)
+    raw_parsed.pop("_answers", None)  # raw probs go to the archives, not analysis
+    # Primary-only calibration and trap veto happen AFTER the raw comparison
+    # snapshot.  The challenger must be compared with the model's actual typed
+    # answer, not with a downstream gate-mutated verdict.
+    parsed = dict(raw_parsed)
 
     # Conf calibration scalar (see primary_engine_config): unit rescale of
     # the ONE confidence scalar every downstream consumer reads (entry
@@ -647,13 +652,16 @@ def systemone_primary_verdict(
                 f"({tag}) — global bar {thr:.2f} overridden, entry proceeds "
                 f"(regime={_reg})"
             )
+    request_json = json.dumps({"state": state, "questions": questions})
     return {
+        "model": cfg["model"],
         "parsed": parsed,
+        "raw_parsed": raw_parsed,
         "answers": answers,
-        # Self-contained rendered request (same shape as the decision_voice
-        # prompt-log rows) — archived as user_message so llm_ab_replay prep
-        # cohorts keep working unchanged.
-        "request_json": json.dumps({"state": state, "questions": questions}),
+        "state": state,
+        "questions": questions,
+        "request_json": request_json,
+        "request_sha256": hashlib.sha256(request_json.encode()).hexdigest(),
         "wall_ms": wall_ms,
         "server_ms": server_ms,
     }
