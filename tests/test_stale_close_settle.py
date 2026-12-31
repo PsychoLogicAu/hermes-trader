@@ -538,3 +538,18 @@ def test_journal_write_failure_preserves_stale_tracker(monkeypatch, tmp_path):
     assert dsl_exit.rehydrate_from_exchange([]) == []
     assert dsl_exit._active_positions["ZETA_long"].size == pytest.approx(9241.7)
     assert not dsl_exit._pending_reconciliations
+
+
+@pytest.mark.parametrize("lexeme", [
+    " 5.6", "\t7.3", "5.6 ", "\n5.6", "５.６", "1_000",
+])
+def test_shared_strict_numeric_rejects_whitespace_unicode_underscore(lexeme):
+    from hermes_trader import stale_close_settle
+    assert stale_close_settle._positive_float(lexeme) is None
+    assert dsl_exit._position_finite_float(lexeme) is None
+
+
+def test_shared_strict_numeric_keeps_valid_ascii_numeric_strings():
+    from hermes_trader import stale_close_settle
+    assert stale_close_settle._positive_float("5.6") == pytest.approx(5.6)
+    assert dsl_exit._position_finite_float("-5.6") == pytest.approx(-5.6)

@@ -51,6 +51,8 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional
 
+from hermes_trader import ledger
+
 logger = logging.getLogger(__name__)
 
 # Same 2x-taker-fee estimate as executor.close_position_market and the startup
@@ -64,23 +66,8 @@ def _close_direction(side: str) -> str:
 
 
 def _finite_float(value: Any) -> Optional[float]:
-    """Return a finite float, rejecting booleans and malformed numerics."""
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(number):
-        return None
-    if number == 0.0:
-        # Do not turn a nonzero underflow into a valid zero/flat value.
-        try:
-            if Decimal(str(value)) != 0:
-                return None
-        except (InvalidOperation, TypeError, ValueError, OverflowError):
-            return None
-    return number
+    """Return a finite float via the shared strict ASCII/Decimal parser."""
+    return ledger._finite_number_float(value)
 
 
 def _positive_float(value: Any) -> Optional[float]:
@@ -155,13 +142,13 @@ def _fill_sizes_reconcile(fills: List[Dict[str, Any]], expected: Any) -> bool:
     for half the requested size.  Only float-rounding-scale differences are
     tolerated, relative to the expected size with a tiny absolute floor.
     """
-    expected_id = _numeric_identity(expected)
+    expected_id = ledger._ledger_number(expected)
     if expected_id is None or expected_id <= 0:
         return False
     total = Decimal(0)
     try:
         for fill in fills:
-            value = _numeric_identity(fill.get("sz"))
+            value = ledger._ledger_number(fill.get("sz"))
             if value is None or value <= 0:
                 return False
             total += value
@@ -194,6 +181,10 @@ def _validate_ledger_jsonl() -> None:
                 raise ValueError(f"malformed ledger row {line_no}") from e
             if not isinstance(row, dict):
                 raise ValueError(f"non-object ledger row {line_no}")
+            try:
+                ledger._validate_ledger_record(row)
+            except ValueError as exc:
+                raise ValueError(f"ledger row {line_no}: {exc}") from exc
             event = row.get("event")
             if not isinstance(event, str) or not event:
                 raise ValueError(f"ledger row {line_no} has no event")
@@ -907,16 +898,8 @@ def _scale_out_file_lock():
 
 
 def _numeric_identity(value: Any) -> Optional[Decimal]:
-    """Exact numeric identity for dedupe comparisons; reject malformed values."""
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, str) and (not value.isascii() or value.strip() != value):
-        return None
-    try:
-        number = Decimal(str(value))
-    except (InvalidOperation, TypeError, ValueError, OverflowError):
-        return None
-    return number if number.is_finite() else None
+    """Exact typed numeric identity for dedupe comparisons; reject strings/bools."""
+    return ledger._ledger_typed_number(value)
 
 
 def _scale_out_already_booked(computed: Dict[str, Any]) -> bool:

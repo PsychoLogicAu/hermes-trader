@@ -522,19 +522,28 @@ def _order_number_details(raw: Any) -> Optional[Tuple[float, Decimal]]:
 
 
 def _order_id(raw: Any) -> Optional[str]:
-    """Validate an opaque SDK order ID without coercing arbitrary objects."""
+    """Validate an opaque SDK order ID with strict ASCII lexical rules."""
     if raw is None or raw is _ORDER_MISSING or isinstance(raw, bool):
         return None
     if isinstance(raw, int):
+        if raw <= 0:
+            return None
         try:
             value = str(raw)
         except (TypeError, ValueError, OverflowError):
             return None
     elif isinstance(raw, str):
+        if not raw or not raw.isascii() or any(ch.isspace() for ch in raw):
+            return None
+        if _ORDER_NUMBER_RE.fullmatch(raw):
+            details = _order_number_details(raw)
+            if details is None or details[1] <= 0 \
+                    or details[1] != details[1].to_integral_value():
+                return None
         value = raw
     else:
         return None
-    if not value or not value.strip():
+    if not value:
         return None
     return value
 
@@ -579,7 +588,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
             if identity in seen:
                 continue
             seen.add(identity)
-            if "error" in node:
+            if "error" in node and node["error"] is not None:
                 error_values.append(node["error"])
             if "ok" in node and node["ok"] is not True:
                 problems.append("contradictory ok")
@@ -587,7 +596,8 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
                 if node["status"] not in ("ok", "filled", "resting"):
                     problems.append("contradictory status")
                 status_values.append(node["status"])
-            outcomes = [key for key in ("filled", "resting", "error") if key in node]
+            outcomes = [key for key in ("filled", "resting", "error")
+                        if key in node and (key != "error" or node[key] is not None)]
             if len(outcomes) > 1:
                 problems.append("contradictory outcomes")
             for key in ("oid", "order_id", "orderId"):
@@ -603,6 +613,8 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
                 details = _order_number_details(node[key])
                 if details is None:
                     problems.append("invalid order number")
+                elif details[1] <= 0:
+                    problems.append("invalid nonpositive order number")
                 else:
                     group = "avg" if key in ("avgPx", "avg_px") else "total"
                     numeric_values[group].append(details[1])
@@ -643,7 +655,8 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
     for st in statuses:
         if not isinstance(st, dict):
             return fail("malformed status item")
-        outcomes = [key for key in ("filled", "resting", "error") if key in st]
+        outcomes = [key for key in ("filled", "resting", "error")
+                    if key in st and (key != "error" or st[key] is not None)]
         if len(outcomes) != 1:
             return fail("status item must have one exclusive outcome")
         kind = outcomes[0]
@@ -671,7 +684,7 @@ def _parse_order_result(result: Any, accept_resting: bool = False) -> Dict[str, 
                 if raw_key not in payload:
                     continue
                 details = _order_number_details(payload[raw_key])
-                if details is None:
+                if details is None or details[1] <= 0:
                     return fail("invalid filled numeric field")
                 numbers[output_key] = details[0]
         records.append({"kind": kind, "id": order_id, "numbers": numbers})

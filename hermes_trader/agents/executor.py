@@ -7925,14 +7925,20 @@ def _account_read_shape_valid(state: Any) -> bool:
     if not isinstance(state, dict):
         return False
     for name in ("aggregate_invalid", "fetch_failed", "main_fetch_failed"):
-        if name in state and state[name] is not None and not isinstance(state[name], bool):
+        if name in state and not isinstance(state[name], bool):
             return False
-    failed = state.get("failed_dexes")
-    if failed is None:
-        return True
-    if not isinstance(failed, (set, list, tuple)):
+    if "asset_positions" not in state:
         return False
-    return all(isinstance(item, str) for item in failed)
+    positions = state["asset_positions"]
+    if positions is None or not isinstance(positions, (list, tuple)):
+        return False
+    failed = state.get("failed_dexes")
+    if failed is not None:
+        if isinstance(failed, bool) or not isinstance(failed, (set, list, tuple)):
+            return False
+        if not all(isinstance(item, str) for item in failed):
+            return False
+    return True
 
 
 def _settle_exchange_side_flat(coin: str, state: Dict[str, Any]) -> bool:
@@ -8224,8 +8230,8 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
         # A failed target read is not evidence that the position is flat;
         # keep the tracker and let reconciliation retry instead of deregistering.
         return {"ok": False, "coin": coin, "error": "account_state_failed"}
-    asset_positions = state.get("asset_positions", [])
-    if not isinstance(asset_positions, (list, tuple)):
+    asset_positions = state.get("asset_positions")
+    if asset_positions is None or not isinstance(asset_positions, (list, tuple)):
         return {"ok": False, "coin": coin, "error": "account_state_failed"}
     # Validate every nested row, not just the target row.  A missing coin,
     # missing szi, or malformed sibling is not proof that this coin is flat.
@@ -8376,9 +8382,9 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
             # on a read failure the tracker + SL/TP bracket MUST stay —
             # rehydrate_from_exchange reconciles next cycle.
             post_equity = dsl_exit._position_finite_float(post.get("equity"))
-            post_positions = post.get("asset_positions", [])
+            post_positions = post.get("asset_positions")
             if (post_equity is None or post_equity <= 0
-                    or not isinstance(post_positions, (list, tuple))
+                    or post_positions is None or not isinstance(post_positions, (list, tuple))
                     or dsl_exit._validated_exchange_position_rows(post_positions, 1) is None):
                 logger.error(f"[executor] {coin} close: no fill evidence AND "
                              f"post-close account read failed/empty — cannot "

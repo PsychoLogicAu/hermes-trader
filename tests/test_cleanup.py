@@ -220,6 +220,24 @@ def test_parse_order_result_extracts_avg_px_and_total_sz():
     ("contradictory_statuses", {"status": "ok", "response": {"data": {"statuses": [
         {"filled": {"oid": 1}}, {"error": "bad"}
     ]}}}),
+    ("negative_avg", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 1, "avgPx": "-7.3", "totalSz": "5.6"}}
+    ]}}}),
+    ("negative_total", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 1, "avgPx": "7.3", "totalSz": "-5.6"}}
+    ]}}}),
+    ("whitespace_id", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": " 123 ", "avgPx": "7.3", "totalSz": "5.6"}}
+    ]}}}),
+    ("nonascii_id", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": "１２３", "avgPx": "7.3", "totalSz": "5.6"}}
+    ]}}}),
+    ("negative_id", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": "-1", "avgPx": "7.3", "totalSz": "5.6"}}
+    ]}}}),
+    ("whitespace_fill_number", {"status": "ok", "response": {"data": {"statuses": [
+        {"filled": {"oid": 1, "avgPx": " 7.3", "totalSz": "5.6"}}
+    ]}}}),
 ])
 def test_parse_order_result_rejects_raw_malformed_shapes(name, raw):
     from hermes_trader.client.exchange import _parse_order_result
@@ -238,6 +256,19 @@ def test_parse_order_result_preserves_valid_controls():
     assert _parse_order_result(resting, accept_resting=True) == {
         "ok": True, "order_id": "7"}
     assert _parse_order_result(resting)["ok"] is False
+
+
+def test_parse_order_result_accepts_valid_response_with_null_envelope_error():
+    from hermes_trader.client.exchange import _parse_order_result
+    raw = {
+        "status": "ok", "error": None,
+        "response": {"data": {"statuses": [
+            {"filled": {"oid": "123", "avgPx": "7.3", "totalSz": "5.6"}}
+        ]}},
+    }
+    assert _parse_order_result(raw) == {
+        "ok": True, "order_id": "123", "avg_px": 7.3, "total_sz": 5.6
+    }
 
 
 # ── research verdict parsing (camelCase fallback kept intentionally) ─────

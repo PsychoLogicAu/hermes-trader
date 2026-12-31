@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -39,7 +40,7 @@ LEDGER_FILE = os.environ.get(
 )
 
 
-_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\Z")
+_JSON_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
 
 
 def _ledger_number(value: Any, *, positive: bool = False,
@@ -70,6 +71,42 @@ def _ledger_number(value: Any, *, positive: bool = False,
     return number
 
 
+def _finite_number_float(value: Any) -> Optional[float]:
+    """Parse an ASCII numeric lexeme, then reject overflow/underflow to float."""
+    number = _ledger_number(value)
+    if number is None:
+        return None
+    try:
+        result = float(number)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(result):
+        return None
+    if result == 0.0 and number != 0:
+        return None
+    return result
+
+
+def _ledger_typed_number(value: Any, *, positive: bool = False,
+                        integer: bool = False) -> Optional[Decimal]:
+    """Validate ledger identity numeric types (int/float, not strings or bools)."""
+    if value is None or isinstance(value, bool) or isinstance(value, str):
+        return None
+    if isinstance(value, int):
+        number = Decimal(value)
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        number = Decimal(str(value))
+    else:
+        return None
+    if not number.is_finite() or (positive and number <= 0):
+        return None
+    if integer and number != number.to_integral_value():
+        return None
+    return number
+
+
 def _validate_ledger_record(row: Any) -> None:
     """Validate the required identity/evidence fields for one ledger event."""
     if not isinstance(row, dict):
@@ -81,40 +118,45 @@ def _validate_ledger_record(row: Any) -> None:
         raise ValueError("ledger row has invalid coin")
     if row.get("side") not in {"long", "short"}:
         raise ValueError("ledger row has invalid side")
-    if _ledger_number(row.get("leverage"), positive=True, integer=True) is None:
+    if _ledger_typed_number(row.get("leverage"), positive=True, integer=True) is None:
         raise ValueError("ledger row has invalid leverage")
-    if _ledger_number(row.get("notional_usd"), positive=True) is None:
+    if _ledger_typed_number(row.get("notional_usd"), positive=True) is None:
         raise ValueError("ledger row has invalid notional_usd")
     if event in {"CLOSE", "SCALE_OUT"}:
-        if _ledger_number(row.get("entry_px"), positive=True) is None:
+        if _ledger_typed_number(row.get("entry_px"), positive=True) is None:
             raise ValueError("ledger row has invalid entry_px")
-        if _ledger_number(row.get("exit_px"), positive=True) is None:
+        if _ledger_typed_number(row.get("exit_px"), positive=True) is None:
             raise ValueError("ledger row has invalid exit_px")
         for field in ("realized_pnl_pct", "realized_pnl_usd", "spot_pct"):
-            if _ledger_number(row.get(field)) is None:
+            if _ledger_typed_number(row.get(field)) is None:
                 raise ValueError(f"ledger row has invalid {field}")
         for field in ("fee_usd", "funding_cost_usd", "hold_minutes"):
-            if field in row and row[field] is not None and _ledger_number(row[field]) is None:
+            if field in row and row[field] is not None and \
+                    _ledger_typed_number(row[field]) is None:
                 raise ValueError(f"ledger row has invalid {field}")
     else:
-        if _ledger_number(row.get("entry_px"), positive=True) is None:
+        if _ledger_typed_number(row.get("entry_px"), positive=True) is None:
             raise ValueError("ledger row has invalid entry_px")
     if event == "SCALE_OUT":
-        if _ledger_number(row.get("size_coin"), positive=True) is None:
+        if _ledger_typed_number(row.get("size_coin"), positive=True) is None:
             raise ValueError("ledger row has invalid size_coin")
-        if row.get("source") not in {"tp_scale_out", "tp_scale_out_est"}:
+        source = row.get("source")
+        if source not in {"tp_scale_out", "tp_scale_out_est"}:
             raise ValueError("ledger row has invalid scale-out source")
-        if row.get("fill_ts_ms") is not None:
-            if _ledger_number(row.get("fill_ts_ms"), positive=True, integer=True) is None:
+        if "fill_ts_ms" in row:
+            if _ledger_typed_number(row.get("fill_ts_ms"), positive=True,
+                                   integer=True) is None:
                 raise ValueError("ledger row has invalid fill_ts_ms")
+        if source == "tp_scale_out" and row.get("fill_ts_ms") is None:
+            raise ValueError("actual scale-out row requires fill_ts_ms")
     if event == "CLOSE":
         # These fields are optional for legacy rows, but when present they are
         # part of the durable retry identity and must not be malformed/null.
-        if "size_coin" in row and _ledger_number(
+        if "size_coin" in row and _ledger_typed_number(
                 row.get("size_coin"), positive=True) is None:
             raise ValueError("ledger row has invalid size_coin")
         for field in ("fill_ts_ms", "exit_ts_ms"):
-            if field in row and _ledger_number(
+            if field in row and _ledger_typed_number(
                     row.get(field), positive=True, integer=True) is None:
                 raise ValueError(f"ledger row has invalid {field}")
     for field in ("order_id",):
@@ -179,8 +221,8 @@ def _close_rows_agree(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
                 if old[field] is not None or new[field] is not None:
                     return False
                 continue
-            old_number = _ledger_number(old[field])
-            new_number = _ledger_number(new[field])
+            old_number = _ledger_typed_number(old[field])
+            new_number = _ledger_typed_number(new[field])
             if old_number is None or new_number is None or old_number != new_number:
                 return False
         elif old[field] != new[field]:
@@ -298,6 +340,17 @@ def record_scale_out(
     Consumers summing net P/L should add SCALE_OUT.realized_pnl_usd to the
     CLOSE sum.
     """
+    fill_ts_int: Optional[int] = None
+    if fill_ts_ms is not None:
+        typed = _ledger_typed_number(fill_ts_ms, positive=True, integer=True)
+        if typed is None:
+            logger.warning("[ledger] invalid scale-out fill timestamp")
+            return False
+        fill_ts_int = int(typed)
+    else:
+        if source == "tp_scale_out":
+            logger.warning("[ledger] actual scale-out requires fill_ts_ms")
+            return False
     rec = {
         "coin": coin,
         "side": side,
@@ -313,10 +366,14 @@ def record_scale_out(
         "hold_minutes": hold_minutes,
         "source": source,
     }
-    if fill_ts_ms:
-        rec["fill_ts_ms"] = fill_ts_ms
-        rec["fill_ts_iso"] = time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(fill_ts_ms / 1000))
+    if fill_ts_int is not None:
+        rec["fill_ts_ms"] = fill_ts_int
+        try:
+            rec["fill_ts_iso"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(fill_ts_int / 1000))
+        except (TypeError, ValueError, OverflowError, OSError):
+            logger.warning("[ledger] invalid scale-out fill timestamp range")
+            return False
     return _append_event("SCALE_OUT", rec)
 
 
@@ -364,6 +421,26 @@ def record_close(
     closed rows can be mapped to the paired A/B verdict directly (no
     .agent-memory.json bridge).
     """
+    size_value: Optional[float] = None
+    if size_coin is not None:
+        if _ledger_typed_number(size_coin, positive=True) is None:
+            logger.warning("[ledger] invalid close size identity")
+            return False
+        size_value = size_coin
+    fill_ts_int: Optional[int] = None
+    if fill_ts_ms is not None:
+        typed = _ledger_typed_number(fill_ts_ms, positive=True, integer=True)
+        if typed is None:
+            logger.warning("[ledger] invalid close fill timestamp")
+            return False
+        fill_ts_int = int(typed)
+    exit_ts_int: Optional[int] = None
+    if exit_ts_ms is not None:
+        typed = _ledger_typed_number(exit_ts_ms, positive=True, integer=True)
+        if typed is None:
+            logger.warning("[ledger] invalid close exit timestamp")
+            return False
+        exit_ts_int = int(typed)
     rec = {
         "coin": coin,
         "side": side,
@@ -381,16 +458,20 @@ def record_close(
         "exit_type": exit_type,
         "perception_id": perception_id,
     }
-    if size_coin is not None:
-        rec["size_coin"] = size_coin
+    if size_value is not None:
+        rec["size_coin"] = size_value
     if order_id is not None:
         rec["order_id"] = order_id
-    if fill_ts_ms is not None:
-        rec["fill_ts_ms"] = fill_ts_ms
-        rec["fill_ts_iso"] = time.strftime(
-            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(fill_ts_ms / 1000))
-    if exit_ts_ms is not None:
-        rec["exit_ts_ms"] = exit_ts_ms
+    if fill_ts_int is not None:
+        rec["fill_ts_ms"] = fill_ts_int
+        try:
+            rec["fill_ts_iso"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(fill_ts_int / 1000))
+        except (TypeError, ValueError, OverflowError, OSError):
+            logger.warning("[ledger] invalid close fill timestamp range")
+            return False
+    if exit_ts_int is not None:
+        rec["exit_ts_ms"] = exit_ts_int
     return _append_event("CLOSE", rec)
 
 

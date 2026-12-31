@@ -261,3 +261,29 @@ def test_exit_policy_pin_catches_aliased_positional_and_star_constructions():
     assert _exit_policy_offenders(
         "from hermes_trader.agents.dsl_exit import ExitPolicy\np = ExitPolicy()\n",
         "<synthetic>") == []
+
+
+@pytest.mark.parametrize("raw_field,raw_value", [
+    ("max_loss_pct", True), ("max_loss_pct", " 5.35"),
+    ("stale_flat_min_positions", True), ("stale_flat_min_positions", 1.5),
+    ("consecutive_breaches_required", True),
+    ("consecutive_breaches_required", 1.5),
+    ("floor_exit_grace_sec", True), ("floor_exit_grace_sec", False),
+    ("atr_stop_enabled", 1), ("atr_stop_enabled", None),
+    ("noise_band_enabled", 1),
+    ("phase2_tiers", True), ("phase2_tiers", ["not-a-tier"]),
+    ("stale_flat_deep_release", []),
+    ("stale_flat_deep_release", True),
+    ("stale_flat_deep_release", {"depth_pct": " 2"}),
+])
+def test_raw_policy_values_are_validated_before_coercion(raw_field, raw_value):
+    rec = {
+        "coin": "UNI", "side": "long", "entry_time": 1000.0,
+        "entry_px": 6.9493, "leverage": 1,
+        "policy": {raw_field: raw_value},
+    }
+    try:
+        tracker = dx._tracker_from_dict(rec)
+    except ValueError:
+        tracker = None
+    assert tracker is None

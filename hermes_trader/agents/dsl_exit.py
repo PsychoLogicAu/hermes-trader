@@ -1058,6 +1058,47 @@ def _validate_tracker_policy(policy: ExitPolicy) -> None:
             raise ValueError("tracker deep-release depth_pct must be finite numeric")
 
 
+def _validate_raw_policy_fields(raw: Dict[str, Any]) -> None:
+    """Validate persisted policy values before any coercion/default fallback."""
+    numeric_fields = (
+        "max_loss_pct", "max_loss_roe_pct", "protect_pct", "retrace_threshold",
+        "hard_timeout_minutes", "breakeven_trigger_pct", "breakeven_lock_pct",
+        "atr_stop_mult", "atr_stop_floor_pct", "atr_stop_ceiling_pct",
+        "stale_flat_timeout_minutes", "noise_band_atr_mult", "floor_exit_grace_sec",
+    )
+    for name in numeric_fields:
+        if name in raw and _position_finite_float(raw[name]) is None:
+            raise ValueError(f"tracker policy {name} must be finite numeric")
+    for name in ("atr_stop_enabled", "noise_band_enabled"):
+        if name in raw and not isinstance(raw[name], bool):
+            raise ValueError(f"tracker policy {name} must be boolean")
+    for name in ("stale_flat_min_positions", "consecutive_breaches_required"):
+        if name in raw:
+            number = _position_finite_float(raw[name])
+            if number is None or number < 0 or not number.is_integer():
+                raise ValueError(f"tracker policy {name} must be a nonnegative integer")
+    if "phase2_tiers" in raw:
+        raw_tiers = raw["phase2_tiers"]
+        if not isinstance(raw_tiers, list):
+            raise ValueError("tracker policy phase2_tiers must be a list")
+        for tier in raw_tiers:
+            if not isinstance(tier, dict):
+                raise ValueError("tracker policy tier must be an object")
+            if set(tier) != {"pct_above_entry", "retrace_threshold"}:
+                raise ValueError("tracker policy tier must have numeric tuple fields")
+            for field in ("pct_above_entry", "retrace_threshold"):
+                if _position_finite_float(tier[field]) is None:
+                    raise ValueError(f"tracker policy tier {field} must be finite numeric")
+    if "stale_flat_deep_release" in raw:
+        deep_raw = raw["stale_flat_deep_release"]
+        if not isinstance(deep_raw, dict):
+            raise ValueError("tracker policy stale_flat_deep_release must be an object")
+        if "enabled" in deep_raw and not isinstance(deep_raw["enabled"], bool):
+            raise ValueError("tracker deep-release enabled must be boolean")
+        if "depth_pct" in deep_raw and _position_finite_float(deep_raw["depth_pct"]) is None:
+            raise ValueError("tracker deep-release depth_pct must be finite numeric")
+
+
 def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
     if not isinstance(d, dict):
         raise ValueError("tracker state row must be an object")
@@ -1077,27 +1118,59 @@ def _tracker_from_dict(d: Dict[str, Any]) -> DSLTracker:
     # doesn't choke on the removed kwargs and open positions still rehydrate.
     for _legacy in ("trailing_tp_enabled", "trail_pct_from_peak", "max_tp_pct_from_entry"):
         pol_raw.pop(_legacy, None)
-    tiers = [RetraceTier(**rt) for rt in pol_raw.get("phase2_tiers", [])]
+    _validate_raw_policy_fields(pol_raw)
+    numeric_fields = (
+        "max_loss_pct", "max_loss_roe_pct", "protect_pct", "retrace_threshold",
+        "hard_timeout_minutes", "breakeven_trigger_pct", "breakeven_lock_pct",
+        "atr_stop_mult", "atr_stop_floor_pct", "atr_stop_ceiling_pct",
+        "stale_flat_timeout_minutes", "noise_band_atr_mult", "floor_exit_grace_sec",
+    )
+    numeric_values = {
+        name: (_position_finite_float(pol_raw[name]) if name in pol_raw
+                else getattr(ExitPolicy, name))
+        for name in numeric_fields
+    }
+    tiers = []
+    raw_tiers = pol_raw.get("phase2_tiers", [])
+    if raw_tiers:
+        for rt in raw_tiers:
+            tiers.append(RetraceTier(
+                _position_finite_float(rt["pct_above_entry"]),
+                _position_finite_float(rt["retrace_threshold"]),
+            ))
+    deep_raw = pol_raw["stale_flat_deep_release"] if "stale_flat_deep_release" in pol_raw else {}
+    deep = dict(deep_raw)
+    if "enabled" in deep:
+        deep["enabled"] = deep["enabled"]
+    if "depth_pct" in deep:
+        deep["depth_pct"] = _position_finite_float(deep["depth_pct"])
+    min_positions = int(_position_finite_float(
+        pol_raw["stale_flat_min_positions"])) if "stale_flat_min_positions" in pol_raw else 3
+    breaches = int(_position_finite_float(
+        pol_raw["consecutive_breaches_required"])) \
+        if "consecutive_breaches_required" in pol_raw else 1
     policy = ExitPolicy(
-        max_loss_pct=pol_raw.get("max_loss_pct", ExitPolicy.max_loss_pct),
-        max_loss_roe_pct=pol_raw.get("max_loss_roe_pct", ExitPolicy.max_loss_roe_pct),
-        protect_pct=pol_raw.get("protect_pct", ExitPolicy.protect_pct),
-        retrace_threshold=pol_raw.get("retrace_threshold", ExitPolicy.retrace_threshold),
-        hard_timeout_minutes=pol_raw.get("hard_timeout_minutes", ExitPolicy.hard_timeout_minutes),
+        max_loss_pct=numeric_values["max_loss_pct"],
+        max_loss_roe_pct=numeric_values["max_loss_roe_pct"],
+        protect_pct=numeric_values["protect_pct"],
+        retrace_threshold=numeric_values["retrace_threshold"],
+        hard_timeout_minutes=numeric_values["hard_timeout_minutes"],
         phase2_tiers=tiers if tiers else ExitPolicy().phase2_tiers,
-        consecutive_breaches_required=pol_raw.get("consecutive_breaches_required", 1),
-        breakeven_trigger_pct=pol_raw.get("breakeven_trigger_pct", ExitPolicy.breakeven_trigger_pct),
-        breakeven_lock_pct=pol_raw.get("breakeven_lock_pct", ExitPolicy.breakeven_lock_pct),
-        atr_stop_enabled=pol_raw.get("atr_stop_enabled", ExitPolicy.atr_stop_enabled),
-        stale_flat_timeout_minutes=pol_raw.get("stale_flat_timeout_minutes", 0.0),
-        stale_flat_min_positions=int(pol_raw.get("stale_flat_min_positions", 3) or 0),
-        stale_flat_deep_release=dict(pol_raw.get("stale_flat_deep_release", {}) or {}),
-        atr_stop_mult=pol_raw.get("atr_stop_mult", ExitPolicy.atr_stop_mult),
-        atr_stop_floor_pct=pol_raw.get("atr_stop_floor_pct", ExitPolicy.atr_stop_floor_pct),
-        atr_stop_ceiling_pct=pol_raw.get("atr_stop_ceiling_pct", ExitPolicy.atr_stop_ceiling_pct),
-        noise_band_enabled=pol_raw.get("noise_band_enabled", ExitPolicy.noise_band_enabled),
-        noise_band_atr_mult=pol_raw.get("noise_band_atr_mult", ExitPolicy.noise_band_atr_mult),
-        floor_exit_grace_sec=float(pol_raw.get("floor_exit_grace_sec", 0.0) or 0.0),
+        consecutive_breaches_required=breaches,
+        breakeven_trigger_pct=numeric_values["breakeven_trigger_pct"],
+        breakeven_lock_pct=numeric_values["breakeven_lock_pct"],
+        atr_stop_enabled=pol_raw["atr_stop_enabled"] if "atr_stop_enabled" in pol_raw \
+            else ExitPolicy.atr_stop_enabled,
+        stale_flat_timeout_minutes=numeric_values["stale_flat_timeout_minutes"],
+        stale_flat_min_positions=min_positions,
+        stale_flat_deep_release=deep,
+        atr_stop_mult=numeric_values["atr_stop_mult"],
+        atr_stop_floor_pct=numeric_values["atr_stop_floor_pct"],
+        atr_stop_ceiling_pct=numeric_values["atr_stop_ceiling_pct"],
+        noise_band_enabled=pol_raw["noise_band_enabled"] if "noise_band_enabled" in pol_raw \
+            else ExitPolicy.noise_band_enabled,
+        noise_band_atr_mult=numeric_values["noise_band_atr_mult"],
+        floor_exit_grace_sec=numeric_values["floor_exit_grace_sec"],
     )
     entry_px = _position_finite_float(d["entry_px"])
     if entry_px is None or entry_px <= 0:
@@ -1349,27 +1422,10 @@ def _policy_from_config() -> ExitPolicy:
 
 
 def _position_finite_float(value: Any) -> Optional[float]:
-    """Parse a position number without accepting JSON booleans or non-finite values."""
-    if isinstance(value, bool) or value is None:
-        return None
-    try:
-        number = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(number):
-        return None
-    if number == 0.0:
-        # A nonzero value that underflowed to zero is malformed evidence, not
-        # a legitimate flat position or zero size.
-        try:
-            if Decimal(str(value)) != 0:
-                return None
-        except (InvalidOperation, TypeError, ValueError, OverflowError):
-            # If the exact value cannot be represented (including Python's
-            # integer-string digit limit), do not turn a nonzero value into
-            # apparently valid zero evidence.
-            return None
-    return number
+    """Parse a position number using the shared strict ASCII/Decimal parser."""
+    from hermes_trader import ledger
+
+    return ledger._finite_number_float(value)
 
 
 def _position_finite_float_or_zero(value: Any) -> Optional[float]:

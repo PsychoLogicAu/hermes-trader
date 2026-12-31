@@ -540,7 +540,7 @@ def test_preclose_settlement_failure_is_nonfatal_and_preserves_size_for_retry(
 
 
 @pytest.mark.parametrize("bad_szi", [float("inf"), float("-inf"), float("nan"), 0.0,
-                                    True, "1e-4000"])
+                                    True, "1e-4000", " -5.6", "\t-5.6", "5.6 "])
 def test_preclose_rejects_invalid_exchange_size(clean_state, monkeypatch, bad_szi):
     tracker = _tracker(coin="UNI", side="short", entry_px=6.9493, size=11.2,
                        leverage=5)
@@ -673,4 +673,52 @@ def test_close_no_fill_with_malformed_post_read_keeps_tracker(
     res = executor.close_position_market("UNI", "max_loss")
     assert res["noop"] == "no_fill_postread_failed"
     assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_close_missing_asset_positions_is_not_flat_evidence(fakes, ledger_file):
+    tracker = _tracker()
+    fakes.states.append({"equity": "150.0"})
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False and res["error"] == "account_state_failed"
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.orders == []
+    assert fakes.memory.closes == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+@pytest.mark.parametrize("flag", ["aggregate_invalid", "fetch_failed", "main_fetch_failed"])
+def test_close_nullable_account_flag_rejects_read(fakes, ledger_file, flag):
+    tracker = _tracker(size=11.2)
+    state = _pos_state(coin="UNI", szi="-5.6", entry_px="6.9493")
+    state[flag] = None
+    fakes.states.append(state)
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False and res["error"] == "account_state_failed"
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.orders == []
+    assert fakes.memory.closes == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_close_whitespace_exchange_size_is_not_flat_evidence(fakes, ledger_file):
+    tracker = _tracker(size=11.2)
+    fakes.states.append(_pos_state(coin="UNI", szi=" -5.6", entry_px=" 6.9493"))
+    res = executor.close_position_market("UNI", "max_loss")
+    assert res["ok"] is False and res["error"] == "account_state_failed"
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.orders == []
+    assert fakes.memory.closes == []
+    assert not ledger_file.exists() or _rows(ledger_file) == []
+
+
+def test_flat_read_with_whitespace_fill_price_preserves_tracker(fakes, ledger_file):
+    tracker = _tracker()
+    fakes.states.append(_flat_state())
+    fakes.fills.append(_close_fill(px=" 7.3084"))
+    res = executor.close_position_market("UNI", "max_loss")
+    assert dsl_exit._active_positions["UNI_short"] is tracker
+    assert fakes.orders == []
+    assert fakes.memory.closes == []
+    assert fakes.memory.cooldowns == {}
     assert not ledger_file.exists() or _rows(ledger_file) == []
