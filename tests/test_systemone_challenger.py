@@ -399,6 +399,13 @@ def test_challenger_parse_failure_marks_ok_false(monkeypatch):
     },
     {
         **CHALLENGER_ANSWERS,
+        "conviction": {
+            "type": "score", "probabilities": {},
+            "score": 2.0, "confidence": 0.6, "legend": [],
+        },
+    },
+    {
+        **CHALLENGER_ANSWERS,
         "news_negative": {"type": "noul", "noul": 0.8},
     },
 ])

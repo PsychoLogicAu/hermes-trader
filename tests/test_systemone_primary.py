@@ -680,6 +680,7 @@ def test_research_rejects_malformed_systemone_envelopes_without_fabricated_attri
     "entry_not_number", "stop_not_number", "tp_not_number",
     "news_risk_bad", "reasoning_not_str", "ai_down_not_bool",
     "close_guard_not_bool", "raw_confidence_nan", "raw_verdict_bad",
+    "empty_conviction_map",
 ])
 def test_research_second_boundary_rejects_malformed_primary_results(monkeypatch, mutation):
     _write_cfg({"engine": "systemone", "model": "d2-lux",
@@ -688,6 +689,11 @@ def test_research_second_boundary_rejects_malformed_primary_results(monkeypatch,
         {"long": 0.8, "short": 0.05, "none": 0.15},
         {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
     )
+    if mutation == "empty_conviction_map":
+        answers = {**answers, "conviction": {
+            "type": "score", "probabilities": {},
+            "score": 2.0, "confidence": 0.6, "legend": [],
+        }}
     questions = dv.build_questions(held=False, news_live=False)
     parsed = {
         "verdict": "LONG", "confidence": 0.75, "side": "long",

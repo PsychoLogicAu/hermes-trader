@@ -213,6 +213,13 @@ def test_typed_replay_malformed_answers_are_error_rows_not_pass(
     },
     {
         **_answers(),
+        "conviction": {
+            "type": "score", "probabilities": {},
+            "score": 2.0, "confidence": 0.6, "legend": [],
+        },
+    },
+    {
+        **_answers(),
         "news_negative": {"type": "noul", "noul": 0.8},
     },
 ])

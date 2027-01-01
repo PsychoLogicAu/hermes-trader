@@ -689,6 +689,26 @@ def test_typed_answer_validation_enforces_question_shapes_and_requested_keys():
             "direction": {
                 "type": "choice",
                 "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "long", "confidence": 0.7, "extra": 0.2,
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score",
+                "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 2.0, "confidence": 0.6, "legend": [], "extra": 0.2,
+            },
+        },
+        {
+            **base,
+            "news_negative": {"type": "noul", "noul": 0.0, "confidence": 0.5},
+        },
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
                 "choice": "bogus", "confidence": 0.7,
             },
         },
