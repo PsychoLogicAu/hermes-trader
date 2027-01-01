@@ -672,3 +672,74 @@ def test_research_rejects_malformed_systemone_envelopes_without_fabricated_attri
     assert primary["parsed"]["ai_down"] is True
     assert primary["response_model"] is None
     assert primary["attribution_verified"] is None
+
+
+@pytest.mark.parametrize("mutation", [
+    "questions_list", "questions_empty", "confidence_string",
+    "confidence_nan", "confidence_bool", "contradictory_side",
+    "entry_not_number", "news_risk_bad", "reasoning_not_str",
+    "ai_down_not_bool", "raw_confidence_nan",
+])
+def test_research_second_boundary_rejects_malformed_primary_results(monkeypatch, mutation):
+    _write_cfg({"engine": "systemone", "model": "d2-lux",
+                "base_url": "http://so.test:8080"})
+    answers = _answers(
+        {"long": 0.8, "short": 0.05, "none": 0.15},
+        {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+    )
+    questions = dv.build_questions(held=False, news_live=False)
+    parsed = {
+        "verdict": "LONG", "confidence": 0.75, "side": "long",
+        "entry_px": 50000.0, "stop_px": 0.0, "tp_px": 0.0,
+        "news_risk": "none", "reasoning": "", "ai_down": False,
+        "close_guard_downgraded": False,
+    }
+    raw_parsed = {"verdict": "LONG", "confidence": 0.75}
+    if mutation == "questions_list":
+        questions = []
+    elif mutation == "questions_empty":
+        questions = {}
+    elif mutation == "confidence_string":
+        parsed["confidence"] = "0.75"
+    elif mutation == "confidence_nan":
+        parsed["confidence"] = float("nan")
+    elif mutation == "confidence_bool":
+        parsed["confidence"] = True
+    elif mutation == "contradictory_side":
+        parsed["side"] = "short"
+    elif mutation == "entry_not_number":
+        parsed["entry_px"] = "not-a-number"
+    elif mutation == "news_risk_bad":
+        parsed["news_risk"] = "positive"
+    elif mutation == "reasoning_not_str":
+        parsed["reasoning"] = []
+    elif mutation == "ai_down_not_bool":
+        parsed["ai_down"] = "false"
+    elif mutation == "raw_confidence_nan":
+        raw_parsed["confidence"] = float("nan")
+
+    malformed_result = {
+        "answers": answers, "questions": questions,
+        "parsed": parsed, "raw_parsed": raw_parsed, "state": {"coin": "BTC"},
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": questions}),
+        "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
+    }
+    monkeypatch.setattr(
+        research, "systemone_primary_verdict",
+        lambda *args, **kwargs: malformed_result,
+    )
+    _patch_research_deps(monkeypatch)
+    rows = _capture_archive(monkeypatch)
+    analysis = research.research("BTC", _perception())
+
+    assert analysis["verdict"] == "PASS"
+    assert analysis["confidence"] == 0.0
+    assert analysis["ai_down"] is True
+    assert analysis["primary_model"] is None
+    assert analysis["primary_model_configured"] == "d2-lux"
+    assert analysis["primary_response_model"] is None
+    assert analysis["primary_attribution_verified"] is None
+    primary = next(r for r in rows if r.get("role") == "primary")
+    assert primary["parsed"]["ai_down"] is True
+    assert primary["response_model"] is None
+    assert primary["attribution_verified"] is None

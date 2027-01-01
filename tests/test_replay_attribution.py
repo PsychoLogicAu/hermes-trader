@@ -24,10 +24,20 @@ def _answers():
     }
 
 
+TYPED_QUESTIONS = {
+    "direction": {
+        "type": "choice",
+        "criteria": {"long": "long", "short": "short", "none": "none"},
+    },
+    "conviction": {"type": "score", "criteria": ["0", "1", "2", "3", "4"]},
+    "trap": {"type": "noul"},
+}
+
+
 def _typed_row(pid="p"):
     blob = json.dumps({
         "state": {"coin": "BTC", "mid": 50000.0},
-        "questions": {"direction": {"type": "choice"}},
+        "questions": TYPED_QUESTIONS,
     })
     return {
         "perception_id": pid, "coin": "BTC", "ts": 1,
@@ -173,6 +183,40 @@ def test_score_quarantines_confirmed_incumbent_mismatch(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize("malformed_answers", [{}, []])
 def test_typed_replay_malformed_answers_are_error_rows_not_pass(
+    tmp_path, monkeypatch, malformed_answers,
+):
+    monkeypatch.setattr(replay, "SCRATCH", tmp_path)
+    _props_ok(monkeypatch)
+
+    def fake_call(base_url, api_key, model, state, questions,
+                  timeout_s=30.0, metadata=None):
+        metadata["model"] = model
+        return malformed_answers, 12, 7
+
+    monkeypatch.setattr(dv, "call_systemone", fake_call)
+    replay._replay_systemone(
+        _replay_args(), _arm(), "", [_typed_row()], set(), "review",
+    )
+    got = json.loads(replay.results_path("review").read_text().strip())
+    assert "invalid typed answers" in got["error"]
+    assert "parsed" not in got
+    assert "dv_answers" not in got
+
+
+@pytest.mark.parametrize("malformed_answers", [
+    {
+        **_answers(),
+        "direction": {
+            "type": "choice", "probabilities": {"long": 0.9},
+            "choice": "long", "confidence": 0.7,
+        },
+    },
+    {
+        **_answers(),
+        "news_negative": {"type": "noul", "noul": 0.8},
+    },
+])
+def test_typed_replay_malformed_shape_or_unrequested_extra_is_error_row(
     tmp_path, monkeypatch, malformed_answers,
 ):
     monkeypatch.setattr(replay, "SCRATCH", tmp_path)

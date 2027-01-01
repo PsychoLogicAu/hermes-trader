@@ -47,6 +47,15 @@ def _answers(direction, conviction, trap=0.1, news=0.0, close=None):
     return value
 
 
+SYNTHETIC_QUESTIONS = {
+    "direction": {
+        "type": "choice",
+        "criteria": {"long": "long", "short": "short", "none": "none"},
+    },
+    "conviction": {"type": "score", "criteria": ["0", "1", "2", "3", "4"]},
+    "trap": {"type": "noul"},
+}
+
 PRIMARY_ANSWERS = _answers(
     {"long": 0.8, "short": 0.05, "none": 0.15},
     {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
@@ -251,8 +260,8 @@ def test_dispatch_is_nonblocking_and_drains(monkeypatch):
         "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
         "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
         "parsed": {"verdict": "LONG", "confidence": 0.7},
-        "state": {"coin": "BTC"}, "questions": {"direction": {}},
-        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS,
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS}),
         "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
     }
     archive = {"ts": 123, "mode": "SHADOW"}
@@ -352,8 +361,8 @@ def test_challenger_parse_failure_marks_ok_false(monkeypatch):
         "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
         "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
         "parsed": {"verdict": "LONG", "confidence": 0.7},
-        "state": {"coin": "BTC"}, "questions": {"direction": {}},
-        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS,
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS}),
         "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
     }
     task = challenger._make_task(
@@ -380,6 +389,60 @@ def test_challenger_parse_failure_marks_ok_false(monkeypatch):
     assert "parse:" in row["challenger"]["error"]
 
 
+@pytest.mark.parametrize("bad_answers", [
+    {
+        **CHALLENGER_ANSWERS,
+        "direction": {
+            "type": "choice", "probabilities": {"long": 0.9},
+            "choice": "long", "confidence": 0.7,
+        },
+    },
+    {
+        **CHALLENGER_ANSWERS,
+        "news_negative": {"type": "noul", "noul": 0.8},
+    },
+])
+def test_malformed_challenger_typed_answers_are_error_rows(monkeypatch, bad_answers):
+    _write_config({
+        "challenger": {
+            "model": "mobius-1-flash-FP8", "base_url": "http://challenger.test:8097",
+        },
+    })
+    primary = {
+        "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
+        "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
+        "parsed": {"verdict": "LONG", "confidence": 0.7},
+        "state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS,
+        "request_json": json.dumps(
+            {"state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS}
+        ),
+        "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
+    }
+    task = challenger._make_task(
+        coin="BTC", perception=_perception(), primary=primary,
+        primary_archive={"ts": 123, "mode": "SHADOW"},
+    )
+    assert task is not None
+    monkeypatch.setattr(
+        challenger, "_call_systemone",
+        lambda *args, **kwargs: (
+            bad_answers, 10, 5, "mobius-1-flash-FP8"
+        ),
+    )
+    archives = []
+    monkeypatch.setattr(challenger.prompt_log, "record_call", archives.append)
+    challenger._execute(task)
+    row = list(challenger.iter_rows())[-1]
+    assert row["challenger"]["ok"] is False
+    assert row["challenger"]["parsed"] is None
+    assert row["comparison"]["challenger_verdict"] is None
+    assert row["comparison"]["raw_verdict_agreement"] is None
+    assert row["log_only"] is True
+    assert archives[-1]["challenger_ok"] is False
+    assert archives[-1]["parsed"] == {}
+    assert "parse:" in row["challenger"]["error"]
+
+
 @pytest.mark.parametrize("candidate", [{"verdict": "BOGUS"}, ["not", "a", "dict"]])
 def test_challenger_invalid_parse_is_durable_no_observation(monkeypatch, candidate):
     _write_config({
@@ -391,8 +454,8 @@ def test_challenger_invalid_parse_is_durable_no_observation(monkeypatch, candida
         "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
         "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
         "parsed": {"verdict": "LONG", "confidence": 0.7},
-        "state": {"coin": "BTC"}, "questions": {"direction": {}},
-        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS,
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS}),
         "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
     }
     task = challenger._make_task(
@@ -432,8 +495,8 @@ def test_confirmed_challenger_model_mismatch_is_no_observation(monkeypatch):
         "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
         "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
         "parsed": {"verdict": "LONG", "confidence": 0.7},
-        "state": {"coin": "BTC"}, "questions": {"direction": {}},
-        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS,
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": SYNTHETIC_QUESTIONS}),
         "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
     }
     task = challenger._make_task(

@@ -634,6 +634,71 @@ def test_typed_answer_validation_preserves_abstain_but_rejects_bad_envelopes():
                 dv.parse_typed_answers(bad, "BTC", {"mid": 100}, questions)
 
 
+def test_typed_answer_validation_enforces_question_shapes_and_requested_keys():
+    questions = dv.build_questions(held=False, news_live=False)
+    base = _answers(
+        {"long": 0.8, "short": 0.05, "none": 0.15},
+        {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+    )
+    valid = dv.parse_typed_answers(base, "BTC", {"mid": 100}, questions)
+    assert valid["verdict"] == "LONG"
+    assert valid["confidence"] == 0.75  # unrequested legacy news_negative 0.0 is neutral
+
+    bad_answers = [
+        {**base, "direction": {"type": "choice", "noul": 0.5}},
+        {
+            **base,
+            "direction": {
+                "type": "choice", "probabilities": {"long": 0.9},
+                "choice": "long", "confidence": 0.7,
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {4: 1.0},
+                "score": 4.0, "confidence": 0.6, "legend": [],
+            },
+        },
+        {**base, "news_negative": {"type": "noul", "noul": 0.8}},
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "short", "confidence": 0.7,
+            },
+        },
+        {**base, "foo": {"type": "noul", "noul": 0.2}},
+    ]
+    for bad in bad_answers:
+        with pytest.raises(ValueError):
+            dv.parse_typed_answers(bad, "BTC", {"mid": 100}, questions)
+    with pytest.raises(ValueError):
+        dv.parse_typed_answers(base, "BTC", {"mid": 100}, [])
+
+
+def test_metadata_supported_binds_the_forwarding_wrapper_signature():
+    def metadata_target(base_url, api_key, model, state, questions,
+                        timeout_s=30.0, metadata=None):
+        return {}, 10, 5
+
+    def wrapper_without_metadata(base_url, api_key, model, state, questions,
+                                timeout_s=30.0):
+        return metadata_target(base_url, api_key, model, state, questions, timeout_s)
+
+    def wrapper_with_kwargs(*args, **kwargs):
+        return metadata_target(*args, **kwargs)
+
+    args = ("http://so.test", "", "configured-model", {}, {})
+    kwargs = {"timeout_s": 30.0}
+    metadata = {"model": "configured-model"}
+    assert dv._metadata_supported(
+        wrapper_without_metadata, args, kwargs, metadata
+    ) is False
+    assert dv._metadata_supported(wrapper_with_kwargs, args, kwargs, metadata) is True
+
+
 def test_primary_empty_answer_envelope_is_no_observation(monkeypatch):
     cfg = {
         "base_url": "http://so.test:8080", "api_key": "",

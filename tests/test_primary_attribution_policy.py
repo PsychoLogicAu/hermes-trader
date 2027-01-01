@@ -93,6 +93,25 @@ def test_attribution_policy_verified_legacy_and_failure_pass_controls():
     assert executor._primary_attribution_error(explicit_failure) == "primary_attribution_mismatch"
 
 
+def test_verified_metadata_raw_whitespace_mismatch_is_refused(monkeypatch):
+    analysis = _analysis(
+        primary_model="configured-seat",
+        primary_model_configured="configured-seat",
+        primary_response_model=" configured-seat ",
+        primary_attribution_verified=True,
+    )
+    assert executor._primary_attribution_error(analysis) == "primary_attribution_mismatch"
+    assert executor._primary_attribution_verified(analysis) is False
+    result = _refusal(monkeypatch, analysis)
+    assert result["executed"] is False
+    assert result["reason"] == "primary_attribution_mismatch"
+    snapshot = executor._resolve_decision_snapshot(
+        analysis, {"min_ai_confidence": 0.3},
+    )
+    assert snapshot["primary_model"] == ""
+    assert snapshot["primary_profile"] == {}
+
+
 def test_unverified_identity_does_not_fall_back_in_result_or_ledger_path():
     analysis = _mismatch(cohort_tag="seat-cohort")
     result = {}

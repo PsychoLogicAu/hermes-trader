@@ -97,9 +97,17 @@ def test_systemone_replay_rejects_invalid_blob_without_chat_fallback(
 
     monkeypatch.setattr(replay, "_state_from_prompt", no_reconstruct)
     monkeypatch.setattr(dv, "build_questions", no_reconstruct)
+    valid_questions = {
+        "direction": {
+            "type": "choice",
+            "criteria": {"long": "long", "short": "short", "none": "none"},
+        },
+        "conviction": {"type": "score", "criteria": ["0", "1", "2", "3", "4"]},
+        "trap": {"type": "noul"},
+    }
     valid_blob = json.dumps({
         "state": {"coin": "BTC", "mid": 50000.0},
-        "questions": {"direction": {"type": "choice"}},
+        "questions": valid_questions,
     })
     complete = {
         "request_complete": True, "request_truncated": False,
@@ -127,4 +135,4 @@ def test_systemone_replay_rejects_invalid_blob_without_chat_fallback(
     assert got[1]["parsed"]["verdict"] == "LONG"
     assert len(calls) == 1
     assert calls[0]["state"]["coin"] == "BTC"
-    assert calls[0]["questions"] == {"direction": {"type": "choice"}}
+    assert calls[0]["questions"] == valid_questions

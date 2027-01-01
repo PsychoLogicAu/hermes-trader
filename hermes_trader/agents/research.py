@@ -1913,11 +1913,16 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
                 }
                 if not required.issubset(so):
                     raise ValueError("primary result is incomplete")
+                # Never let a non-dict/empty questions object collapse into {} and
+                # bypass requested-question completeness.
+                if not isinstance(so["questions"], dict) or not so["questions"]:
+                    raise ValueError("primary questions must be a non-empty object")
                 validate_typed_answers(so["answers"], so["questions"])
                 parsed_candidate = so["parsed"]
                 required_parsed = {
                     "verdict", "confidence", "side", "entry_px", "stop_px",
-                    "tp_px", "news_risk", "reasoning",
+                    "tp_px", "news_risk", "reasoning", "ai_down",
+                    "close_guard_downgraded",
                 }
                 if (
                     not isinstance(parsed_candidate, dict)
@@ -1927,6 +1932,43 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
                     }
                 ):
                     raise ValueError("primary parsed result is invalid")
+
+                verdict = parsed_candidate["verdict"]
+                expected_side = "long" if verdict == "LONG" else (
+                    "short" if verdict == "SHORT" else None
+                )
+                if parsed_candidate.get("side") != expected_side:
+                    raise ValueError("primary parsed side contradicts verdict")
+
+                def parsed_number(value: Any, label: str, lo: float, hi: float) -> None:
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        raise ValueError(f"{label} must be a number")
+                    as_float = float(value)
+                    if not math.isfinite(as_float) or not lo <= as_float <= hi:
+                        raise ValueError(f"{label} must be finite and in [{lo}, {hi}]")
+
+                parsed_number(parsed_candidate["confidence"], "confidence", 0.0, 1.0)
+                parsed_number(parsed_candidate["entry_px"], "entry_px", 0.0, float("inf"))
+                parsed_number(parsed_candidate["stop_px"], "stop_px", 0.0, float("inf"))
+                parsed_number(parsed_candidate["tp_px"], "tp_px", 0.0, float("inf"))
+                if parsed_candidate.get("news_risk") not in {"none", "negative"}:
+                    raise ValueError("primary parsed news_risk is invalid")
+                if not isinstance(parsed_candidate.get("reasoning"), str):
+                    raise ValueError("primary parsed reasoning must be a string")
+                if not isinstance(parsed_candidate.get("ai_down"), bool):
+                    raise ValueError("primary parsed ai_down must be boolean")
+                if not isinstance(parsed_candidate.get("close_guard_downgraded"), bool):
+                    raise ValueError("primary parsed close_guard_downgraded must be boolean")
+
+                raw_candidate = so["raw_parsed"]
+                if (
+                    not isinstance(raw_candidate, dict)
+                    or raw_candidate.get("verdict") not in {
+                        "LONG", "SHORT", "PASS", "VETO", "CLOSE"
+                    }
+                ):
+                    raise ValueError("primary raw parsed result is invalid")
+                parsed_number(raw_candidate.get("confidence"), "raw confidence", 0.0, 1.0)
             except Exception as exc:  # noqa: BLE001 — malformed primary is failure-PASS
                 logger.warning(f"[research] {coin}: invalid primary result: {exc}")
                 so = None

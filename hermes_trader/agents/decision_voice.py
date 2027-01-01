@@ -534,13 +534,21 @@ def _metadata_supported(call, args, kwargs, metadata, seen=None) -> bool:
             if callable(value) and value is not call:
                 targets.append(value)
     if targets:
-        # If a wrapper forwards to more than one callable, require every
-        # possible underlying signature to accept metadata; otherwise an old
-        # fake could still receive the new keyword and raise.
-        return all(
+        # Every underlying callable must accept metadata, and the wrapper's own
+        # signature must also bind the keyword so forwarding wrappers cannot
+        # claim support while rejecting metadata at the call boundary.
+        if not all(
             _metadata_supported(target, args, kwargs, metadata, seen.copy())
             for target in targets
-        )
+        ):
+            return False
+        if signature is None:
+            return False
+        try:
+            signature.bind(*args, **kwargs, metadata=metadata)
+        except TypeError:
+            return False
+        return True
     if signature is None or "metadata" not in signature.parameters:
         return False
     try:
@@ -753,8 +761,9 @@ def systemone_primary_verdict(
 
 
 def record_dv(entry: Dict[str, Any]) -> None:
-    """Append one row. Best-effort: an eval artifact must never interrupt
-    trading (the duel-store pattern)."""
+    """Historical/unwired legacy decision-voice observer row recorder;
+    best-effort and never an active routing path.  Append one row; an eval
+    artifact must never interrupt trading (the duel-store pattern)."""
     row = {"ts": int(time.time() * 1000), **entry}
     try:
         with _log_lock:
@@ -1539,23 +1548,55 @@ def verdict_from_answers(
 
 
 def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = None) -> None:
-    """Validate the response envelope before mapping it to a verdict.
+    """Validate the typed response envelope question-by-question before mapping.
 
-    The legacy mapper deliberately treats an absent/empty direction probability
-    map as an abstention.  Keep that behavior for a complete typed answer, but
-    do not let an empty top-level response, an incomplete answer object, or a
-    missing requested question become a fabricated observation.  Present numeric
-    fields must be finite JSON numbers in [0, 1]; an empty probability map remains
-    valid and therefore still degrades to PASS.
+    Each requested question must define a ``choice``/``score``/``noul`` shape.
+    Non-empty choice probability maps must cover exactly the question's option
+    criteria, non-empty score maps must cover exactly the ordered level range,
+    and the answer's declared type, selected option/value, confidence, and score
+    must have finite typed shapes.  The legacy mapper's complete empty direction
+    probability map remains a PASS/0 abstention; legacy unrequested
+    ``news_negative`` zero values remain neutral and cannot change ``news_risk``.
+    Unrequested non-zero extras, contradictory choice fields, and malformed
+    question objects fail closed.
     """
     if not isinstance(answers, dict) or not answers:
         raise ValueError("answers must be a non-empty object")
-    question_map = questions if isinstance(questions, dict) else {}
-    for question_id in question_map:
-        if question_id not in answers:
-            raise ValueError(f"missing answer for question {question_id!r}")
-    if questions is not None and "close_now" in answers and "close_now" not in question_map:
-        raise ValueError("close_now answer was not requested")
+
+    question_map: Dict[str, Dict[str, Any]] = {}
+    if questions is not None:
+        if not isinstance(questions, dict) or not questions:
+            raise ValueError("questions must be a non-empty object")
+        question_map = questions
+        for question_id, spec in question_map.items():
+            if (
+                not isinstance(spec, dict)
+                or spec.get("type") not in {"choice", "score", "noul"}
+            ):
+                raise ValueError(f"question {question_id!r} must define a typed shape")
+        for question_id in question_map:
+            if question_id not in answers:
+                raise ValueError(f"missing answer for question {question_id!r}")
+        for question_id in answers:
+            if question_id not in question_map:
+                extra = answers[question_id]
+                if question_id != "news_negative":
+                    raise ValueError(f"answer {question_id!r} was not requested")
+                if (
+                    not isinstance(extra, dict)
+                    or "probabilities" in extra
+                    or "noul" not in extra
+                    or extra.get("type") not in (None, "noul")
+                ):
+                    raise ValueError(
+                        "unrequested news_negative answer must be a legacy zero noul"
+                    )
+                if isinstance(extra["noul"], bool) or not isinstance(
+                    extra["noul"], (int, float)
+                ) or not math.isfinite(float(extra["noul"])) or float(extra["noul"]) != 0.0:
+                    raise ValueError(
+                        "unrequested news_negative answer must be the legacy zero"
+                    )
 
     def number(value: Any, label: str) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1563,19 +1604,134 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
         if not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
             raise ValueError(f"{label} must be finite and in [0, 1]")
 
+    def typed_confidence(answer: Dict[str, Any], question_id: str) -> None:
+        confidence = answer.get("confidence")
+        if confidence is None:
+            raise ValueError(f"answer {question_id!r} confidence is missing")
+        number(confidence, f"answer {question_id!r} confidence")
+
     for question_id, answer in answers.items():
+        if questions is not None and question_id not in question_map:
+            if question_id == "news_negative":
+                continue
+            raise ValueError(f"answer {question_id!r} was not requested")
         if not isinstance(answer, dict):
             raise ValueError(f"answer {question_id!r} must be an object")
-        if "probabilities" not in answer and "noul" not in answer:
-            raise ValueError(f"answer {question_id!r} is incomplete")
-        if "probabilities" in answer:
-            probabilities = answer["probabilities"]
+
+        if questions is None:
+            if "probabilities" not in answer and "noul" not in answer:
+                raise ValueError(f"answer {question_id!r} is incomplete")
+            if "probabilities" in answer:
+                probabilities = answer["probabilities"]
+                if not isinstance(probabilities, dict):
+                    raise ValueError(
+                        f"answer {question_id!r} probabilities must be an object"
+                    )
+                for option, probability in probabilities.items():
+                    number(probability, f"answer {question_id!r} probability {option!r}")
+            if "noul" in answer:
+                number(answer["noul"], f"answer {question_id!r} noul")
+            continue
+
+        spec = question_map[question_id]
+        qtype = spec["type"]
+        answer_type = answer.get("type")
+        if answer_type is not None and answer_type != qtype:
+            raise ValueError(
+                f"answer {question_id!r} type {answer_type!r} does not match question type {qtype!r}"
+            )
+
+        if qtype == "choice":
+            if "noul" in answer:
+                raise ValueError(f"choice answer {question_id!r} cannot carry noul")
+            probabilities = answer.get("probabilities")
             if not isinstance(probabilities, dict):
-                raise ValueError(f"answer {question_id!r} probabilities must be an object")
+                raise ValueError(
+                    f"answer {question_id!r} probabilities must be an object"
+                )
+            if not probabilities:
+                # Explicit legacy abstention: complete typed object with empty map.
+                continue
+            if answer_type != "choice":
+                raise ValueError(f"choice answer {question_id!r} must declare type choice")
+            criteria = spec.get("criteria")
+            if isinstance(criteria, dict) and criteria:
+                required = set(criteria.keys())
+            elif question_id == "direction":
+                required = {"long", "short", "none"}
+            else:
+                raise ValueError(
+                    f"choice question {question_id!r} criteria must be a non-empty object"
+                )
+            if set(probabilities.keys()) != required:
+                raise ValueError(
+                    f"choice answer {question_id!r} probabilities must cover exactly the option keys"
+                )
             for option, probability in probabilities.items():
                 number(probability, f"answer {question_id!r} probability {option!r}")
-        if "noul" in answer:
-            number(answer["noul"], f"answer {question_id!r} noul")
+            choice = answer.get("choice")
+            if not isinstance(choice, str) or choice not in required:
+                raise ValueError(f"choice answer {question_id!r} must name a valid option")
+            if float(probabilities[choice]) < max(float(v) for v in probabilities.values()):
+                raise ValueError(f"choice answer {question_id!r} contradicts its probabilities")
+            typed_confidence(answer, question_id)
+
+        elif qtype == "score":
+            if "noul" in answer:
+                raise ValueError(f"score answer {question_id!r} cannot carry noul")
+            probabilities = answer.get("probabilities")
+            if not isinstance(probabilities, dict):
+                raise ValueError(
+                    f"answer {question_id!r} probabilities must be an object"
+                )
+            if not probabilities:
+                continue
+            if answer_type != "score":
+                raise ValueError(f"score answer {question_id!r} must declare type score")
+            criteria = spec.get("criteria")
+            if isinstance(criteria, list) and 2 <= len(criteria) <= 10:
+                levels = len(criteria)
+            elif question_id == "conviction":
+                levels = 5
+            else:
+                raise ValueError(
+                    f"score question {question_id!r} criteria must be a 2..10 ordered list"
+                )
+            indices: set[int] = set()
+            for key, probability in probabilities.items():
+                if isinstance(key, bool):
+                    raise ValueError(f"score answer {question_id!r} level key is invalid")
+                if isinstance(key, int):
+                    index = key
+                elif isinstance(key, str) and key.isdigit():
+                    index = int(key)
+                else:
+                    raise ValueError(f"score answer {question_id!r} level key is invalid")
+                if index < 0 or index >= levels or index in indices:
+                    raise ValueError(f"score answer {question_id!r} level key is out of range")
+                indices.add(index)
+                number(probability, f"answer {question_id!r} level {index} probability")
+            if indices != set(range(levels)):
+                raise ValueError(
+                    f"score answer {question_id!r} probabilities must cover every level"
+                )
+            score = answer.get("score")
+            if (
+                isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(float(score))
+                or not 0.0 <= float(score) <= float(levels - 1)
+            ):
+                raise ValueError(f"score answer {question_id!r} score is out of range")
+            typed_confidence(answer, question_id)
+
+        else:  # noul
+            if "probabilities" in answer:
+                raise ValueError(f"noul answer {question_id!r} cannot carry probabilities")
+            noul = answer.get("noul")
+            if noul is None:
+                raise ValueError(f"answer {question_id!r} is incomplete")
+            number(noul, f"answer {question_id!r} noul")
 
 
 def parse_typed_answers(

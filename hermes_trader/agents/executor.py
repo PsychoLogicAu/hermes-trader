@@ -1923,17 +1923,19 @@ def _primary_attribution_error(analysis: Dict[str, Any]) -> Optional[str]:
     """
     if not _has_primary_attribution_metadata(analysis):
         return None
-    configured = str(
-        analysis.get("primary_model_configured")
-        or analysis.get("primary_model") or ""
-    ).strip()
+    configured_raw = analysis.get("primary_model_configured")
+    if configured_raw is None:
+        configured_raw = analysis.get("primary_model")
+    configured = configured_raw if isinstance(configured_raw, str) else ""
     raw_response = analysis.get("primary_response_model")
-    response = raw_response.strip() if isinstance(raw_response, str) else ""
+    response = raw_response if isinstance(raw_response, str) else ""
     verified = analysis.get("primary_attribution_verified")
     verdict = str(analysis.get("verdict") or "").upper()
+    configured_present = configured.strip() != ""
+    response_present = response.strip() != ""
     if (
         analysis.get("ai_down") is True and verdict == "PASS"
-        and not response and verified is None
+        and not response_present and verified is None
     ):
         # systemone_primary_verdict returned None: no response identity exists
         # to validate.  Preserve PASS + ai_down rather than relabelling it as
@@ -1941,9 +1943,14 @@ def _primary_attribution_error(analysis: Dict[str, Any]) -> Optional[str]:
         return None
     if verified is False:
         return "primary_attribution_mismatch"
-    if response and configured and response != configured:
+    if response_present and configured_present and response != configured:
         return "primary_attribution_mismatch"
-    if verified is not True or not response or not configured or response != configured:
+    if (
+        verified is not True
+        or not response_present
+        or not configured_present
+        or response != configured
+    ):
         return "primary_attribution_unverified"
     return None
 

@@ -477,7 +477,10 @@ def fallback_duelist_config() -> Optional[Dict[str, Any]]:
 
 
 def duelist_config(seat: str = "primary") -> Dict[str, Any]:
-    """The duelist endpoint, resolved from the agent config's `llm` block
+    """Historical/unwired duelist endpoint resolver — retained for legacy
+    helpers, never routed by the current SystemOne engine.
+
+    The duelist endpoint, resolved from the agent config's `llm` block
     with an env fallback (all read at CALL time).
 
     `seat="fallback"` resolves the seat-backup instead (see
@@ -544,6 +547,7 @@ def duelist_config(seat: str = "primary") -> Dict[str, Any]:
 
 
 def duelist_enabled() -> bool:
+    """Historical/unwired duelist availability check; not active routing."""
     return effective_duelist_model() is not None
 
 
@@ -1043,7 +1047,11 @@ def _latency_stats(vals: List[Optional[float]]) -> Dict[str, Any]:
 
 
 def aggregate() -> Dict[str, Any]:
-    """The A/B report: primary vs duelist, scored on the SAME realized trades.
+    """Historical/unwired primary-vs-duelist A/B report helper; the current
+    SystemOne challenger owns paired durable/prompt records, not duelist
+    aggregation.
+
+    The A/B report: primary vs duelist, scored on the SAME realized trades.
 
     Join: duel rows (perception_id) -> entry context (record_entry_context)
     -> outcome store (record_close carries duelist_at_entry when it was
