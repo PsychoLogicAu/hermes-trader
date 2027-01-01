@@ -677,8 +677,9 @@ def test_research_rejects_malformed_systemone_envelopes_without_fabricated_attri
 @pytest.mark.parametrize("mutation", [
     "questions_list", "questions_empty", "confidence_string",
     "confidence_nan", "confidence_bool", "contradictory_side",
-    "entry_not_number", "news_risk_bad", "reasoning_not_str",
-    "ai_down_not_bool", "raw_confidence_nan",
+    "entry_not_number", "stop_not_number", "tp_not_number",
+    "news_risk_bad", "reasoning_not_str", "ai_down_not_bool",
+    "close_guard_not_bool", "raw_confidence_nan", "raw_verdict_bad",
 ])
 def test_research_second_boundary_rejects_malformed_primary_results(monkeypatch, mutation):
     _write_cfg({"engine": "systemone", "model": "d2-lux",
@@ -709,14 +710,22 @@ def test_research_second_boundary_rejects_malformed_primary_results(monkeypatch,
         parsed["side"] = "short"
     elif mutation == "entry_not_number":
         parsed["entry_px"] = "not-a-number"
+    elif mutation == "stop_not_number":
+        parsed["stop_px"] = "not-a-number"
+    elif mutation == "tp_not_number":
+        parsed["tp_px"] = "not-a-number"
     elif mutation == "news_risk_bad":
         parsed["news_risk"] = "positive"
     elif mutation == "reasoning_not_str":
         parsed["reasoning"] = []
     elif mutation == "ai_down_not_bool":
         parsed["ai_down"] = "false"
+    elif mutation == "close_guard_not_bool":
+        parsed["close_guard_downgraded"] = "false"
     elif mutation == "raw_confidence_nan":
         raw_parsed["confidence"] = float("nan")
+    elif mutation == "raw_verdict_bad":
+        raw_parsed["verdict"] = "BOGUS"
 
     malformed_result = {
         "answers": answers, "questions": questions,

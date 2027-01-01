@@ -1943,7 +1943,10 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
                 def parsed_number(value: Any, label: str, lo: float, hi: float) -> None:
                     if isinstance(value, bool) or not isinstance(value, (int, float)):
                         raise ValueError(f"{label} must be a number")
-                    as_float = float(value)
+                    try:
+                        as_float = float(value)
+                    except OverflowError:
+                        raise ValueError(f"{label} must be finite and in [{lo}, {hi}]")
                     if not math.isfinite(as_float) or not lo <= as_float <= hi:
                         raise ValueError(f"{label} must be finite and in [{lo}, {hi}]")
 

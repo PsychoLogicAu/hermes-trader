@@ -656,6 +656,13 @@ def test_typed_answer_validation_enforces_question_shapes_and_requested_keys():
         {
             **base,
             "conviction": {
+                "type": "score", "probabilities": {},
+                "score": 2.0, "confidence": 0.6, "legend": [],
+            },
+        },
+        {
+            **base,
+            "conviction": {
                 "type": "score", "probabilities": {4: 1.0},
                 "score": 4.0, "confidence": 0.6, "legend": [],
             },
@@ -669,11 +676,62 @@ def test_typed_answer_validation_enforces_question_shapes_and_requested_keys():
                 "choice": "short", "confidence": 0.7,
             },
         },
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "long",
+            },
+        },
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "bogus", "confidence": 0.7,
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 2.0, "legend": [],
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 5.0, "confidence": 0.6, "legend": [],
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 10**400, "confidence": 0.6, "legend": [],
+            },
+        },
+        {**base, "trap": {"type": "noul", "noul": 0.1, "confidence": 0.5}},
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 10**400, "short": 0.05, "none": 0.15},
+                "choice": "long", "confidence": 0.7,
+            },
+        },
         {**base, "foo": {"type": "noul", "noul": 0.2}},
     ]
     for bad in bad_answers:
         with pytest.raises(ValueError):
             dv.parse_typed_answers(bad, "BTC", {"mid": 100}, questions)
+    with pytest.raises(ValueError):
+        dv.parse_typed_answers(
+            {"other": {"type": "choice", "probabilities": {}}}, "BTC", {"mid": 100},
+            {"other": {"type": "choice", "criteria": {"a": "a", "b": "b"}}},
+        )
     with pytest.raises(ValueError):
         dv.parse_typed_answers(base, "BTC", {"mid": 100}, [])
 
@@ -687,8 +745,12 @@ def test_metadata_supported_binds_the_forwarding_wrapper_signature():
                                 timeout_s=30.0):
         return metadata_target(base_url, api_key, model, state, questions, timeout_s)
 
+    wrapper_without_metadata.__wrapped__ = metadata_target
+
     def wrapper_with_kwargs(*args, **kwargs):
         return metadata_target(*args, **kwargs)
+
+    wrapper_with_kwargs.__wrapped__ = metadata_target
 
     args = ("http://so.test", "", "configured-model", {}, {})
     kwargs = {"timeout_s": 30.0}

@@ -515,7 +515,8 @@ def _metadata_supported(call, args, kwargs, metadata, seen=None) -> bool:
         return False
     seen.add(id(call))
     try:
-        signature = inspect.signature(call)
+        # Bind the wrapper's OWN signature, not the __wrapped__ target signature.
+        signature = inspect.signature(call, follow_wrapped=False)
     except (TypeError, ValueError):
         signature = None
 
@@ -1584,6 +1585,7 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
                     raise ValueError(f"answer {question_id!r} was not requested")
                 if (
                     not isinstance(extra, dict)
+                    or set(extra.keys()) - {"type", "noul"}
                     or "probabilities" in extra
                     or "noul" not in extra
                     or extra.get("type") not in (None, "noul")
@@ -1593,7 +1595,17 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
                     )
                 if isinstance(extra["noul"], bool) or not isinstance(
                     extra["noul"], (int, float)
-                ) or not math.isfinite(float(extra["noul"])) or float(extra["noul"]) != 0.0:
+                ):
+                    raise ValueError(
+                        "unrequested news_negative answer must be the legacy zero"
+                    )
+                try:
+                    extra_noul = float(extra["noul"])
+                except OverflowError:
+                    raise ValueError(
+                        "unrequested news_negative answer must be the legacy zero"
+                    )
+                if not math.isfinite(extra_noul) or extra_noul != 0.0:
                     raise ValueError(
                         "unrequested news_negative answer must be the legacy zero"
                     )
@@ -1601,7 +1613,11 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
     def number(value: Any, label: str) -> None:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{label} must be a number")
-        if not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
+        try:
+            as_float = float(value)
+        except OverflowError:
+            raise ValueError(f"{label} must be finite and in [0, 1]")
+        if not math.isfinite(as_float) or not 0.0 <= as_float <= 1.0:
             raise ValueError(f"{label} must be finite and in [0, 1]")
 
     def typed_confidence(answer: Dict[str, Any], question_id: str) -> None:
@@ -1642,6 +1658,8 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
             )
 
         if qtype == "choice":
+            if set(answer.keys()) - {"type", "probabilities", "choice", "confidence"}:
+                raise ValueError(f"choice answer {question_id!r} has unexpected fields")
             if "noul" in answer:
                 raise ValueError(f"choice answer {question_id!r} cannot carry noul")
             probabilities = answer.get("probabilities")
@@ -1650,7 +1668,11 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
                     f"answer {question_id!r} probabilities must be an object"
                 )
             if not probabilities:
-                # Explicit legacy abstention: complete typed object with empty map.
+                # Only the legacy direction abstention accepts an empty choice map.
+                if question_id != "direction":
+                    raise ValueError(
+                        f"choice answer {question_id!r} must cover its option values"
+                    )
                 continue
             if answer_type != "choice":
                 raise ValueError(f"choice answer {question_id!r} must declare type choice")
@@ -1677,6 +1699,10 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
             typed_confidence(answer, question_id)
 
         elif qtype == "score":
+            if set(answer.keys()) - {
+                "type", "probabilities", "score", "confidence", "legend"
+            }:
+                raise ValueError(f"score answer {question_id!r} has unexpected fields")
             if "noul" in answer:
                 raise ValueError(f"score answer {question_id!r} cannot carry noul")
             probabilities = answer.get("probabilities")
@@ -1685,7 +1711,9 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
                     f"answer {question_id!r} probabilities must be an object"
                 )
             if not probabilities:
-                continue
+                raise ValueError(
+                    f"score answer {question_id!r} probabilities must cover every level"
+                )
             if answer_type != "score":
                 raise ValueError(f"score answer {question_id!r} must declare type score")
             criteria = spec.get("criteria")
@@ -1716,16 +1744,19 @@ def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = N
                     f"score answer {question_id!r} probabilities must cover every level"
                 )
             score = answer.get("score")
-            if (
-                isinstance(score, bool)
-                or not isinstance(score, (int, float))
-                or not math.isfinite(float(score))
-                or not 0.0 <= float(score) <= float(levels - 1)
-            ):
+            if isinstance(score, bool) or not isinstance(score, (int, float)):
+                raise ValueError(f"score answer {question_id!r} score is out of range")
+            try:
+                score_float = float(score)
+            except OverflowError:
+                raise ValueError(f"score answer {question_id!r} score is out of range")
+            if not math.isfinite(score_float) or not 0.0 <= score_float <= float(levels - 1):
                 raise ValueError(f"score answer {question_id!r} score is out of range")
             typed_confidence(answer, question_id)
 
         else:  # noul
+            if set(answer.keys()) - {"type", "noul"}:
+                raise ValueError(f"noul answer {question_id!r} has unexpected fields")
             if "probabilities" in answer:
                 raise ValueError(f"noul answer {question_id!r} cannot carry probabilities")
             noul = answer.get("noul")
