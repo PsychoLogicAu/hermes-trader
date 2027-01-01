@@ -50,6 +50,30 @@ def test_resolve_rejects_path_traversal(tmp_path, monkeypatch):
     assert resolve_model_slot({"model_profile": "../secret", "a": 1}) == {"a": 1}
 
 
+def test_answer_model_path_matches_profile_by_model_key(tmp_path, monkeypatch):
+    """A llama-server response model can carry a GGUF path; it matches the
+    profile by content, never by joining the slash-bearing name to a file path."""
+    models = tmp_path / "config-models"
+    models.mkdir()
+    (models / "bison-1-iq4xs.json").write_text(json.dumps({
+        "model": "/models/gauntlet-iq3/bison-1-IQ4_XS.gguf",
+        "gate_bars": {"min_ai_confidence": 0.29},
+    }))
+    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(models))
+    resolved = config_store.read_model_profile_for_model(
+        "/models/gauntlet-iq3/bison-1-IQ4_XS.gguf"
+    )
+    assert resolved["model"] == "/models/gauntlet-iq3/bison-1-IQ4_XS.gguf"
+    assert resolved["gate_bars"]["min_ai_confidence"] == 0.29
+
+
+def test_answer_model_slash_name_never_resolves_a_path(tmp_path, monkeypatch):
+    secret = tmp_path.parent / "secret.json"
+    secret.write_text(json.dumps({"evil": True}))
+    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(tmp_path))
+    assert config_store.read_model_profile_for_model("../secret") == {}
+    assert config_store.read_model_profile_for_model("/../secret.json") == {}
+
 def test_primary_engine_config_resolves_profile(tmp_path, monkeypatch):
     cfg = tmp_path / ".agent-config.json"
     cfg.write_text(json.dumps({"llm": {"primary_engine": {

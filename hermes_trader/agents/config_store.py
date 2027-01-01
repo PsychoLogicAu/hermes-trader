@@ -639,11 +639,17 @@ def read_model_profile_for_model(model_name: str) -> Dict[str, Any]:
     runs on every analysis; a seat simply having no profile is normal).
     """
     name = str(model_name or "").strip()
-    if not name or "/" in name or "\\" in name or name.startswith("."):
+    if not name or "\\" in name or name.startswith("."):
         return {}
-    if os.path.exists(os.path.join(MODEL_CONFIG_DIR, f"{name}.json")):
-        return read_model_profile(name)
     low = name.lower()
+    # A slash-bearing response model (e.g. a llama-server GGUF path) is never
+    # used as a path component; it is matched only against the fixed profile
+    # files' "model" values. Exact filename resolution remains limited to
+    # slash-free names and the configured MODEL_CONFIG_DIR.
+    if "/" not in name and os.path.exists(
+        os.path.join(MODEL_CONFIG_DIR, f"{name}.json")
+    ):
+        return read_model_profile(name)
     try:
         entries = sorted(os.listdir(MODEL_CONFIG_DIR))
     except OSError:
