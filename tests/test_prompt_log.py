@@ -224,6 +224,8 @@ def test_archive_record_shapes(monkeypatch):
     assert rec0["prior_block_text"] is None
     assert rec["raw_response"].endswith("[TRUNCATED]")
     assert rec["parsed"]["verdict"] == "LONG"
+    assert isinstance(rec["parsed"]["reasoning"], str)
+    assert rec["parsed"]["reasoning"] == "r" * 2000 + "…[TRUNCATED]"
     assert len(rec["parsed"]["reasoning"]) <= 2012  # 2000 + marker
 
     dl = R._archive_record(coin="BTC", perception={"id": "p1"}, role="duelist",
@@ -231,3 +233,39 @@ def test_archive_record_shapes(monkeypatch):
                            raw_response="resp", parsed=parsed)
     assert dl["system_prompt"] is None and dl["user_message"] is None
     assert dl["raw_response"] == "resp"
+
+
+def test_archive_record_completeness_flags(monkeypatch):
+    from hermes_trader.agents import research as R
+
+    class _C:
+        def get(self, k, default=None):
+            return {"max_prompt_chars": 50, "max_response_chars": 30}.get(k, default)
+
+    monkeypatch.setattr(prompt_log, "_cfg", lambda: _C())
+    monkeypatch.setattr(R, "read_agent_config", lambda: {"mode": "LIVE"})
+    parsed = {"verdict": "PASS", "confidence": 0.2}
+    common = {
+        "coin": "BTC", "perception": {"id": "p", "mid": 1.0,
+                                      "composite_score": 42},
+        "role": "primary", "model": "m", "parsed": parsed,
+    }
+    clipped = R._archive_record(
+        **common, system_prompt="s" * 100, user_message="u" * 100,
+        raw_response="x" * 100,
+    )
+    assert clipped["request_complete"] is False
+    assert clipped["request_truncated"] is True
+    assert clipped["response_complete"] is False
+    assert clipped["response_truncated"] is True
+    assert clipped["user_message"].endswith("[TRUNCATED]")
+
+    typed_blob = json.dumps({"state": {}, "questions": {}})
+    typed = R._archive_record(
+        **common, system_prompt=None, user_message=typed_blob,
+        raw_response="{}",
+    )
+    assert typed["request_complete"] is True
+    assert typed["request_truncated"] is False
+    assert typed["response_complete"] is True
+    assert typed["response_truncated"] is False

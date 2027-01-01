@@ -441,7 +441,6 @@ def test_strict_confidence_aliases_are_canonicalized():
         "counter_regime_shadow_admission": {
             "confBar": 0.95, "neutralLowConfMax": 0.96,
         },
-        "abstention_veto_gate": {"escapeMinConf": 0.97},
     })
     assert normalized["counter_regime_min_conf"] == 0.91
     assert normalized["crowded_with_min_conf"] == 0.92
@@ -451,7 +450,6 @@ def test_strict_confidence_aliases_are_canonicalized():
     assert normalized["counter_regime_shadow_admission"]["conf_bar"] == 0.95
     assert normalized["counter_regime_shadow_admission"][
         "neutral_low_conf_max"] == 0.96
-    assert normalized["abstention_veto_gate"]["escape_min_conf"] == 0.97
     assert "counterRegimeMinConf" not in normalized
     assert "minConf" not in normalized["chronos3_mismatch_gate"]
 

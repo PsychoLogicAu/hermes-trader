@@ -215,33 +215,3 @@ def _veto_cfg():
         "duelist_veto_gate": {"enabled": True, "shadow_mode": True,
                               "min_conf": 0.9, "min_composite": 60},
     }
-
-
-def test_eval_gates_fallback_bar_from_config(seat_dir):
-    _write_profile(seat_dir, "seat-x.json", model="seat-x")
-    out = eval_all_gates(_veto_ctx(0.75), _veto_cfg())
-    v = out["results"]["duelist_veto"]
-    assert v["pass"] is True and v.get("shadow_would_block") is True
-    assert "conf 0.75 < 0.90" in v["reason"]
-
-
-def test_eval_gates_profile_escapes_at_seat_bar(seat_dir):
-    # Owner call (t_623a4dcf): the veto's conviction-escape bar lives in the
-    # PRIMARY-engine profile as an independent gate_bars key — its conf is
-    # the primary's, not the duelist's.
-    _write_profile(seat_dir, "seat-x.json", model="seat-x", gate_bars={
-        "duelist_veto_gate": {"min_conf": 0.70}})
-    out = eval_all_gates(_veto_ctx(0.75), _veto_cfg())
-    v = out["results"]["duelist_veto"]
-    assert v["pass"] is True and not v.get("shadow_would_block")
-
-
-def test_eval_gates_profile_bar_prints_effective_in_reason(seat_dir):
-    _write_profile(seat_dir, "seat-x.json", model="seat-x", gate_bars={
-        "duelist_veto_gate": {"min_conf": 0.70}})
-    out = eval_all_gates(_veto_ctx(0.60), _veto_cfg())
-    v = out["results"]["duelist_veto"]
-    assert v.get("shadow_would_block") is True
-    assert "conf 0.60 < 0.70" in v["reason"]
-    # gate_results dict shape unchanged (counterfactual parsers, rule 3)
-    assert set(v) <= {"pass", "reason", "shadow_would_block"}

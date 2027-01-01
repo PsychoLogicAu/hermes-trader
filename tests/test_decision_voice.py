@@ -446,81 +446,12 @@ def _patch_research_deps(monkeypatch, verdict_json):
     monkeypatch.setattr(research, "build_rvol_block", lambda c: "")
 
 
-def test_research_dormant_writes_no_dv_row(_dv_on, monkeypatch):
-    # endpoint env removed -> hook returns None, no row, primary unaffected
-    monkeypatch.delenv("LLM_DV_BASE_URL")
-    _patch_research_deps(monkeypatch, 'thinking\n{"verdict":"PASS","confidence":0.2}')
-    a = research.research("BTC", _perception())
-    assert a["verdict"] == "PASS"
-    assert a["decision_voice_at_entry"] is None
-    assert not dv.dv_file() or not __import__("os").path.exists(dv.dv_file())
 
 
-def test_research_records_dv_row(_dv_on, monkeypatch, tmp_path):
-    fake = _answers({"long": 0.65, "short": 0.05, "none": 0.30},
-                    {0: 0.0, 1: 0.05, 2: 0.25, 3: 0.55, 4: 0.15})
-
-    def fake_call(base_url, api_key, model, state, questions, timeout_s=30.0):
-        assert base_url == "http://dv.test:8080"
-        assert "close_now" not in questions  # BTC not held
-        return fake, 42, 30
-
-    monkeypatch.setattr(dv, "call_systemone", fake_call)
-    _patch_research_deps(monkeypatch, 'clean trend\n{"verdict":"LONG","confidence":0.78,"side":"long"}')
-    a = research.research("BTC", _perception())
-
-    assert a["decision_voice_at_entry"] == {
-        "model": "clef-flash", "verdict": "LONG",
-        "confidence": a["decision_voice_at_entry"]["confidence"],
-        "side": "long",
-        # Change-1 scalars must ride the whitelist (2026-08 pitfall).
-        "trap": 0.1, "close_now": None,
-    }
-    rows = [json.loads(l) for l in tmp_path.joinpath("dv.jsonl").read_text().splitlines()]
-    assert len(rows) == 1
-    r = rows[0]
-    assert r["dv_verdict"] == "LONG" and r["coin"] == "BTC"
-    assert r["perception_id"] == "pid-dv-1"
-    assert r["dv_answers"]["direction"]["probabilities"]["long"] == 0.65
-    assert r["dv_ms"] == 42 and r["dv_server_ms"] == 30
 
 
-def test_research_dv_failure_is_silent(_dv_on, monkeypatch):
-    monkeypatch.setattr(dv, "call_systemone",
-                        lambda *a, **k: (None, 10, None))
-    _patch_research_deps(monkeypatch, '{"verdict":"PASS","confidence":0.3}')
-    a = research.research("BTC", _perception())
-    assert a["verdict"] == "PASS"
-    assert a["decision_voice_at_entry"] is None
 
 
-def test_research_held_coin_asks_close(_dv_on, monkeypatch):
-    asked = {}
-
-    def fake_call(base_url, api_key, model, state, questions, timeout_s=30.0):
-        asked["held"] = "close_now" in questions
-        asked["state_held"] = "held_position" in state
-        return _answers({"long": 0.1, "short": 0.1, "none": 0.8},
-                        {0: 1.0}, close=0.8), 20, 15
-
-    monkeypatch.setattr(dv, "call_systemone", fake_call)
-    monkeypatch.setattr(research, "fetch_hl_candles", lambda *a, **k: _candles())
-    monkeypatch.setattr(research, "_fetch_funding_rate", lambda c: "0.01%/hr")
-    monkeypatch.setattr(research, "_fetch_news", lambda c: "no news")
-    monkeypatch.setattr(research, "resolve_user_address", lambda: "0xabc")
-    monkeypatch.setattr(research, "fetch_account_state", lambda user, include_hip3=False: {
-        "equity": "1000",
-        "asset_positions": [{"position": {"coin": "BTC", "szi": "0.001",
-                                          "positionValue": "50", "entryPx": "49000"}}],
-    })
-    monkeypatch.setattr(research, "_call_ai",
-                        lambda sp, um: ('{"verdict":"PASS","confidence":0.4}', None))
-    monkeypatch.setattr(research, "build_prior_call_block", lambda *a, **k: "")
-    monkeypatch.setattr(research, "build_rvol_block", lambda c: "")
-
-    a = research.research("BTC", _perception())
-    assert asked["held"] is True and asked["state_held"] is True
-    assert a["decision_voice_at_entry"]["verdict"] == "CLOSE"
 
 
 # ── observer conf calibration scalar (conf_multiplier, B.46 2026-10-16) ──
@@ -623,3 +554,248 @@ def test_build_state_setup_shadow_knob_state_stays_identical(caplog):
     assert json.dumps(off) == json.dumps(on)      # prompt bytes untouched
     lines = [r.message for r in caplog.records if "setup-shadow" in r.message]
     assert len(lines) == 1 and "tags=S1,S3,S6,S7" in lines[0]
+
+
+def test_primary_metadata_response_identity_and_legacy_fake(monkeypatch):
+    answers = _answers(
+        {"long": 0.8, "short": 0.05, "none": 0.15},
+        {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+    )
+    cfg = {
+        "base_url": "http://so.test:8080", "api_key": "",
+        "model": "configured-model", "timeout_s": 30.0,
+        "max_state_chars": dv.DEFAULT_MAX_STATE_CHARS,
+    }
+    seen = {}
+
+    def metadata_fake(base_url, api_key, model, state, questions,
+                      timeout_s=30.0, metadata=None):
+        seen["before"] = dict(metadata or {})
+        metadata["model"] = "configured-model"
+        return answers, 10, 5
+
+    monkeypatch.setattr(dv, "call_systemone", metadata_fake)
+    so = dv.systemone_primary_verdict(
+        "BTC", _perception(), _tf(), _tf(), _tf(), "0.01%/hr", "no news",
+        [], 0.5, 3, cfg,
+    )
+    assert seen["before"] == {}
+    assert so["response_model"] == "configured-model"
+    assert so["attribution_verified"] is True
+
+    def old_fake(base_url, api_key, model, state, questions, timeout_s=30.0):
+        return answers, 10, 5
+
+    monkeypatch.setattr(dv, "call_systemone", old_fake)
+    so = dv.systemone_primary_verdict(
+        "BTC", _perception(), _tf(), _tf(), _tf(), "0.01%/hr", "no news",
+        [], 0.5, 3, cfg,
+    )
+    assert so is not None
+    assert so["response_model"] is None
+    assert so["attribution_verified"] is None
+
+
+def test_real_call_adapter_passes_metadata_without_network(monkeypatch):
+    async def fake_async(base_url, api_key, model, state, questions,
+                         timeout_s, metadata=None):
+        metadata["model"] = "server-model"
+        return {"direction": {}}, 5
+
+    monkeypatch.setattr(dv, "_async_dv_call", fake_async)
+    metadata = {}
+    answers, wall_ms, server_ms = dv._call_systemone_with_metadata(
+        "http://so.test", "", "configured-model", {}, {}, 30.0, metadata,
+    )
+    assert answers == {"direction": {}}
+    assert server_ms == 5
+    assert metadata["model"] == "server-model"
+
+
+def test_typed_answer_validation_preserves_abstain_but_rejects_bad_envelopes():
+    questions = {"direction": {"type": "choice"}}
+    empty_map = dv.parse_typed_answers(
+        {"direction": {"probabilities": {}}}, "BTC", {"mid": 100}, questions
+    )
+    assert empty_map["verdict"] == "PASS"
+    assert empty_map["confidence"] == 0.0
+    for bad in (
+        {},
+        {"direction": {"probabilities": {"long": "0.9"}}},
+        {"direction": {}},
+    ):
+        with pytest.raises(ValueError):
+            if bad == {"direction": {}}:
+                dv.parse_typed_answers(
+                    bad, "BTC", {"mid": 100},
+                    {"direction": {}, "trap": {}},
+                )
+            else:
+                dv.parse_typed_answers(bad, "BTC", {"mid": 100}, questions)
+
+
+def test_typed_answer_validation_enforces_question_shapes_and_requested_keys():
+    questions = dv.build_questions(held=False, news_live=False)
+    base = _answers(
+        {"long": 0.8, "short": 0.05, "none": 0.15},
+        {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+    )
+    valid = dv.parse_typed_answers(base, "BTC", {"mid": 100}, questions)
+    assert valid["verdict"] == "LONG"
+    assert valid["confidence"] == 0.75  # unrequested legacy news_negative 0.0 is neutral
+
+    bad_answers = [
+        {**base, "direction": {"type": "choice", "noul": 0.5}},
+        {
+            **base,
+            "direction": {
+                "type": "choice", "probabilities": {"long": 0.9},
+                "choice": "long", "confidence": 0.7,
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {},
+                "score": 2.0, "confidence": 0.6, "legend": [],
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {4: 1.0},
+                "score": 4.0, "confidence": 0.6, "legend": [],
+            },
+        },
+        {**base, "news_negative": {"type": "noul", "noul": 0.8}},
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "short", "confidence": 0.7,
+            },
+        },
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "long",
+            },
+        },
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "long", "confidence": 0.7, "extra": 0.2,
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score",
+                "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 2.0, "confidence": 0.6, "legend": [], "extra": 0.2,
+            },
+        },
+        {
+            **base,
+            "news_negative": {"type": "noul", "noul": 0.0, "confidence": 0.5},
+        },
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 0.8, "short": 0.05, "none": 0.15},
+                "choice": "bogus", "confidence": 0.7,
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 2.0, "legend": [],
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 5.0, "confidence": 0.6, "legend": [],
+            },
+        },
+        {
+            **base,
+            "conviction": {
+                "type": "score", "probabilities": {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+                "score": 10**400, "confidence": 0.6, "legend": [],
+            },
+        },
+        {**base, "trap": {"type": "noul", "noul": 0.1, "confidence": 0.5}},
+        {
+            **base,
+            "direction": {
+                "type": "choice",
+                "probabilities": {"long": 10**400, "short": 0.05, "none": 0.15},
+                "choice": "long", "confidence": 0.7,
+            },
+        },
+        {**base, "foo": {"type": "noul", "noul": 0.2}},
+    ]
+    for bad in bad_answers:
+        with pytest.raises(ValueError):
+            dv.parse_typed_answers(bad, "BTC", {"mid": 100}, questions)
+    with pytest.raises(ValueError):
+        dv.parse_typed_answers(
+            {"other": {"type": "choice", "probabilities": {}}}, "BTC", {"mid": 100},
+            {"other": {"type": "choice", "criteria": {"a": "a", "b": "b"}}},
+        )
+    with pytest.raises(ValueError):
+        dv.parse_typed_answers(base, "BTC", {"mid": 100}, [])
+
+
+def test_metadata_supported_binds_the_forwarding_wrapper_signature():
+    def metadata_target(base_url, api_key, model, state, questions,
+                        timeout_s=30.0, metadata=None):
+        return {}, 10, 5
+
+    def wrapper_without_metadata(base_url, api_key, model, state, questions,
+                                timeout_s=30.0):
+        return metadata_target(base_url, api_key, model, state, questions, timeout_s)
+
+    wrapper_without_metadata.__wrapped__ = metadata_target
+
+    def wrapper_with_kwargs(*args, **kwargs):
+        return metadata_target(*args, **kwargs)
+
+    wrapper_with_kwargs.__wrapped__ = metadata_target
+
+    args = ("http://so.test", "", "configured-model", {}, {})
+    kwargs = {"timeout_s": 30.0}
+    metadata = {"model": "configured-model"}
+    assert dv._metadata_supported(
+        wrapper_without_metadata, args, kwargs, metadata
+    ) is False
+    assert dv._metadata_supported(wrapper_with_kwargs, args, kwargs, metadata) is True
+
+
+def test_primary_empty_answer_envelope_is_no_observation(monkeypatch):
+    cfg = {
+        "base_url": "http://so.test:8080", "api_key": "",
+        "model": "configured-model", "timeout_s": 30.0,
+        "max_state_chars": dv.DEFAULT_MAX_STATE_CHARS,
+    }
+
+    def fake_call(base_url, api_key, model, state, questions,
+                  timeout_s=30.0, metadata=None):
+        metadata["model"] = model
+        return {}, 10, 5
+
+    monkeypatch.setattr(dv, "call_systemone", fake_call)
+    result = dv.systemone_primary_verdict(
+        "BTC", _perception(), _tf(), _tf(), _tf(), "0.01%/hr", "no news",
+        [], 0.5, 3, cfg,
+    )
+    assert result is None

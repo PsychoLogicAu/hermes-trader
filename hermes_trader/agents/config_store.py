@@ -639,11 +639,17 @@ def read_model_profile_for_model(model_name: str) -> Dict[str, Any]:
     runs on every analysis; a seat simply having no profile is normal).
     """
     name = str(model_name or "").strip()
-    if not name or "/" in name or "\\" in name or name.startswith("."):
+    if not name or "\\" in name or name.startswith("."):
         return {}
-    if os.path.exists(os.path.join(MODEL_CONFIG_DIR, f"{name}.json")):
-        return read_model_profile(name)
     low = name.lower()
+    # A slash-bearing response model (e.g. a llama-server GGUF path) is never
+    # used as a path component; it is matched only against the fixed profile
+    # files' "model" values. Exact filename resolution remains limited to
+    # slash-free names and the configured MODEL_CONFIG_DIR.
+    if "/" not in name and os.path.exists(
+        os.path.join(MODEL_CONFIG_DIR, f"{name}.json")
+    ):
+        return read_model_profile(name)
     try:
         entries = sorted(os.listdir(MODEL_CONFIG_DIR))
     except OSError:
@@ -682,7 +688,7 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
         "gate_bars": {
             "min_ai_confidence": 0.65,
             "runner_entry_gate": {"min_short_confidence": 0.65},
-            "duelist_veto_gate": {"min_conf": 0.90}
+            "overextension_gate": {"min_conf": 0.90}
         }
 
     Precedence: the profile's gate_bars OVERRIDE the config block; the
@@ -694,8 +700,8 @@ def apply_seat_gate_bars(config: Dict[str, Any], model_name: str) -> Dict[str, A
     The lookup keys on the ANSWERING model whose conf the bar is compared
     against (same weld as the state_admission clause in risk_gates) — a bar
     that compares against a DIFFERENT seat's conf belongs in THAT seat's
-    profile (e.g. duelist_veto_gate's conviction escape is compared against
-    the primary's conf, so its bar lives in the primary-engine profile).
+    profile (for example, a primary-conviction escape bar lives in the
+    primary-engine profile).
     Distinct from the profile's entry_min_confidence /
     entry_min_short_confidence seat bars (runner-gate sub-floor admission,
     2026-10-13/16): gate_bars sets the EFFECTIVE bar itself.

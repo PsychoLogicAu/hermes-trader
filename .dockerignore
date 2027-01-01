@@ -48,6 +48,7 @@ trader-logs/
 candlestore/
 duel-logs/
 dv-logs/
+challenger-logs/
 agent-state/
 copilot_audit/
 

@@ -34,11 +34,16 @@ os.environ["HERMES_AGENT_CONFIG_FILE"] = os.path.join(_tmp, ".agent-config.json"
 os.environ["HERMES_DSL_STATE_FILE"] = os.path.join(_tmp, ".dsl-state.json")
 os.environ["HERMES_LEDGER_FILE"] = os.path.join(_tmp, "trades.jsonl")
 os.environ["HERMES_DUEL_FILE"] = os.path.join(_tmp, ".hermes-trader-duel.jsonl")
-# The model-duel feature (2026-08-25) reads LLM_DUEL_* at call time, and the
-# .env.local setdefault above leaks the live values into the test env. DELETE
-# them (not empty-string) so a dev shell or .env.local export can't make a
-# test fire a real second LLM call; a test that wants the duelist enables it
-# via monkeypatch.setenv.
-os.environ.pop("LLM_DUEL_MODEL", None)
-os.environ.pop("LLM_DUEL_BASE_URL", None)
-os.environ.pop("LLM_DUEL_API_KEY", None)
+os.environ["HERMES_CHALLENGER_FILE"] = os.path.join(_tmp, ".hermes-trader-challenger.jsonl")
+os.environ["HERMES_DV_FILE"] = os.path.join(_tmp, ".hermes-trader-dv.jsonl")
+os.environ["HERMES_PROMPT_LOG_DIR"] = os.path.join(_tmp, "prompt-log")
+os.environ["HERMES_OI_SERIES_FILE"] = os.path.join(_tmp, "oi-series.jsonl")
+# Match tests/conftest.py: an exported live candle-store path must not let a
+# test read or write the running bot's persistent database.
+os.environ.pop("HERMES_CANDLESTORE_DIR", None)
+# All LLM endpoint/key/model variables are test-inert.  Remove them AFTER
+# loading .env.local as well as from the parent environment: setdefault above
+# can otherwise reintroduce a live primary endpoint/key after this cleanup.
+for _name in tuple(os.environ):
+    if _name.startswith(("LLM_", "OPENROUTER_")):
+        os.environ.pop(_name, None)

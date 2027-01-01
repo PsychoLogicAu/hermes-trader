@@ -27,7 +27,7 @@ echo "[build] container user will be ${USER_ID}:${GROUP_ID} (host user: $(id -un
 # If a dir is missing, Docker auto-creates it as root:root on `up` and the
 # container crash-loops with PermissionError. Fix that up front.
 BAD=0
-for dir in trader-logs hf-cache agent-state duel-logs dv-logs candlestore; do
+for dir in trader-logs hf-cache agent-state challenger-logs candlestore; do
   if [ ! -d "$dir" ]; then
     echo "[build] creating $dir"
     mkdir -p "$dir"
@@ -39,7 +39,7 @@ for dir in trader-logs hf-cache agent-state duel-logs dv-logs candlestore; do
   fi
 done
 if [ "$BAD" -ne 0 ]; then
-  echo "[build] fix with: sudo chown -R ${USER_ID}:${GROUP_ID} trader-logs hf-cache agent-state duel-logs"
+  echo "[build] fix with: sudo chown -R ${USER_ID}:${GROUP_ID} trader-logs hf-cache agent-state challenger-logs"
   exit 1
 fi
 
@@ -70,10 +70,8 @@ if [ ! -f marketd-config.json ]; then
   exit 1
 fi
 
-# Pre-create the duel log file so the container's append writes never race a
+# Pre-create the paired challenger log so append writes never race a
 # fresh-inode creation (same rationale as the directory pre-flight above).
-touch duel-logs/hermes-trader-duel.jsonl
-# Same for the decision-voice shadow log (clef-gate accrual; HERMES_DV_FILE).
-touch dv-logs/hermes-trader-dv.jsonl
+touch challenger-logs/hermes-trader-challenger.jsonl
 
 docker compose build "$@" --build-arg USER_ID="$USER_ID" --build-arg GROUP_ID="$GROUP_ID" hermes-trader

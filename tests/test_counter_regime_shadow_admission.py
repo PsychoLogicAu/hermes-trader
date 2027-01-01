@@ -34,7 +34,7 @@ _FULL_GATE_KEYS = (
     "market_regime", "news", "chronos_mismatch", "chronos_tail_trigger",
     "chronos3_tail_trigger", "chronos3_mismatch", "tail_spread_cmp",
     "band_counter_breach", "breakout_direction", "crowded_mover",
-    "mild_tape_long", "overextension", "duelist_veto", "abstention_veto",
+    "mild_tape_long", "overextension",
     "forecast_agreement_veto", "timesfm_mismatch", "timesfm_tail_trigger",
     "tirex_tail_trigger", "timestral_tail_trigger", "quiet_tape",
 )

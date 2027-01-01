@@ -278,27 +278,6 @@ class GateContext:
         tirex_q90_path_pct: Optional[List[float]] = None,
         timestral_q10_path_pct: Optional[List[float]] = None,
         timestral_q90_path_pct: Optional[List[float]] = None,
-        duelist_verdict: Optional[str] = None,
-        # The DUELIST's own confidence (t_848eb1c4). The live
-        # duelist_veto_gate never reads it — it is keyed on OPPOSITE-SIDE
-        # disagreement and escapes on the PRIMARY's conf. It is here for
-        # abstention_veto_gate, whose key is the second voice's conf on its
-        # own non-committal answer (measured 2026-11-06/07: the veto signal
-        # is CEILING-keyed — the value sits in LOW-conf abstentions, and a
-        # conf floor destroys the edge). Sourced from the same
-        # `duelist_at_entry` snapshot as duelist_verdict (research.py);
-        # default None = byte-identical for every other construction site,
-        # and the gate fails open on it.
-        duelist_confidence: Optional[float] = None,
-        # Which duelist SEAT answered — the model name in the duel row
-        # (`duelist_at_entry.model`). Under a seat-backup
-        # (`llm.duelist.fallback`, t_848eb1c4) that is not necessarily the seat
-        # the config names, and a confidence CEILING is compared against the
-        # SECOND voice's own conf, so by the t_623a4dcf bar-ownership rule the
-        # ceiling is looked up in THIS seat's model profile. None = seat unknown
-        # → config block only (byte-identical for every other construction
-        # site).
-        duelist_model: Optional[str] = None,
         # Cohort admission (B.46): with-the-signal vwap entries carry the
         # cohort tag + answering model so the classic confidence gate can
         # apply the same model+cohort admission as the runner gate.
@@ -426,16 +405,6 @@ class GateContext:
         # and the tirex mirror on the SAME executed entries.
         self.timestral_q10_path_pct = timestral_q10_path_pct
         self.timestral_q90_path_pct = timestral_q90_path_pct
-        # The A/B duelist's verdict at entry (LONG / SHORT / PASS / None),
-        # carried from research.py's `duelist_at_entry` snapshot via
-        # maybe_execute. None = the duelist is disabled or failed — the
-        # veto has no opinion and passes.
-        self.duelist_verdict = duelist_verdict
-        # The duelist's OWN confidence (None = no verdict / older duel row).
-        # Consumed only by abstention_veto_gate; duelist_veto_gate ignores
-        # it (it escapes on the PRIMARY's conf).
-        self.duelist_confidence = duelist_confidence
-        self.duelist_model = duelist_model
         self.cohort_tag = cohort_tag
         self.primary_model = primary_model
         self.daily_move_pct = daily_move_pct
@@ -455,15 +424,14 @@ class GateContext:
 
 
 def _validate_decision_profile_snapshot(snapshot: Any) -> Optional[str]:
-    """Validate the complete handoff required by a nested gate evaluation."""
+    """Validate the complete primary-profile handoff for nested evaluation."""
     if not isinstance(snapshot, dict):
         return "missing_or_invalid_decision_profile_snapshot"
     config = snapshot.get("config")
     if not isinstance(config, dict) or not config:
         return "decision_profile_snapshot_config_invalid"
-    for key in ("primary_profile", "duelist_profile"):
-        if not isinstance(snapshot.get(key), dict):
-            return f"decision_profile_snapshot_{key}_invalid"
+    if not isinstance(snapshot.get("primary_profile"), dict):
+        return "decision_profile_snapshot_primary_profile_invalid"
     floor = snapshot.get("confidence_floor")
     # Direct snapshot floors remain numeric-only; valid numeric strings are a
     # resolver/profile input concern, not a reason to broaden this boundary.
@@ -474,12 +442,6 @@ def _validate_decision_profile_snapshot(snapshot: Any) -> Optional[str]:
     # non-finite values, overflow, and nonzero underflow are invalid.
     if floor_value is None:
         return "decision_profile_snapshot_confidence_floor_invalid"
-    decision_voice_gate = config.get("decision_voice_gate")
-    if isinstance(decision_voice_gate, dict) and bool(
-            decision_voice_gate.get("enabled", False)):
-        slot = snapshot.get("decision_voice_slot")
-        if not isinstance(slot, dict) or not slot:
-            return "decision_profile_snapshot_decision_voice_slot_invalid"
     return None
 
 
@@ -2881,7 +2843,7 @@ _COUNTER_REGIME_SHADOW_REQUIRED_RESULT_KEYS = frozenset((
     "market_regime", "news", "chronos_mismatch", "chronos_tail_trigger",
     "chronos3_tail_trigger", "chronos3_mismatch", "tail_spread_cmp",
     "band_counter_breach", "breakout_direction", "crowded_mover",
-    "mild_tape_long", "overextension", "duelist_veto", "abstention_veto",
+    "mild_tape_long", "overextension",
     "forecast_agreement_veto", "timesfm_mismatch", "timesfm_tail_trigger",
     "tirex_tail_trigger", "timestral_tail_trigger", "quiet_tape",
 ))
@@ -4660,259 +4622,6 @@ def band_counter_breach_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> Gate
     return {"pass": False, "reason": reason}
 
 
-def duelist_veto_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
-    """Duelist-veto conviction gate (SHADOW by default).
-
-    The fifth member of the shadow-gate house pattern. When the primary
-    issues a DIRECTIONAL call (LONG/SHORT) and the A/B duelist — a second
-    model answering the same research prompt — takes the OPPOSITE side,
-    the entry is vetoed unless it clears the elevated-conviction bar
-    (conf >= `min_conf` OR composite >= `min_composite`). History: the gate
-    shipped keyed on the duelist's PASS as abstention, validated by the
-    2026-08-31 48h replay (removed 12 of 41 entries, net +$1.83 vs the
-    −$2.72 baseline). The 2026-09-03 re-key moved the trigger from PASS to
-    explicit VETO; when the chat-era VETO verdict was retired (2026-10-19)
-    that trigger went with it — the gate now keys on OPPOSITE-SIDE
-    disagreement only. The replay numbers above belong to the old keys and
-    DO NOT transfer.
-
-    The veto is deliberately STRICT by default (no conviction-escape): the
-    48h replay's +$1.83 result was computed with the strict rule, and an
-    escape bar (conf >= 0.90) would have changed the count because several
-    vetoed entries ran at 0.82. `min_conf` / `min_composite` therefore
-    implement the "deliberately conservative" escape — set them high to let
-    strong-conviction entries override a duelist objection.
-
-    SHADOW MODE: with `shadow_mode` true (default, and how it ships) the
-    gate STRUCTURALLY returns pass=True and only carries a
-    `shadow_would_block` marker, which the executor logs loudly next to the
-    other shadow gates (`[gate][SHADOW] duelist_veto WOULD HAVE BLOCKED …`).
-    The executed-trade result dict carries the full `gate_results`, so the
-    marker lands in the session log's `execute` event and the
-    `Trade result:` log line for free — joinable to the ledger (by
-    analysis_id/coin/side) and to the duel JSONL (by ts/coin).
-
-    Fail-safes (no-opinion pass): disabled; duelist verdict absent (the
-    duelist is disabled or the second LLM call failed); the duelist AGREES
-    (its verdict matches the primary's side) or ABSTAINS NEUTRALLY with PASS.
-    A data gap can never block a trade.
-
-    RE-KEYED 2026-09-03 (operator decision): the veto used to fire on the
-    duelist's PASS — treating every abstention as an objection. With VETO
-    then a first-class verdict ("this setup is a trap — avoid like the
-    plague"), PASS was redefined in the prompt as *neutral* abstention, and
-    the gate fired on EXPLICIT VETO (or an opposite-side call) instead.
-    SUPERSEDED 2026-10-19: the chat-era VETO verdict was retired (not in
-    the prompt, not parsed), so the explicit-VETO trigger went with it —
-    opposite-side disagreement remains the only veto shape.
-    Motivation (historical): the 2026-09-03 headroom replay (32 trades since the
-    Qwen2.5-Coder-7B anchor) found the PASS-keyed veto blocking 27/32 entries
-    — a flow-reducer whose blocked cohort was net +$0.57, i.e. flipping it
-    live would have LOST money, because bare PASS carried no quality
-    information (the duelist PASSed ~84% of everything). An explicit NO was
-    the objection; PASS just means "nothing excited me".
-    """
-    cfg = gate_cfg or {}
-    if not bool(cfg.get("enabled", False)):
-        return {"pass": True}
-    dl = ctx.duelist_verdict
-    if not dl:
-        return {"pass": True}
-    dl_upper = str(dl).upper()
-    # The veto only fires when the duelist would trade AGAINST the primary's
-    # entry. A PASS primary never reaches this gate (route_verdict routes
-    # PASS to "none" unless a force-execute hint fires, in which case the
-    # force path re-evaluates every gate — including this one — on the
-    # upgraded side).
-    if (ctx.trade_side == "long" and dl_upper == "SHORT") or \
-         (ctx.trade_side == "short" and dl_upper == "LONG"):
-        # The duelist took the OPPOSITE side — it doesn't just object to this
-        # entry, it would trade against it. The veto shape (kept from the
-        # pre-2026-09-03 rule: an explicit directional disagreement).
-        pass
-    else:
-        # The duelist AGREES with the primary (same side), ABSTAINS neutrally
-        # (PASS — "not excited" != "avoid"), or the verdict is unrecognised
-        # (incl. the retired VETO token) — no objection, pass.
-        return {"pass": True}
-    min_conf = float(cfg.get("min_conf", 0.90) or 0.90)
-    min_composite = float(cfg.get("min_composite", 60.0) or 60.0)
-    if ctx.confidence >= min_conf or ctx.composite_score >= min_composite:
-        return {"pass": True}
-    reason = (f"duelist_veto ({ctx.trade_side} entry, duelist said "
-              f"{dl_upper}; conf {ctx.confidence:.2f} < {min_conf:.2f}, "
-              f"composite {ctx.composite_score:.1f} < {min_composite:.0f})")
-    if bool(cfg.get("shadow_mode", True)):
-        return {"pass": True, "reason": reason, "shadow_would_block": True}
-    return {"pass": False, "reason": reason}
-
-
-# Per-day would-block tally for abstention_veto_gate's flow cap. Module
-# state keyed by UTC date (trade logs are UTC, so the day boundary matches
-# the ledger's); the key rolls over by itself, so no cleanup task exists.
-# Tests reset it directly (tests/test_abstention_veto_gate.py).
-_abstention_veto_blocks: Dict[str, int] = {}
-
-
-def abstention_veto_gate(ctx: GateContext, gate_cfg: Dict[str, Any]) -> GateResult:
-    """Second-voice ABSTENTION veto (shadow-only as shipped, t_848eb1c4).
-
-    The other duelist gate — `duelist_veto_gate` — can only object when the
-    second model takes the OPPOSITE side. Measured 2026-11-06/07 on the
-    2026-10-20→11-06 window (72 executed entries, two full 205-scan passes,
-    qwen3.8-flash-next-iq3_s answering the duelist prompt): OPPOSITE-side
-    disagreement was **0/72 in BOTH passes**. What that voice actually does
-    is DECLINE to endorse the entry — and the veto value sits in its
-    LOW-confidence declines. This gate keys on exactly that.
-
-    KEY (ceiling, not floor): it fires when the duelist's own confidence in
-    its non-committal answer is `<= max_confidence`. A conf FLOOR is the
-    house pattern and it is WRONG here — it inverts this signal: pass1
-    `>= 0.55` fired 12× and netted **−$2.19**, while the 0.55 CEILING fired
-    42× at **+$21.22** (pass2: 44×, +$18.17; all four half-windows positive
-    in both passes, 40/46 rule-set overlap). Read it as "the second voice
-    was not even sure it was right to shrug".
-
-    ESCAPE (primary conviction, checked FIRST so its marker wins): the entry
-    passes when the PRIMARY's conf ≥ `escape_min_conf` OR its composite ≥
-    `escape_min_composite` — the same conviction-override shape as
-    `duelist_veto_gate`. With escape at 0.78/60 the flow cut drops from
-    58–61% of entries to 32–49% while keeping +$15–16 of the gross.
-
-    FLOW CAP (`max_blocks_per_day`, 0/absent = uncapped): the uncapped rule
-    vetoes over half the book, which is a flow-reducer long before it is an
-    edge. The counter is bumped for every would-block — INCLUDING shadow
-    ones — so the accrued cohort is what a live flip would actually have
-    blocked; a suppression is marked `via: "flow-cap"` and stays greppable.
-
-    SIZE OF THE PRIZE (why this ships shadow-only): most of the gross is
-    "the primary was already unconvincing" — the sub-0.65 admissions the
-    L0 config fix already closed (−$16.29 of the −$24.03 cohort book). The
-    voice's MARGINAL value is +$4.93 (pass1) / +$1.88 (pass2), i.e. 1–2
-    trades at the $2.52 risk unit: inside noise at n=72. Score any future
-    flip MARGINAL-over-L0, CI-excludes-0 in both passes, 4/4 half-window
-    signs, enrichment ≥1.15×, winners-forgone ≤60%, reject if one coin
-    carries it (XMR alone cost −8.6R in all three qwen arms), and on a
-    SECOND accrual window — the same abstention-keyed shape LOST money in
-    the 2026-09-03 headroom replay (blocked 27/32, blocked cohort +$0.57),
-    so the sign is regime-dependent. Evidence trail: t_4432a31a comments
-    9–12, skill `hermes-trader-llm-model-comparison` →
-    references/second-voice-veto-shape.md, scratch/_veto_rule_spec.md.
-
-    VERDICT SEMANTICS: "non-agreeing" = the duelist's answer is not the
-    entry's own side. OPPOSITE-side disagreement is delegated to
-    `duelist_veto_gate` (the two gates' would-block cohorts stay
-    separately attributable, so promoting one never double-counts the
-    other). Everything else — PASS (the abstention token), CLOSE, an
-    unrecognised token — counts as a declined endorsement. Cohort disjointness
-    is provable for the live parser: `duelist_veto_gate`'s only remaining
-    trigger is opposite-side, because the chat-era first-class VETO verdict
-    was retired 2026-10-19 (650726a, "not in the prompt, not parsed"), so no
-    chat seat can emit the token this gate would double-count. (docs/CONFIG.md
-    still describes the VETO shape in its 2026-09-03 sections — stale prose,
-    tracked on the board, not a live trigger.)
-
-    Fail-safes (a data gap can never block): gate disabled; no duelist
-    verdict; NO duelist confidence (the field is new — a duel row written
-    before it existed, or a seat whose parser never emitted one); conf not
-    coercible to float; conf at parse_verdict's `0.0` MASK (an unparseable or
-    truncated answer arrives as PASS + conf 0.0, which would otherwise read as
-    the strongest possible veto — `via: "parse-mask"`). Passing results carry
-    a `via` marker (agree / opposite-side / conviction-escape / above-ceiling /
-    flow-cap / parse-mask) so the accrued corpus can separate "why it passed"
-    without re-running the rule.
-
-    SHADOW MODE (the shipped posture): with `shadow_mode` true (default)
-    the gate STRUCTURALLY returns pass=True and carries
-    `shadow_would_block`; the executor logs it loudly
-    (`[gate][ABSTENTION-VETO][SHADOW] WOULD HAVE BLOCKED …`) and the marker
-    rides the `gate_results` dict into the session-log `execute` event and
-    the `Trade result:` line — joinable to the ledger by analysis_id/coin/
-    side and to the duel JSONL by ts/coin. That accrual surface IS the
-    deliverable; no live flip is implied.
-    """
-    cfg = gate_cfg or {}
-    if not bool(cfg.get("enabled", False)):
-        return {"pass": True}
-    dl = ctx.duelist_verdict
-    if not dl:
-        return {"pass": True}
-    if ctx.duelist_confidence is None:
-        # No confidence recorded for this duel (a duel row written before
-        # the field existed, or a seat whose answer carried none): the voice
-        # has no measurable conviction, which is NOT an objection.
-        return {"pass": True}
-    try:
-        dl_conf = float(ctx.duelist_confidence)
-    except (TypeError, ValueError):
-        return {"pass": True}
-    if dl_conf <= 0.0:
-        # parse_verdict's MASK, not a measurement: an answer with no parseable
-        # final JSON comes back verdict="PASS" + confidence=0.0
-        # (research.py:1862-1863). PASS counts as a declined endorsement here,
-        # so without this guard a truncated or unparseable answer registers as
-        # the STRONGEST possible abstention (0.0 is the minimum conf) and even
-        # consumes a flow-cap slot. The mask is indistinguishable from a model
-        # reporting literal zero conviction — parse_verdict exposes no parse-ok
-        # flag — so the safe reading wins: an unmeasured conviction is not an
-        # objection. Corpus-side tell: such a row also loses its whole bracket,
-        # so duelist_stop_px/tp_px are both null (see research._px_or_none).
-        return {"pass": True, "via": "parse-mask"}
-    dl_upper = str(dl).upper()
-    side_upper = str(ctx.trade_side or "").upper()
-    if dl_upper == side_upper:
-        return {"pass": True, "via": "agree"}
-    if {dl_upper, side_upper} == {"LONG", "SHORT"}:
-        # The duelist would trade AGAINST this entry — that objection is
-        # duelist_veto_gate's job, not this gate's.
-        return {"pass": True, "via": "opposite-side"}
-    esc_conf = float(cfg.get("escape_min_conf", 0.78) or 0.78)
-    esc_comp = float(cfg.get("escape_min_composite", 60.0) or 60.0)
-    if ctx.confidence >= esc_conf or ctx.composite_score >= esc_comp:
-        return {"pass": True, "via": "conviction-escape"}
-    max_conf_raw = cfg.get("max_confidence", 0.55)
-    if max_conf_raw is None:
-        # An explicit `max_confidence: null` from a SEAT profile (see
-        # eval_all_gates' seat-keyed override): this voice has no fitted
-        # ceiling, and borrowing a bar measured on another seat's confidence
-        # distribution would fabricate a cohort. Fail open, separately
-        # greppable.
-        return {"pass": True, "via": "no-seat-bar",
-                "bar_source": cfg.get("bar_source", "seat-profile-null")}
-    max_conf = float(max_conf_raw or 0.55)
-    bar_source = str(cfg.get("bar_source", "config-block"))
-    if dl_conf > max_conf:
-        return {"pass": True, "via": "above-ceiling", "bar_source": bar_source}
-    reason = (f"abstention_veto ({ctx.trade_side} entry, duelist said "
-              f"{dl_upper} at conf {dl_conf:.2f} <= {max_conf:.2f} "
-              f"[seat {ctx.duelist_model or 'unspecified'} bar={bar_source}]; primary "
-              f"conf {ctx.confidence:.2f} < {esc_conf:.2f}, composite "
-              f"{ctx.composite_score:.1f} < {esc_comp:.0f})")
-    cap = int(cfg.get("max_blocks_per_day", 0) or 0)
-    if cap > 0:
-        day = time.strftime("%Y-%m-%d", time.gmtime())
-        blocks = _abstention_veto_blocks
-        if getattr(ctx, "require_config_snapshot", False):
-            # A nested observation must not advance the live flow-cap book.
-            # Keep a decision-local copy for this evaluation instead.
-            blocks = getattr(ctx, "_probe_abstention_blocks", None)
-            if not isinstance(blocks, dict):
-                blocks = dict(_abstention_veto_blocks)
-                ctx._probe_abstention_blocks = blocks
-        if blocks.get(day, 0) >= cap:
-            return {"pass": True, "via": "flow-cap",
-                    "reason": f"abstention_veto suppressed by flow cap "
-                              f"({cap}/day): {reason}"}
-        blocks[day] = blocks.get(day, 0) + 1
-    # `bar_source` rides the result (not just the reason prose) because the
-    # accrual is read from gate_results JSON: with a seat-backup the two
-    # cohorts are priced by different bars and must stay separable.
-    if bool(cfg.get("shadow_mode", True)):
-        return {"pass": True, "reason": reason, "bar_source": bar_source,
-                "shadow_would_block": True}
-    return {"pass": False, "reason": reason, "bar_source": bar_source}
-
-
 def _quiet_tape_variant(
     name: str,
     label: str,
@@ -5985,53 +5694,6 @@ def eval_all_gates(
     # per-decision join vars for the threshold/conf/crowdedness sweeps.
     results["overextension"] = overextension_gate(
         ctx, effective_config.get("overextension_gate") or {})
-    # Duelist veto: the A/B duelist's OPPOSITE-SIDE call on the primary's
-    # directional entry (re-keyed 2026-09-03 to explicit VETO; the explicit-
-    # VETO trigger retired 2026-10-19 with the chat-era VETO verdict —
-    # opposite-side only now, and a neutral PASS never objected anyway).
-    # Strict veto (no escape by default); shadow
-    # until the operator flips shadow_mode to false. Passes when the duelist
-    # has no verdict (disabled / failed) or AGREES with the primary — a data
-    # gap can never block a trade.
-    results["duelist_veto"] = duelist_veto_gate(
-        ctx, effective_config.get("duelist_veto_gate") or {})
-    # Second-voice ABSTENTION veto (t_848eb1c4): the duelist DECLINED to
-    # endorse the entry and was unsure of its own shrug (its conf <= the
-    # ceiling), unless the primary's own conviction escapes it. The
-    # opposite-side shape above can never fire for this voice (0/72 in both
-    # measurement passes), so this is the gate that actually sees it.
-    # Shadow as shipped — the marker in gate_results IS the accrual.
-    #
-    # Seat-keyed ceiling (t_848eb1c4, option B): `max_confidence` is compared
-    # against the SECOND voice's own conf, so by the t_623a4dcf bar-ownership
-    # rule it belongs in THAT seat's model profile —
-    # `gate_bars.abstention_veto_gate.max_confidence`. With a seat-backup
-    # (`llm.duelist.fallback`) the answering seat can change mid-run, and a
-    # borrowed ceiling silently mis-prices the cohort: measured 2026-11-07 over
-    # the live duel log, ceiling 0.55 selects ~40% of qwen3.8-flash-next's
-    # non-agreeing answers but ~99% of Spark-X2.6's (44,017 of 44,592 — its
-    # abstention conf mass sits at 0.20/0.30/0.35/0.42), which degenerates into
-    # the flat PASS-keyed shape that LOST money in the 2026-09-03 headroom
-    # replay. ONLY the ceiling travels with the seat: the escape bars compare
-    # the PRIMARY's conf (they stay in the config block / the primary seat's
-    # profile) and `max_blocks_per_day` is book-wide. A seat profile may also
-    # say `max_confidence: null` = "no fitted ceiling for this voice" → the gate
-    # fails open with via: "no-seat-bar" instead of borrowing a bar. The result
-    # carries `bar_source` ("config-block" / "duelist-seat-profile") so the
-    # accrued cohorts are separable by which bar priced them.
-    av_cfg = dict(effective_config.get("abstention_veto_gate") or {})
-    if ctx.duelist_model:
-        if require_snapshot:
-            dl_profile = profile_snapshot["duelist_profile"]
-        else:
-            dl_profile = read_model_profile_for_model(str(ctx.duelist_model)) or {}
-        dl_bars = dl_profile.get("gate_bars")
-        if isinstance(dl_bars, dict) and isinstance(dl_bars.get("abstention_veto_gate"), dict):
-            seat_bars = dl_bars["abstention_veto_gate"]
-            if "max_confidence" in seat_bars:
-                av_cfg["max_confidence"] = seat_bars["max_confidence"]
-                av_cfg["bar_source"] = "duelist-seat-profile"
-    results["abstention_veto"] = abstention_veto_gate(ctx, av_cfg)
     # Forecast-agreement tail veto: chronos AND timesfm both adverse. Shadow
     # until shadow_mode is flipped (2026-09-02 sweep: the AND shape is the
     # most split-half-robust veto cell). Passes when either model's paths

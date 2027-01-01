@@ -36,6 +36,8 @@ os.environ["HERMES_DUEL_FILE"] = os.path.join(_tmp, ".hermes-trader-duel.jsonl")
 # read at import time and research() calls the hook, so an unset var would
 # let a test write rows into the live ~/.hermes-trader-dv.jsonl.
 os.environ["HERMES_DV_FILE"] = os.path.join(_tmp, ".hermes-trader-dv.jsonl")
+# Log-only systemone challenger accrual is isolated the same way.
+os.environ["HERMES_CHALLENGER_FILE"] = os.path.join(_tmp, ".hermes-trader-challenger.jsonl")
 # 2026-11-15: the persistent candle store (candlestore.py, harvested by
 # hl_client.fetch_hl_candles) — isolation by ABSENCE: the mount env unset
 # guarantees no test can write into the live ./candlestore/ dir even if the
@@ -55,12 +57,12 @@ os.environ["HERMES_OI_SERIES_FILE"] = os.path.join(_tmp, "oi-series.jsonl")
 # exported, any test touching research() would fire a second (real) LLM call.
 # DELETE (not empty-string) so a dev-shell export can't leak through — a test
 # that wants the duelist enables it via monkeypatch.setenv.
-os.environ.pop("LLM_DUEL_MODEL", None)
-# 2026-10-07: same force-off for the decision-voice observer — with
-# LLM_DV_BASE_URL exported in the dev shell, any test touching research()
-# would fire a real /v1/systemone call.
-os.environ.pop("LLM_DV_BASE_URL", None)
-os.environ.pop("LLM_DV_API_KEY", None)
+# Keep the root conftest's environment isolation in sync.  Remove every LLM
+# endpoint/key/model variable, including the generic primary and OpenRouter
+# names; tests enable their own synthetic endpoints with monkeypatch afterward.
+for _name in tuple(os.environ):
+    if _name.startswith(("LLM_", "OPENROUTER_")):
+        os.environ.pop(_name, None)
 
 
 @pytest.fixture(autouse=True)

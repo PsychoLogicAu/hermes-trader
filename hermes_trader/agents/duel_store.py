@@ -477,7 +477,10 @@ def fallback_duelist_config() -> Optional[Dict[str, Any]]:
 
 
 def duelist_config(seat: str = "primary") -> Dict[str, Any]:
-    """The duelist endpoint, resolved from the agent config's `llm` block
+    """Historical/unwired duelist endpoint resolver — retained for legacy
+    helpers, never routed by the current SystemOne engine.
+
+    The duelist endpoint, resolved from the agent config's `llm` block
     with an env fallback (all read at CALL time).
 
     `seat="fallback"` resolves the seat-backup instead (see
@@ -544,14 +547,16 @@ def duelist_config(seat: str = "primary") -> Dict[str, Any]:
 
 
 def duelist_enabled() -> bool:
+    """Historical/unwired duelist availability check; not active routing."""
     return effective_duelist_model() is not None
 
 
 # ── Store ──────────────────────────────────────────────────────────────────
 
 def record_duel(entry: Dict[str, Any]) -> None:
-    """Append one paired-call row. Best-effort: an A/B artifact must never
-    interrupt trading, so disk errors are swallowed (session_log pattern)."""
+    """Historical duel-store artifact, retired from live routing and unwired
+    by research/executor/risk_gates. Append one paired-call row best-effort so
+    an offline A/B artifact never interrupts a caller (session_log pattern)."""
     row = {"ts": int(time.time() * 1000), **entry}
     try:
         with _log_lock:
@@ -628,8 +633,9 @@ def call_duelist(
     sampling: Optional[Dict[str, Any]] = None,
     chat_kwargs: Optional[Dict[str, Any]] = None,
 ) -> tuple:
-    """POST the SAME prompt to the duelist endpoint. Returns ``(text,
-    server_ms)`` — the raw text plus the model server's self-reported
+    """Historical duelist endpoint helper, retired from live routing and
+    unwired by research/executor/risk_gates. POST the same prompt; returns
+    ``(text, server_ms)`` — the raw text plus the model server's self-reported
     processing time (None when the backend doesn't send ``timings``) —
     with ``("", None)`` on ANY failure. NEVER raises: a duelist outage must
     not cost the primary's verdict. Same shape as research._async_do_call
@@ -882,8 +888,10 @@ def call_duelist_with_fallback(
     user_message: str,
     timeout_s: float = 120.0,
 ) -> tuple:
-    """Put the prompt to the named duelist seat; if it yields no answer, try the
-    seat-backup. Returns ``(text, server_ms, meta)`` and NEVER raises.
+    """Historical duelist seat-backup helper, retired from live routing and
+    unwired by research/executor/risk_gates. Put the prompt to the named duelist
+    seat; if it yields no answer, try the seat-backup. Returns ``(text,
+    server_ms, meta)`` and NEVER raises.
 
     ``meta`` is the attribution the duel row and the veto need:
       ``seat``            "primary" | "fallback" | None (both failed)
@@ -1039,7 +1047,11 @@ def _latency_stats(vals: List[Optional[float]]) -> Dict[str, Any]:
 
 
 def aggregate() -> Dict[str, Any]:
-    """The A/B report: primary vs duelist, scored on the SAME realized trades.
+    """Historical/unwired primary-vs-duelist A/B report helper; the current
+    SystemOne challenger owns paired durable/prompt records, not duelist
+    aggregation.
+
+    The A/B report: primary vs duelist, scored on the SAME realized trades.
 
     Join: duel rows (perception_id) -> entry context (record_entry_context)
     -> outcome store (record_close carries duelist_at_entry when it was

@@ -76,6 +76,8 @@ pattern — an evaluation artifact, never truncated, corrupt line = one row).
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -242,8 +244,10 @@ def _dv_config() -> Optional[Dict[str, Any]]:
 
 def dv_gate_block(name: str,
                   config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Resolve a MODEL-SCOPED gate block for the decision-voice OBSERVER
-    seat from the `llm.decision_voice` slot (profile = base, inline slot
+    """Historical decision-voice observer gate helper, retired from live
+    routing and unwired by current research/executor/risk_gates. Resolve a
+    model-scoped gate block for the old observer seat from the
+    `llm.decision_voice` slot (profile = base, inline slot
     keys override), returning the named block — "trap_veto" / "close_veto"
     — as a dict; absent or malformed = {}. Owner call 2026-10-18: the
     gates' thresholds/modes travel with the model that produced the noul
@@ -496,6 +500,83 @@ def primary_engine_config() -> Dict[str, Any]:
         return dict(_LLM_ENGINE)
 
 
+def _metadata_supported(call, args, kwargs, metadata, seen=None) -> bool:
+    """Inspect a callable, including forwarding wrappers, without invoking it.
+
+    A plain ``**kwargs`` wrapper is not enough evidence: existing tests wrap
+    old fakes whose own signatures reject ``metadata``.  Look through closure
+    cells and ``__wrapped__`` first, then require an explicit metadata
+    parameter on the underlying callable.  This avoids both an incompatible
+    keyword and a retry that could duplicate a network request.
+    """
+    if seen is None:
+        seen = set()
+    if id(call) in seen:
+        return False
+    seen.add(id(call))
+    try:
+        # Bind the wrapper's OWN signature, not the __wrapped__ target signature.
+        signature = inspect.signature(call, follow_wrapped=False)
+    except (TypeError, ValueError):
+        signature = None
+
+    targets = []
+    wrapped = getattr(call, "__wrapped__", None)
+    if callable(wrapped) and wrapped is not call:
+        targets.append(wrapped)
+    closure = getattr(call, "__closure__", None)
+    code = getattr(call, "__code__", None)
+    if closure and code:
+        for cell in closure:
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(value) and value is not call:
+                targets.append(value)
+    if targets:
+        # Every underlying callable must accept metadata, and the wrapper's own
+        # signature must also bind the keyword so forwarding wrappers cannot
+        # claim support while rejecting metadata at the call boundary.
+        if not all(
+            _metadata_supported(target, args, kwargs, metadata, seen.copy())
+            for target in targets
+        ):
+            return False
+        if signature is None:
+            return False
+        try:
+            signature.bind(*args, **kwargs, metadata=metadata)
+        except TypeError:
+            return False
+        return True
+    if signature is None or "metadata" not in signature.parameters:
+        return False
+    try:
+        signature.bind(*args, **kwargs, metadata=metadata)
+    except TypeError:
+        return False
+    return True
+
+
+def _call_systemone_with_metadata(
+    base_url: str,
+    api_key: str,
+    model: str,
+    state: Dict[str, Any],
+    questions: Dict[str, Dict[str, Any]],
+    timeout_s: float,
+    metadata: Dict[str, Any],
+) -> tuple:
+    """Call the current ``call_systemone`` once, adapting old test fakes."""
+    call = call_systemone
+    args = (base_url, api_key, model, state, questions)
+    kwargs: Dict[str, Any] = {"timeout_s": timeout_s}
+    if _metadata_supported(call, args, kwargs, metadata):
+        kwargs["metadata"] = metadata
+    return call(*args, **kwargs)
+
+
 def systemone_primary_verdict(
     coin: str,
     perception: Dict[str, Any],
@@ -515,8 +596,9 @@ def systemone_primary_verdict(
     verdict_from_answers (whose output is parse_verdict-shaped, so every
     downstream gate/sizing/executor site is engine-agnostic).
 
-    Returns {"parsed", "answers", "request_json", "wall_ms", "server_ms"}
-    on success, None on ANY call failure — the CALLER owns the fallback
+    Returns {"parsed", "answers", "request_json", "wall_ms", "server_ms",
+    "response_model", "attribution_verified"} on success, None on ANY call
+    failure — the CALLER owns the fallback
     policy (owner call 2026-10-13: failure-PASS + ai_down, NO LLM
     fallback, so the 27B stays unloaded). NEVER raises: call_systemone
     already swallows every transport fault and returns (None, ms, None).
@@ -561,14 +643,29 @@ def systemone_primary_verdict(
         )
     questions = build_questions(held, news_live=_news_live(news), doctrine=doctrine,
                                 recovery_guard=recovery_guard)
-    answers, wall_ms, server_ms = call_systemone(
+    metadata: Dict[str, Any] = {}
+    answers, wall_ms, server_ms = _call_systemone_with_metadata(
         cfg["base_url"], cfg["api_key"], cfg["model"], state, questions,
-        timeout_s=cfg["timeout_s"],
+        timeout_s=cfg["timeout_s"], metadata=metadata,
     )
     if answers is None:
         return None
-    parsed = verdict_from_answers(answers, coin, perception)
-    parsed.pop("_answers", None)  # raw probs go to the archive, not the analysis
+    response_model = metadata.get("model")
+    attribution_verified = (
+        response_model == cfg["model"]
+        if isinstance(response_model, str) and response_model.strip()
+        else None
+    )
+    try:
+        raw_parsed = parse_typed_answers(answers, coin, perception, questions)
+    except Exception as exc:  # noqa: BLE001 — malformed primary response is no observation
+        logger.warning(f"[research] {coin}: invalid SystemOne primary response: {exc}")
+        return None
+    raw_parsed.pop("_answers", None)  # raw probs go to the archives, not analysis
+    # Primary-only calibration and trap veto happen AFTER the raw comparison
+    # snapshot.  The challenger must be compared with the model's actual typed
+    # answer, not with a downstream gate-mutated verdict.
+    parsed = dict(raw_parsed)
 
     # Conf calibration scalar (see primary_engine_config): unit rescale of
     # the ONE confidence scalar every downstream consumer reads (entry
@@ -647,21 +744,27 @@ def systemone_primary_verdict(
                 f"({tag}) — global bar {thr:.2f} overridden, entry proceeds "
                 f"(regime={_reg})"
             )
+    request_json = json.dumps({"state": state, "questions": questions})
     return {
+        "model": cfg["model"],
+        "response_model": response_model,
+        "attribution_verified": attribution_verified,
         "parsed": parsed,
+        "raw_parsed": raw_parsed,
         "answers": answers,
-        # Self-contained rendered request (same shape as the decision_voice
-        # prompt-log rows) — archived as user_message so llm_ab_replay prep
-        # cohorts keep working unchanged.
-        "request_json": json.dumps({"state": state, "questions": questions}),
+        "state": state,
+        "questions": questions,
+        "request_json": request_json,
+        "request_sha256": hashlib.sha256(request_json.encode()).hexdigest(),
         "wall_ms": wall_ms,
         "server_ms": server_ms,
     }
 
 
 def record_dv(entry: Dict[str, Any]) -> None:
-    """Append one row. Best-effort: an eval artifact must never interrupt
-    trading (the duel-store pattern)."""
+    """Historical/unwired legacy decision-voice observer row recorder;
+    best-effort and never an active routing path.  Append one row; an eval
+    artifact must never interrupt trading (the duel-store pattern)."""
     row = {"ts": int(time.time() * 1000), **entry}
     try:
         with _log_lock:
@@ -1283,6 +1386,7 @@ def call_systemone(
     state: Dict[str, Any],
     questions: Dict[str, Dict[str, Any]],
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> tuple:
     """POST <base>/v1/systemone. Returns (answers, wall_ms, server_ms) or
     (None, wall_ms, None) on ANY failure — NEVER raises (the primary's verdict
@@ -1292,13 +1396,19 @@ def call_systemone(
     Response contract (llama.cpp server-decision / TypeSafe): {"model",
     "answers": {qid: {...}}, "usage": {input_tokens, output_tokens: 0}}.
     choice -> {choice, confidence, probabilities}; score -> {score,
-    confidence, legend, probabilities}; noul -> {noul: P(true)}."""
+    confidence, legend, probabilities}; noul -> {noul: P(true)}. When
+    ``metadata`` is supplied it receives the response's ``model`` identity;
+    the default return shape remains ``(answers, wall_ms, server_ms)``."""
     t0 = time.monotonic()
     try:
         loop = asyncio.new_event_loop()
         try:
+            call_kwargs = {"metadata": metadata} if metadata is not None else {}
             answers, server_ms = loop.run_until_complete(
-                _async_dv_call(base_url, api_key, model, state, questions, timeout_s)
+                _async_dv_call(
+                    base_url, api_key, model, state, questions, timeout_s,
+                    **call_kwargs,
+                )
             )
         finally:
             loop.close()
@@ -1316,6 +1426,7 @@ async def _async_dv_call(
     state: Dict[str, Any],
     questions: Dict[str, Dict[str, Any]],
     timeout_s: float,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> tuple:
     url = base_url.rstrip("/") + "/v1/systemone"
     body = {"model": model, "state": state, "questions": questions}
@@ -1330,6 +1441,10 @@ async def _async_dv_call(
             )
             return None, None
         data = resp.json()
+        if metadata is not None:
+            # The response model is authoritative attribution; do not infer it
+            # from the configured slot when an endpoint has been swapped.
+            metadata["model"] = data.get("model")
         answers = data.get("answers")
         if not isinstance(answers, dict) or not answers:
             logger.warning("[dv] systemone returned 200 but no answers object")
@@ -1433,6 +1548,243 @@ def verdict_from_answers(
     return out
 
 
+def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = None) -> None:
+    """Validate the typed response envelope question-by-question before mapping.
+
+    Each requested question must define a ``choice``/``score``/``noul`` shape.
+    Non-empty choice probability maps must cover exactly the question's option
+    criteria, non-empty score maps must cover exactly the ordered level range,
+    and the answer's declared type, selected option/value, confidence, and score
+    must have finite typed shapes.  The legacy mapper's complete empty direction
+    probability map remains a PASS/0 abstention; legacy unrequested
+    ``news_negative`` zero values remain neutral and cannot change ``news_risk``.
+    Unrequested non-zero extras, contradictory choice fields, and malformed
+    question objects fail closed.
+    """
+    if not isinstance(answers, dict) or not answers:
+        raise ValueError("answers must be a non-empty object")
+
+    question_map: Dict[str, Dict[str, Any]] = {}
+    if questions is not None:
+        if not isinstance(questions, dict) or not questions:
+            raise ValueError("questions must be a non-empty object")
+        question_map = questions
+        for question_id, spec in question_map.items():
+            if (
+                not isinstance(spec, dict)
+                or spec.get("type") not in {"choice", "score", "noul"}
+            ):
+                raise ValueError(f"question {question_id!r} must define a typed shape")
+        for question_id in question_map:
+            if question_id not in answers:
+                raise ValueError(f"missing answer for question {question_id!r}")
+        for question_id in answers:
+            if question_id not in question_map:
+                extra = answers[question_id]
+                if question_id != "news_negative":
+                    raise ValueError(f"answer {question_id!r} was not requested")
+                if (
+                    not isinstance(extra, dict)
+                    or set(extra.keys()) - {"type", "noul"}
+                    or "probabilities" in extra
+                    or "noul" not in extra
+                    or extra.get("type") not in (None, "noul")
+                ):
+                    raise ValueError(
+                        "unrequested news_negative answer must be a legacy zero noul"
+                    )
+                if isinstance(extra["noul"], bool) or not isinstance(
+                    extra["noul"], (int, float)
+                ):
+                    raise ValueError(
+                        "unrequested news_negative answer must be the legacy zero"
+                    )
+                try:
+                    extra_noul = float(extra["noul"])
+                except OverflowError:
+                    raise ValueError(
+                        "unrequested news_negative answer must be the legacy zero"
+                    )
+                if not math.isfinite(extra_noul) or extra_noul != 0.0:
+                    raise ValueError(
+                        "unrequested news_negative answer must be the legacy zero"
+                    )
+
+    def number(value: Any, label: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} must be a number")
+        try:
+            as_float = float(value)
+        except OverflowError:
+            raise ValueError(f"{label} must be finite and in [0, 1]")
+        if not math.isfinite(as_float) or not 0.0 <= as_float <= 1.0:
+            raise ValueError(f"{label} must be finite and in [0, 1]")
+
+    def typed_confidence(answer: Dict[str, Any], question_id: str) -> None:
+        confidence = answer.get("confidence")
+        if confidence is None:
+            raise ValueError(f"answer {question_id!r} confidence is missing")
+        number(confidence, f"answer {question_id!r} confidence")
+
+    for question_id, answer in answers.items():
+        if questions is not None and question_id not in question_map:
+            if question_id == "news_negative":
+                continue
+            raise ValueError(f"answer {question_id!r} was not requested")
+        if not isinstance(answer, dict):
+            raise ValueError(f"answer {question_id!r} must be an object")
+
+        if questions is None:
+            if "probabilities" not in answer and "noul" not in answer:
+                raise ValueError(f"answer {question_id!r} is incomplete")
+            if "probabilities" in answer:
+                probabilities = answer["probabilities"]
+                if not isinstance(probabilities, dict):
+                    raise ValueError(
+                        f"answer {question_id!r} probabilities must be an object"
+                    )
+                for option, probability in probabilities.items():
+                    number(probability, f"answer {question_id!r} probability {option!r}")
+            if "noul" in answer:
+                number(answer["noul"], f"answer {question_id!r} noul")
+            continue
+
+        spec = question_map[question_id]
+        qtype = spec["type"]
+        answer_type = answer.get("type")
+        if answer_type is not None and answer_type != qtype:
+            raise ValueError(
+                f"answer {question_id!r} type {answer_type!r} does not match question type {qtype!r}"
+            )
+
+        if qtype == "choice":
+            if set(answer.keys()) - {"type", "probabilities", "choice", "confidence"}:
+                raise ValueError(f"choice answer {question_id!r} has unexpected fields")
+            if "noul" in answer:
+                raise ValueError(f"choice answer {question_id!r} cannot carry noul")
+            probabilities = answer.get("probabilities")
+            if not isinstance(probabilities, dict):
+                raise ValueError(
+                    f"answer {question_id!r} probabilities must be an object"
+                )
+            if not probabilities:
+                # Only the legacy direction abstention accepts an empty choice map.
+                if question_id != "direction":
+                    raise ValueError(
+                        f"choice answer {question_id!r} must cover its option values"
+                    )
+                continue
+            if answer_type != "choice":
+                raise ValueError(f"choice answer {question_id!r} must declare type choice")
+            criteria = spec.get("criteria")
+            if isinstance(criteria, dict) and criteria:
+                required = set(criteria.keys())
+            elif question_id == "direction":
+                required = {"long", "short", "none"}
+            else:
+                raise ValueError(
+                    f"choice question {question_id!r} criteria must be a non-empty object"
+                )
+            if set(probabilities.keys()) != required:
+                raise ValueError(
+                    f"choice answer {question_id!r} probabilities must cover exactly the option keys"
+                )
+            for option, probability in probabilities.items():
+                number(probability, f"answer {question_id!r} probability {option!r}")
+            choice = answer.get("choice")
+            if not isinstance(choice, str) or choice not in required:
+                raise ValueError(f"choice answer {question_id!r} must name a valid option")
+            if float(probabilities[choice]) < max(float(v) for v in probabilities.values()):
+                raise ValueError(f"choice answer {question_id!r} contradicts its probabilities")
+            typed_confidence(answer, question_id)
+
+        elif qtype == "score":
+            if set(answer.keys()) - {
+                "type", "probabilities", "score", "confidence", "legend"
+            }:
+                raise ValueError(f"score answer {question_id!r} has unexpected fields")
+            if "noul" in answer:
+                raise ValueError(f"score answer {question_id!r} cannot carry noul")
+            probabilities = answer.get("probabilities")
+            if not isinstance(probabilities, dict):
+                raise ValueError(
+                    f"answer {question_id!r} probabilities must be an object"
+                )
+            if not probabilities:
+                raise ValueError(
+                    f"score answer {question_id!r} probabilities must cover every level"
+                )
+            if answer_type != "score":
+                raise ValueError(f"score answer {question_id!r} must declare type score")
+            criteria = spec.get("criteria")
+            if isinstance(criteria, list) and 2 <= len(criteria) <= 10:
+                levels = len(criteria)
+            elif question_id == "conviction":
+                levels = 5
+            else:
+                raise ValueError(
+                    f"score question {question_id!r} criteria must be a 2..10 ordered list"
+                )
+            indices: set[int] = set()
+            for key, probability in probabilities.items():
+                if isinstance(key, bool):
+                    raise ValueError(f"score answer {question_id!r} level key is invalid")
+                if isinstance(key, int):
+                    index = key
+                elif isinstance(key, str) and key.isdigit():
+                    index = int(key)
+                else:
+                    raise ValueError(f"score answer {question_id!r} level key is invalid")
+                if index < 0 or index >= levels or index in indices:
+                    raise ValueError(f"score answer {question_id!r} level key is out of range")
+                indices.add(index)
+                number(probability, f"answer {question_id!r} level {index} probability")
+            if indices != set(range(levels)):
+                raise ValueError(
+                    f"score answer {question_id!r} probabilities must cover every level"
+                )
+            score = answer.get("score")
+            if isinstance(score, bool) or not isinstance(score, (int, float)):
+                raise ValueError(f"score answer {question_id!r} score is out of range")
+            try:
+                score_float = float(score)
+            except OverflowError:
+                raise ValueError(f"score answer {question_id!r} score is out of range")
+            if not math.isfinite(score_float) or not 0.0 <= score_float <= float(levels - 1):
+                raise ValueError(f"score answer {question_id!r} score is out of range")
+            typed_confidence(answer, question_id)
+
+        else:  # noul
+            if set(answer.keys()) - {"type", "noul"}:
+                raise ValueError(f"noul answer {question_id!r} has unexpected fields")
+            if "probabilities" in answer:
+                raise ValueError(f"noul answer {question_id!r} cannot carry probabilities")
+            noul = answer.get("noul")
+            if noul is None:
+                raise ValueError(f"answer {question_id!r} is incomplete")
+            number(noul, f"answer {question_id!r} noul")
+
+
+def parse_typed_answers(
+    answers: Any,
+    coin: str,
+    perception: Dict[str, Any],
+    questions: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Parse a validated typed response; raise ValueError on bad envelopes."""
+    validate_typed_answers(answers, questions)
+    parsed = verdict_from_answers(answers, coin, perception)
+    if not isinstance(parsed, dict) or parsed.get("verdict") not in {
+        "LONG", "SHORT", "PASS", "VETO", "CLOSE"
+    }:
+        raise ValueError("typed answer mapper returned an invalid verdict")
+    parsed = dict(parsed)
+    # Callers need the exact response blob for archives; never trust a fake or
+    # legacy mapper to supply this private key correctly.
+    parsed["_answers"] = answers
+    return parsed
+
+
 # ── the research hook ──────────────────────────────────────────────────────
 
 def decision_voice_verdict(
@@ -1450,8 +1802,10 @@ def decision_voice_verdict(
     primary_confidence: float,
     primary_ms: int = 0,
 ) -> Optional[Dict[str, Any]]:
-    """Run the decision voice for one research call. Returns the row dict
-    (for the analysis snapshot + session log), or None when disabled/failed.
+    """Historical decision-voice observer hook, retired from live routing and
+    unwired by current research/executor/risk_gates. Run the observer for one
+    offline research call; returns the row dict (for the analysis snapshot +
+    session log), or None when disabled/failed.
 
     Best-effort end to end, exactly like _duelist_verdict: any fault logs a
     warning and returns None — a failed observer is 'no observation', never
@@ -1477,7 +1831,7 @@ def decision_voice_verdict(
         )
         if answers is None:
             return None
-        parsed = verdict_from_answers(answers, coin, perception)
+        parsed = parse_typed_answers(answers, coin, perception, questions)
         answers = parsed.pop("_answers")
 
         # Observer conf calibration (see _dv_config): same scalar semantics as
