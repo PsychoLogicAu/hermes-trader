@@ -85,6 +85,88 @@ def iter_archive_rows():
                             continue
 
 
+def _complete_typed_blob(raw):
+    """Return a structurally complete {state, questions} blob, or None.
+
+    Both members must be objects: accepting a state-only blob would make the
+    replay silently invent questions through the legacy chat-prompt path.
+    """
+    if not isinstance(raw, str):
+        return None
+    try:
+        blob = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if (
+        isinstance(blob, dict)
+        and isinstance(blob.get("state"), dict)
+        and isinstance(blob.get("questions"), dict)
+    ):
+        return blob
+    return None
+
+
+def _incomplete_archive_row(row):
+    """Fail closed on explicit incomplete/clipped archive metadata."""
+    for key in ("request_complete", "response_complete"):
+        if key in row and row[key] is not True:
+            return True
+    return bool(row.get("request_truncated") or row.get("response_truncated"))
+
+
+def _confirmed_attribution_mismatch(configured, response_model, verified):
+    """True only for explicit failure or a confirmed response/config mismatch.
+
+    Missing metadata remains ``None``/unknown rather than being promoted to a
+    verified configured identity.  Old archives and old call fakes therefore
+    remain inspectable, while confirmed wrong-model rows are quarantined.
+    """
+    if verified is False:
+        return True
+    if (
+        isinstance(response_model, str) and response_model.strip()
+        and str(configured or "").strip()
+    ):
+        return response_model != configured
+    return False
+
+
+def _attribution_quarantine_reason(result, incumbent):
+    """Reason a result must not enter score/counterfactual calculations."""
+    if _confirmed_attribution_mismatch(
+            incumbent.get("model_incumbent"), incumbent.get("response_model"),
+            incumbent.get("attribution_verified")):
+        return "incumbent_attribution_mismatch"
+    if _confirmed_attribution_mismatch(
+            result.get("model"), result.get("response_model"),
+            result.get("attribution_verified")):
+        return "arm_attribution_mismatch"
+    return None
+
+
+def _scoreable_rows(rows, cohort):
+    """Drop invalid or attribution-quarantined rows before scoring."""
+    kept = []
+    for result in rows:
+        if "error" in result and result["error"] is not None:
+            continue
+        parsed = result.get("parsed")
+        if not isinstance(parsed, dict) or parsed.get("verdict") not in {
+            "LONG", "SHORT", "PASS", "VETO", "CLOSE"
+        }:
+            continue
+        if "dv_answers" in result:
+            try:
+                from hermes_trader.agents.decision_voice import validate_typed_answers
+                validate_typed_answers(result.get("dv_answers"))
+            except Exception:  # noqa: BLE001
+                continue
+        incumbent = cohort.get(result.get("perception_id")) or {}
+        if _attribution_quarantine_reason(result, incumbent) is None:
+            kept.append(result)
+    return kept
+
+
 def cmd_prep(args):
     """Cohort = every archived primary LIVE call with a rendered prompt.
 
@@ -100,21 +182,44 @@ def cmd_prep(args):
             pid = r.get("perception_id")
             if not pid or pid in seen:
                 continue
-            if not r.get("system_prompt") or not r.get("user_message"):
+            if _incomplete_archive_row(r):
                 continue
-            seen.add(pid)
-            out.write(json.dumps({
+            system_prompt = r.get("system_prompt")
+            user_message = r.get("user_message")
+            if system_prompt is None:
+                # SystemOne archives carry the exact typed request in
+                # user_message and deliberately have no chat system prompt.
+                if _complete_typed_blob(user_message) is None:
+                    continue
+            elif not system_prompt or not user_message:
+                continue
+            if not isinstance(user_message, str) or not user_message.strip():
+                continue
+            cohort = {
                 "perception_id": pid,
                 "ts": r.get("ts"),
                 "coin": r.get("coin"),
                 "mid": r.get("mid"),
                 "composite_score": r.get("composite_score"),
                 "model_incumbent": r.get("model"),
+                "response_model": r.get("response_model"),
+                "attribution_verified": r.get("attribution_verified"),
                 "incumbent_parsed": r.get("parsed"),
                 "incumbent_wall_ms": r.get("wall_ms"),
-                "system_prompt": r["system_prompt"],
-                "user_message": r["user_message"],
-            }) + "\n")
+                "system_prompt": system_prompt,
+                "user_message": user_message,
+            }
+            # Preserve explicit completeness metadata when it exists; old
+            # archives without these keys remain replayable after structural
+            # validation of the typed blob above.
+            for key in (
+                "request_complete", "request_truncated",
+                "response_complete", "response_truncated",
+            ):
+                if key in r:
+                    cohort[key] = r[key]
+            seen.add(pid)
+            out.write(json.dumps(cohort) + "\n")
             n += 1
     print(f"cohort: {n} rows -> {COHORT}")
 
@@ -514,7 +619,7 @@ def _replay_systemone(args, arm, api_key, rows, done, arm_tag):
     own verdict_from_answers mapping. No generation, no parse_verdict — the
     masked-verdict class cannot occur, so the audit step is a no-op for this arm."""
     from hermes_trader.agents.decision_voice import (
-        build_questions, call_systemone, verdict_from_answers)
+        _call_systemone_with_metadata, build_questions, parse_typed_answers)
     url_root = arm["base_url"]
     model = arm["model"]
     # Model identity guard (nano-contamination incident 2026-10-18): llama.cpp
@@ -590,20 +695,36 @@ def _replay_systemone(args, arm, api_key, rows, done, arm_tag):
                     ctrl_map[c["perception_id"]] = c
 
     def one(r):
-        rec = {"perception_id": r["perception_id"], "arm": arm_tag,
-               "coin": r["coin"], "ts": r["ts"], "model": model}
-        raw = r["user_message"]
-        blob = None
-        if raw.lstrip().startswith("{"):
+        rec = {"perception_id": r.get("perception_id"), "arm": arm_tag,
+               "coin": r.get("coin"), "ts": r.get("ts"), "model": model,
+               "response_model": None, "attribution_verified": None}
+        if _incomplete_archive_row(r):
+            rec["error"] = "incomplete or truncated archive row"
+            return rec
+        raw = r.get("user_message")
+        blob = _complete_typed_blob(raw)
+        typed_hint = r.get("system_prompt") is None
+        if not typed_hint and isinstance(raw, str):
+            # A state/questions-looking JSON object is a typed row even if a
+            # malformed archive also has a system_prompt field.  Other JSON
+            # text remains a legitimate chat user message.
             try:
                 maybe = json.loads(raw)
-                if isinstance(maybe, dict) and isinstance(maybe.get("state"), dict):
-                    blob = maybe
-            except Exception:
-                blob = None
+            except (TypeError, ValueError):
+                maybe = None
+            typed_hint = isinstance(maybe, dict) and (
+                isinstance(maybe.get("state"), dict)
+                or isinstance(maybe.get("questions"), dict)
+            )
+        # A row without a chat system prompt is blob-native by contract.  An
+        # invalid/missing blob (including a state-only JSON object) is an error,
+        # never a reason to reconstruct a different chat prompt.
+        if typed_hint and blob is None:
+            rec["error"] = "invalid or incomplete systemone typed blob"
+            return rec
         if blob is not None:
             state = json.loads(json.dumps(blob["state"]))  # deep copy
-            questions = blob.get("questions")
+            questions = blob["questions"]
             held = bool(state.get("held_position"))
             if strip_ext:
                 for _k in ("short_chase_risk", "price_extension", "tape_position"):
@@ -611,7 +732,10 @@ def _replay_systemone(args, arm, api_key, rows, done, arm_tag):
                         state.pop(_k)
                         rec["ext_stripped"] = True
         else:
-            state, held = _state_from_prompt(r["coin"], r["user_message"])
+            if not r.get("system_prompt") or not isinstance(raw, str) or not raw.strip():
+                rec["error"] = "missing chat prompt"
+                return rec
+            state, held = _state_from_prompt(r["coin"], raw)
             held = bool(held)
             questions = None
         parsed_composite = state.get("composite_score")
@@ -676,19 +800,45 @@ def _replay_systemone(args, arm, api_key, rows, done, arm_tag):
                     rec["reused"] = True
                     rec["parsed"] = c["parsed"]
                     rec["dv_answers"] = c.get("dv_answers")
+                    rec["response_model"] = c.get("response_model")
+                    rec["attribution_verified"] = c.get("attribution_verified")
                     rec["wall_ms"] = 0
                     return rec
         if questions is None:
             questions = build_questions(held)
-        answers, wall_ms, server_ms = call_systemone(
-            url_root, api_key, model, state, questions, timeout_s=timeout_s)
+        metadata = {}
+        answers, wall_ms, server_ms = _call_systemone_with_metadata(
+            url_root, api_key, model, state, questions,
+            timeout_s=timeout_s, metadata=metadata)
+        response_model = metadata.get("model")
+        attribution_verified = (
+            response_model == model
+            if isinstance(response_model, str) and response_model.strip()
+            else None
+        )
         rec["wall_ms"] = wall_ms
         rec["server_ms"] = server_ms
+        rec["response_model"] = response_model
+        rec["attribution_verified"] = attribution_verified
+        if _confirmed_attribution_mismatch(
+                model, response_model, attribution_verified):
+            # Reject before verdict_from_answers: malformed/wrong-seat answers
+            # must never become a parsed observation or enter scoring.
+            rec["error"] = (
+                f"arm response model mismatch (configured={model!r}, "
+                f"response={response_model!r})"
+            )
+            return rec
         if answers is None:
             rec["error"] = "systemone call failed (see harness stderr)"
             return rec
-        parsed = verdict_from_answers(answers, r["coin"],
-                                      {"mid": state.get("mid") or 0})
+        try:
+            parsed = parse_typed_answers(
+                answers, r["coin"], {"mid": state.get("mid") or 0}, questions
+            )
+        except Exception as exc:  # noqa: BLE001 — one bad row must not abort a replay
+            rec["error"] = f"invalid typed answers: {type(exc).__name__}: {exc}"
+            return rec
         answers = parsed.pop("_answers")
         rec["dv_answers"] = answers
         rec["parsed"] = {k: parsed[k] for k in
@@ -814,6 +964,7 @@ def cmd_score(args):
         if not p.exists():
             continue
         rows = [json.loads(l) for l in p.open(errors="ignore") if l.strip() and not json.loads(l).get("error")]
+        rows = _scoreable_rows(rows, cohort)
         if not rows:
             continue
         inc_dir = chal_dir = agree = split = 0
@@ -1003,6 +1154,7 @@ def cmd_counterfactual(args):
             continue
         rows = [json.loads(l) for l in p.open(errors="ignore")
                 if l.strip() and not json.loads(l).get("error")]
+        rows = _scoreable_rows(rows, cohort)
         # candidate entries: challenger directional, incumbent NOT directional
         cands = []
         for r in rows:

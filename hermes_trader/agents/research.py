@@ -17,24 +17,18 @@ import httpx
 
 from hermes_trader.agents.config_store import read_agent_config
 from hermes_trader.agents.duel_store import (
-    call_duelist_with_fallback,
-    duelist_config,
-    duelist_enabled,
     effective_chat_template_kwargs,
     effective_primary_max_tokens,
     effective_primary_model,
-    fallback_duelist_config,
-    record_duel,
     server_processing_ms,
     slot_get,
 )
 from hermes_trader.agents import prompt_log
 from hermes_trader.agents import systemone_challenger
 from hermes_trader.agents.decision_voice import (
-    decision_voice_verdict,
-    dv_gate_block,
     primary_engine_config,
     systemone_primary_verdict,
+    validate_typed_answers,
 )
 from hermes_trader.agents.memory import memory
 from hermes_trader.agents.prior_calls import build_prior_call_block
@@ -1334,12 +1328,54 @@ def _archive_record(
     try:
         cfg = prompt_log._cfg()
 
-        def _clip(text: str | None, limit: int) -> str | None:
+        def _clip(text: str | None, limit: int) -> tuple[str | None, bool]:
             if text is None:
-                return None
-            if len(text) > limit:
-                return text[:limit] + "…[TRUNCATED]"
-            return text
+                return None, False
+            truncated = len(text) > limit
+            if truncated:
+                return text[:limit] + "…[TRUNCATED]", True
+            return text, False
+
+        prior_text, _ = _clip(
+            prior_block_text, int(cfg.get("max_prompt_chars", 40000))
+        )
+        archived_system_prompt, system_prompt_truncated = _clip(
+            system_prompt, int(cfg.get("max_prompt_chars", 40000))
+        )
+        archived_user_message, user_message_truncated = _clip(
+            user_message, int(cfg.get("max_prompt_chars", 40000))
+        )
+        archived_raw_response, response_truncated = _clip(
+            raw_response, int(cfg.get("max_response_chars", 20000))
+        )
+        request_truncated = system_prompt_truncated or user_message_truncated
+        # A primary request is complete only when its payload survived intact:
+        # chat rows need both prompts, while typed SystemOne rows legitimately
+        # have system_prompt=None and a complete {state, questions} user blob.
+        typed_request = False
+        if system_prompt is None and isinstance(user_message, str):
+            try:
+                blob = json.loads(user_message)
+                typed_request = (
+                    isinstance(blob, dict)
+                    and isinstance(blob.get("state"), dict)
+                    and isinstance(blob.get("questions"), dict)
+                )
+            except (TypeError, ValueError):
+                typed_request = False
+        if role == "primary":
+            request_complete = (
+                bool(user_message)
+                and not request_truncated
+                and (bool(system_prompt) or typed_request)
+            )
+        else:
+            request_complete = (
+                (bool(system_prompt) or bool(user_message))
+                and not request_truncated
+            )
+        response_complete = bool(raw_response) and not response_truncated
+        archived_reasoning, _ = _clip(str(parsed.get("reasoning") or ""), 2000)
 
         return {
             "ts": int(time.time() * 1000),
@@ -1352,10 +1388,14 @@ def _archive_record(
             "composite_score": perception.get("composite_score"),
             "prior_block_injected": prior_block_injected,
             "prior_block_computed": prior_block_computed,
-            "prior_block_text": _clip(prior_block_text, int(cfg.get("max_prompt_chars", 40000))),
-            "system_prompt": _clip(system_prompt, int(cfg.get("max_prompt_chars", 40000))),
-            "user_message": _clip(user_message, int(cfg.get("max_prompt_chars", 40000))),
-            "raw_response": _clip(raw_response, int(cfg.get("max_response_chars", 20000))),
+            "prior_block_text": prior_text,
+            "system_prompt": archived_system_prompt,
+            "user_message": archived_user_message,
+            "raw_response": archived_raw_response,
+            "request_complete": request_complete,
+            "request_truncated": request_truncated,
+            "response_complete": response_complete,
+            "response_truncated": response_truncated,
             "parsed": {
                 "verdict": parsed.get("verdict"),
                 "confidence": parsed.get("confidence"),
@@ -1363,7 +1403,7 @@ def _archive_record(
                 "entry_px": parsed.get("entry_px"),
                 "stop_px": parsed.get("stop_px"),
                 "tp_px": parsed.get("tp_px"),
-                "reasoning": _clip(str(parsed.get("reasoning") or ""), 2000),
+                "reasoning": archived_reasoning,
                 "ai_down": bool(parsed.get("ai_down")),
                 "close_guard_downgraded": bool(parsed.get("close_guard_downgraded")),
             },
@@ -1375,523 +1415,10 @@ def _archive_record(
         return {}
 
 
-def _px_or_none(v: Any) -> float | None:
-    """A positive price scalar from a parsed verdict, else None.
-
-    Used for the duel row's bracket fields: `parse_verdict` leaves stop/tp
-    at 0.0 when the model gave no bracket, and a 0.0 in a price column is a
-    LIE the ruler would average (it reads as a real take-profit at zero).
-    None means "this voice proposed no bracket" and stays out of the math.
-    Accepts the string forms models emit ("123.45"); rejects NaN/inf.
-    """
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    if f != f or f in (float("inf"), float("-inf")) or f <= 0:
-        return None
-    return f
-
-
-def _duel_failure_row(
-    *,
-    coin: str,
-    perception: Dict[str, Any],
-    primary_model: str,
-    primary_verdict: str,
-    primary_confidence: float,
-    primary_ms: int,
-    primary_server_ms: int | None,
-    asked_model: str | None,
-    seat_meta: Dict[str, Any] | None,
-    duelist_ms: int,
-    fail_reason: str,
-) -> Dict[str, Any]:
-    """The duel-row shape for a call that produced NO ANSWER (t_ea2c5fea).
-
-    A failed duelist is not an opinion, so it must never be recorded as one
-    (no fabricated PASS, no zero price) — but it IS a duelist call, and the
-    corpus needs it as the denominator. Measured 2026-11-07: the named seat's
-    box was unreachable for ~18 h and the duel log simply stopped growing, so
-    every analysis question of the form "what did the voice say, and how often
-    could it not be asked at all" was unanswerable — the rows that would have
-    said `no observation` were indistinguishable from rows that were never
-    written. Same reason the failure REASON vocabulary exists in
-    `duel_store.call_duelist_ex`.
-
-    Kept deliberately compact (no reasoning, no bracket, no prompt): while a
-    seat is down this row lands once per coin-scan, the same rate as the
-    success rows, so its size is what keeps the log volume manageable.
-
-    `duelist_model` stays None — the field names the voice that ANSWERED (the
-    abstention veto resolves its per-seat ceiling through it), and on a failed
-    call nobody answered. Who was ASKED goes in `duelist_asked_model` so the
-    outage cohort is still attributable to a seat.
-    """
-    meta = seat_meta or {}
-    return {
-        "coin": coin,
-        # The scan identifier. `perception_id` is the documented join key to
-        # the ledger's entry/outcome rows (ledger.py: "perception_id is the
-        # join key to the duel perception log"), so a failed call is joinable
-        # to the exact scan it belongs to, like any other duel row.
-        "perception_id": perception.get("id", "unknown"),
-        "mode": str(read_agent_config().get("mode", "OFF")),
-        # Success flag on EVERY row (the success path writes True) so a reader
-        # never has to infer "the call worked" from the row's mere presence.
-        "duelist_ok": False,
-        # Why nothing came back. `duelist_fail` is the single group-by field
-        # (the reason the call ultimately produced nothing); the per-seat
-        # detail rides in the two *_fail fields.
-        "duelist_fail": fail_reason,
-        "duelist_model": None,
-        "duelist_asked_model": asked_model,
-        "duelist_asked_fallback_model": meta.get("fallback_model"),
-        "duelist_seat": meta.get("seat"),
-        "duelist_fallback": False,
-        "duelist_primary_fail": meta.get("primary_fail"),
-        "duelist_fallback_fail": meta.get("fallback_fail"),
-        # Skipped rather than attempted (failure breaker cooling) — a different
-        # operational story than an endpoint that was actually tried.
-        "duelist_breaker_open": bool(meta.get("breaker_open")),
-        "primary_model": primary_model or effective_primary_model(),
-        "primary_verdict": primary_verdict,
-        "primary_confidence": primary_confidence,
-        # No observation: verdict/confidence/side/bracket all stay None.
-        "duelist_verdict": None,
-        "duelist_confidence": None,
-        "duelist_side": None,
-        "duelist_entry_px": None,
-        "duelist_stop_px": None,
-        "duelist_tp_px": None,
-        "primary_ms": int(primary_ms or 0),
-        # Wall time of the FAILED attempt (a 120000 ms here = the client gave
-        # up mid-generation; a ~5 ms one = connection refused). Excluded from
-        # the report's latency stats, kept in the row for outage forensics.
-        "duelist_ms": int(duelist_ms or 0),
-        "primary_server_ms": (int(primary_server_ms)
-                              if primary_server_ms is not None else None),
-        "duelist_server_ms": None,
-    }
-
-
-def _duelist_verdict(
-    system_prompt: str,
-    user_message: str,
-    coin: str,
-    perception: Dict[str, Any],
-    primary_verdict: str,
-    primary_confidence: float,
-    primary_ms: int = 0,
-    primary_server_ms: int | None = None,
-    held_coins: set | None = None,
-    primary_model: str = "",
-) -> Dict[str, Any] | None:
-    """Run the A/B duelist: the SAME prompt to the second model, recorded but
-    never used. Returns the parsed verdict dict (for the session-log event +
-    the entry-context snapshot), or None when the duelist is disabled/failed.
-
-    `primary_model` is the engine-resolved name of the model that ANSWERED
-    the primary leg (the systemone seat model under `llm.primary_engine`,
-    else the chat slot's). The call site resolves it once so the duel row
-    and the ledger join name the same model; under the systemone era the chat
-    slot's name (effective_primary_model) mislabels the answering seat.
-
-    Best-effort end to end: a duelist outage logs a warning and returns None —
-    the primary path above has already produced the verdict that executes, so
-    nothing downstream depends on this.
-
-    `held_coins` (the open book) arms the same CLOSE guard as the primary
-    parse: the duelist is the small model most prone to reading the open-book
-    list globally (2026-09-04, it CLOSEd xyz:HOOD while reasoning about ADA/
-    PURR). Passing it keeps the duelist's recorded A/B verdict honest — a
-    misread CLOSE is logged as PASS, not as a spurious CLOSE the book can't
-    act on.
-    """
-    # Failure-row bookkeeping (t_ea2c5fea): the corpus must hold a record of
-    # every duelist CALL, so the hook tracks how far it got. `attempted` is
-    # True only once a seat was actually asked — a fault before that (a broken
-    # config read) is not a call and must not fabricate a call record.
-    attempted = False
-    cfg: Dict[str, Any] = {}
-    seat_meta: Dict[str, Any] = {}
-    _dl_t0 = time.monotonic()   # bound before try: the except path times the attempt
-    try:
-        if not duelist_enabled():
-            return None
-        cfg = duelist_config()
-        # Seat-backup seat (t_848eb1c4): None unless `llm.duelist.fallback`
-        # names one. A second voice that is only sometimes reachable is the
-        # normal case — measured 2026-11-07, the live Spark seat's box was
-        # ConnectError on every scan and the duel log simply stopped growing
-        # (~3,000 identical WARNING lines was the only trace).
-        fb_cfg = fallback_duelist_config()
-        # From here the seat WAS asked (or attempted): every path out of the
-        # call — an answer, an empty answer, or an exception escaping the entry
-        # point — must leave a row behind (t_ea2c5fea). Set before the call, not
-        # after, so a defensive raise from the wrapper is covered too; the
-        # faults before this line (a broken config read) name no seat and write
-        # no call record.
-        attempted = True
-        _dl_t0 = time.monotonic()
-        dl_text, dl_server_ms, seat_meta = call_duelist_with_fallback(
-            cfg, fb_cfg, system_prompt, user_message)
-        duelist_ms = int((time.monotonic() - _dl_t0) * 1000)
-        # Name the seat that ANSWERED, not the seat that was asked: a fallback
-        # row is a different voice (different endpoint, different conf
-        # distribution), and `duelist_model` is what the abstention veto keys
-        # its per-seat ceiling on. See duel_store.call_duelist_with_fallback.
-        answering_model = seat_meta.get("answered_by") or cfg["model"]
-        # Empty text = the duelist call failed (402/429/timeout — call_duelist
-        # swallows errors and returns ("", None)). parse_verdict would tag it
-        # verdict=PASS/ai_down, which would log a bogus "AGREE" row against a
-        # primary that said PASS. A failed duelist is "no observation", not an
-        # opinion — so it is recorded AS a failed call (t_ea2c5fea: every call
-        # gets a row, with `duelist_ok: false` and the reason) and still
-        # returns None, so nothing downstream treats it as an observation.
-        if not (dl_text or "").strip():
-            _fail = (seat_meta.get("fallback_fail") or seat_meta.get("primary_fail")
-                     or "unknown")
-            logger.warning(
-                f"[duel] {coin}: duelist {cfg['model']} returned no text "
-                f"({_fail}) — recorded as a failed call, not a verdict"
-            )
-            record_duel(_duel_failure_row(
-                coin=coin, perception=perception, primary_model=primary_model,
-                primary_verdict=primary_verdict,
-                primary_confidence=primary_confidence, primary_ms=primary_ms,
-                primary_server_ms=primary_server_ms, asked_model=cfg.get("model"),
-                seat_meta=seat_meta, duelist_ms=duelist_ms, fail_reason=_fail))
-            return None
-        dl_parsed = parse_verdict(dl_text, coin, perception, held_coins=held_coins)
-        # Prompt/response archive (role=duelist). Its prompt is byte-identical
-        # to the primary's — recorded as a reference so the archive stores the
-        # text once per research call, not twice. Disabled by default; never
-        # raises (prompt_log contract).
-        prompt_log.record_call(_archive_record(
-            coin=coin, perception=perception, role="duelist", model=answering_model,
-            system_prompt=None, user_message=None, raw_response=dl_text,
-            parsed=dl_parsed, wall_ms=duelist_ms, server_ms=dl_server_ms,
-        ))
-        row = {
-            "coin": coin,
-            "perception_id": perception.get("id", "unknown"),
-            "mode": str(read_agent_config().get("mode", "OFF")),
-            # Success flag on EVERY duel row (t_ea2c5fea): the failed-call rows
-            # carry False, so "was this call observable at all" is a field in
-            # the corpus, not an inference from the row's mere presence.
-            "duelist_ok": True,
-            "primary_model": primary_model or effective_primary_model(),
-            "duelist_model": answering_model,
-            # Seat attribution (t_848eb1c4). `duelist_model` names the voice
-            # that ANSWERED, which under a seat-backup is not necessarily the
-            # seat the config names; these three fields say what happened, so a
-            # fallback cohort can never be silently pooled with the named seat's
-            # (different endpoint, different confidence distribution, different
-            # veto ceiling — see risk_gates.abstention_veto_gate).
-            # `duelist_primary_fail` carries the reason vocabulary from
-            # duel_store.call_duelist_ex (exception:ConnectError / timeout /
-            # http-401 / empty-content / breaker-open).
-            "duelist_seat": seat_meta.get("seat"),
-            "duelist_fallback": seat_meta.get("seat") == "fallback",
-            "duelist_primary_fail": seat_meta.get("primary_fail"),
-            "primary_verdict": primary_verdict,
-            "primary_confidence": primary_confidence,
-            "duelist_verdict": dl_parsed["verdict"],
-            "duelist_confidence": dl_parsed["confidence"],
-            "duelist_side": dl_parsed["side"],
-            # The BRACKET the voice itself proposed (t_848eb1c4, L2). The
-            # duel corpus already logged verdict/conf at ANY confidence;
-            # without these scalars the accrued corpus can only be priced on
-            # a fixed horizon, and the bracket first-touch ruler is what
-            # flipped the sole-voice verdict (fixed-4h +1.55pp vs own-bracket
-            # −0.34R/trade — scratch/_solevoice_ci.py, t_4432a31a). Read the
-            # SNAKE_CASE parsed keys: the model's JSON may say entryPx/stopPx
-            # and parse_verdict normalizes them, so a runner that asked for
-            # `entryPx` silently loses the ruler (it already did once).
-            # parse_verdict defaults entry_px to the perception mid, so a
-            # missing bracket reads as "entry at mid, no stop/tp" (0/absent →
-            # None here, never a fake 0.0 price). Log-only: nothing about the
-            # duelist's bracket executes.
-            "duelist_entry_px": _px_or_none(dl_parsed.get("entry_px")),
-            "duelist_stop_px": _px_or_none(dl_parsed.get("stop_px")),
-            "duelist_tp_px": _px_or_none(dl_parsed.get("tp_px")),
-            "duelist_reasoning": (dl_parsed["reasoning"] or "")[:300],
-            # Wall time of each LLM call (ms) — the same prompt to both
-            # models, so latency is a directly comparable A/B dimension
-            # (a faster model with equal accuracy can change cycle budget).
-            "primary_ms": int(primary_ms or 0),
-            "duelist_ms": duelist_ms,
-            # Server-reported processing time (ms, from the response's `timings`
-            # block — queue-free: excludes the time a request waited behind
-            # another on a serial server). None when the backend doesn't send
-            # `timings` (OpenRouter etc.); the wall-vs-server gap IS the queue
-            # wait. Both are recorded so the report can separate them.
-            "primary_server_ms": (int(primary_server_ms) if primary_server_ms is not None else None),
-            "duelist_server_ms": (int(dl_server_ms) if dl_server_ms is not None else None),
-        }
-        record_duel(row)
-        # The log line carries wall + server times for each model so an
-        # operator sees the queue-wait gap (wall − server) at a glance.
-        _p_srv = f", {row['primary_server_ms']}ms srv" if row["primary_server_ms"] is not None else ""
-        _d_srv = f", {row['duelist_server_ms']}ms srv" if row["duelist_server_ms"] is not None else ""
-        # Loud enough to matter: a fallback row is a DIFFERENT voice, so the
-        # operator reading the log must never mistake it for the named seat's.
-        _seat_tag = (f" [FALLBACK seat — named seat failed: {row['duelist_primary_fail']}]"
-                     if row.get("duelist_fallback") else "")
-        # The bracket the voice proposed, on the live line too (t_ea2c5fea): the
-        # JSONL row is the structured surface, but an operator tailing the log
-        # should see the ruler the voice named without a join. Only printed when
-        # the voice actually named one — most abstentions carry no bracket, and
-        # an empty `br --/--/--` on 44k lines is noise, not signal.
-        _brk = ""
-        if row["duelist_stop_px"] and row["duelist_tp_px"]:
-            _brk = (f", br {row['duelist_entry_px']}/{row['duelist_stop_px']}"
-                    f"/{row['duelist_tp_px']}")
-        logger.info(
-            f"[duel] {coin}: primary {row['primary_model']} {primary_verdict} "
-            f"(conf {primary_confidence:.2f}, {row['primary_ms']}ms{_p_srv}) "
-            f"vs duelist {row['duelist_model']}{_seat_tag} {row['duelist_verdict']} "
-            f"(conf {row['duelist_confidence']:.2f}, {row['duelist_ms']}ms{_d_srv}"
-            f"{_brk}) — "
-            f"{'AGREE' if row['duelist_verdict'] == primary_verdict else 'SPLIT'}"
-        )
-        return row
-    except Exception as e:  # noqa: BLE001 — the primary verdict is already in hand
-        logger.warning(f"[duel] duelist hook failed for {coin} (non-fatal): {e!r}")
-        # The hook's OWN fault (parse/record crash after a seat answered) is
-        # still a duelist call that produced no observation — record it as one
-        # (t_ea2c5fea). Only once a seat was actually asked: a fault in the
-        # config read above is not a call, and a fabricated call row would
-        # pollute the outage cohort. Guarded separately because a row-write that
-        # faults must not replace the original error in the log.
-        if attempted:
-            try:
-                record_duel(_duel_failure_row(
-                    coin=coin, perception=perception, primary_model=primary_model,
-                    primary_verdict=primary_verdict,
-                    primary_confidence=primary_confidence, primary_ms=primary_ms,
-                    primary_server_ms=primary_server_ms,
-                    asked_model=cfg.get("model"), seat_meta=seat_meta,
-                    duelist_ms=int((time.monotonic() - _dl_t0) * 1000),
-                    fail_reason=f"hook-exception:{type(e).__name__}"))
-            except Exception as e2:  # noqa: BLE001 — logging must never break a verdict
-                logger.warning(f"[duel] {coin}: failed-call record could not be written "
-                               f"(non-fatal): {e2!r}")
-        return None
-
-
-def _duelist_close_exit_accrual(
-    coin: str,
-    duelist_row: Dict[str, Any],
-    open_positions: List[Dict[str, Any]],
-) -> None:
-    """B.10 shadow accrual — duelist exit-voice (log-only, never acts).
-
-    When the A/B duelist calls CLOSE on a HELD coin and the primary does not
-    close it, log a WOULD-HAVE-CLOSED line so the counterfactual accrues
-    forward (design + in-sample replay: .hermes/WATCHLIST.md §B.10 — 32
-    held-CLOSEs, would-have-exit +$78.48 vs actual −$186.50; n=32 is not
-    decision-grade, hence shadow-first per house pattern).
-
-    The close-guard in parse_verdict already downgrades CLOSE-on-unheld to
-    PASS, so a recorded CLOSE implies held — the open_positions check here is
-    defensive only. Every firing is logged (no conf cutoff in code): the
-    trigger variants (a) conf>=0.85, (b) 2-of-3 consecutive, (c) conf>=0.70
-    AND peak<1% are priced OFFLINE from the logged fields, per the design.
-
-    Fields on the line are what the join needs: dl_conf, position age, spot
-    vs entry, one-way peak, entry/mark prices for exact next-5m-open pricing
-    (HL 5m candles fetched by the join script from the line's timestamp), and
-    perception_id to tie back to the duel row / prompt archive.
-
-    Never raises: this is observability inside the research loop — a broken
-    accrual must never cost a trade.
-    """
-    try:
-        if str(duelist_row.get("duelist_verdict") or "") != "CLOSE":
-            return
-        held = next((p for p in (open_positions or []) if p.get("coin") == coin), None)
-        if held is None:
-            return
-        side = str(held.get("side") or "?")
-        conf = float(duelist_row.get("duelist_confidence") or 0.0)
-        age_s = spot_s = peak_s = basis_s = mark_s = "n/a"
-        try:
-            from hermes_trader.agents import dsl_exit as _dslx
-            trk = _dslx._active_positions.get(f"{coin}_{side}")
-            if trk is not None and trk.entry_px:
-                e = float(trk.entry_px)
-                pk = float(trk.peak_px or e)
-                age_s = f"{int((time.time() - trk.entry_time) // 60)}min"
-                peak_pct = ((pk - e) / e * 100) if side == "long" else ((e - pk) / e * 100)
-                peak_s = f"{peak_pct:+.2f}%"
-                basis_s = f"{e:.6g}"
-                m = float(getattr(trk, "last_mark_px", None) or 0.0)
-                if m > 0:
-                    spot_pct = ((m - e) / e * 100) if side == "long" else ((e - m) / e * 100)
-                    spot_s = f"{spot_pct:+.2f}%"
-                    mark_s = f"{m:.6g}"
-        except Exception:  # noqa: BLE001 — tracker read is best-effort
-            pass
-        logger.info(
-            f"[gate][SHADOW] duelist_close_exit WOULD HAVE CLOSED {coin} {side}: "
-            f"dl_conf {conf:.2f}, position age {age_s}, spot {spot_s}, peak {peak_s}, "
-            f"entry {basis_s}, mark {mark_s}, pid {duelist_row.get('perception_id', 'unknown')}"
-        )
-    except Exception as e:  # noqa: BLE001 — accrual must never break the loop
-        logger.debug(f"[research] duelist_close_exit accrual failed for {coin}: {e}")
-
-
-def _dv_close_voice_mode(cv: Dict[str, Any]) -> str:
-    """Tri-state resolution for the decision-voice CLOSE VOICE (B.50,
-    t_af6dfa45): returns "off" | "shadow" | "live".
-
-    The mode lives in the decision_voice OBSERVER seat's MODEL PROFILE,
-    close_veto block (that model's conf scale is what the threshold was
-    priced against, so the mode travels with the model — same
-    structural-weld principle as state_admission): config-models/
-    <profile>.json -> "close_veto": {"mode": "off"|"shadow"|"live", ...}.
-    A malformed value logs LOUD and fail-safes to shadow (never fires
-    accidentally). Block or mode absent -> shadow (fail-safe, accrual
-    only). `decision_voice_gate.enabled` remains the master kill, checked
-    by the caller BEFORE mode resolution."""
-    raw = cv.get("mode")
-    if raw is None:
-        return "shadow"
-    mode = str(raw).strip().lower()
-    if mode in ("off", "shadow", "live"):
-        return mode
-    logger.warning(
-        f"[gate] dv_close_veto: model profile close_veto mode {raw!r} "
-        f"(expected off|shadow|live) — fail-safe to shadow, NOT firing")
-    return "shadow"
-
-
-def _dv_close_exit_accrual(
-    coin: str,
-    dv_row: Dict[str, Any],
-    open_positions: List[Dict[str, Any]],
-) -> Optional[Dict[str, Any]]:
-    """Decision-voice close_veto (clef-gate scope Change 3, promoted LIVE by
-    B.50/t_af6dfa45). Returns a fire-SPEC dict when the close voice is LIVE
-    and would act; None otherwise. Never acts here — the caller attaches the
-    spec to the analysis dict and route_verdict executes it as a synthetic
-    CLOSE (close_source "dv"). Shadow mode keeps the original log-only
-    accrual byte-identical; off is silent.
-
-    The dv observer already answers `close_now` (noul) on EVERY scan for a
-    HELD coin (the question is only asked when held — the phantom-CLOSE class
-    stays structurally impossible), so this check is free: no new endpoint
-    call, no dsl_exit import cycle.
-
-    Fires when: held AND close_now >= threshold AND the primary did NOT say
-    CLOSE (a primary CLOSE closes the position anyway — not a split).
-    grace_minutes suppresses young positions in EVERY mode (don't fight
-    fresh entries; mirrors the dsl grace).
-
-    LIVE is fail-closed on tracker data: age/grace come from the dsl_exit
-    tracker, and firing without it would bypass the grace check — no
-    tracker, no fire (loud line instead; shadow still logs its line).
-
-    Settings live in the OBSERVER's model profile close_veto block
-    {mode, threshold, grace_minutes} — resolved via dv_gate_block,
-    threshold default 0.50, grace default 90min, all hot read. `decision_
-    voice_gate.enabled` stays the master kill. Every firing logs the raw
-    close_now so all threshold variants are priced offline. Never raises.
-    """
-    try:
-        from hermes_trader.agents.config_store import read_agent_config
-        gate = (read_agent_config().get("decision_voice_gate") or {})
-        if not bool(gate.get("enabled", False)):
-            return None
-        cv = dv_gate_block("close_veto")
-        held = next((p for p in (open_positions or [])
-                     if p.get("coin") == coin), None)
-        if held is None:
-            return
-        close_p = dv_row.get("dv_close_now")
-        if close_p is None:
-            return
-        close_p = float(close_p)
-        threshold = float(cv.get("threshold", 0.50))
-        if close_p < threshold:
-            return
-        side = str(held.get("side") or "?")
-        age_s = spot_s = peak_s = basis_s = mark_s = "n/a"
-        tracker_ok = False
-        try:
-            from hermes_trader.agents import dsl_exit as _dslx
-            trk = _dslx._active_positions.get(f"{coin}_{side}")
-            if trk is not None and trk.entry_px:
-                e = float(trk.entry_px)
-                pk = float(trk.peak_px or e)
-                age_min = (time.time() - trk.entry_time) // 60
-                grace = float(cv.get("grace_minutes", 90))
-                if age_min < grace:
-                    return  # young position — don't fight fresh entries
-                tracker_ok = True  # grace verified against real tracker data
-                age_s = f"{int(age_min)}min"
-                peak_pct = ((pk - e) / e * 100) if side == "long" else ((e - pk) / e * 100)
-                peak_s = f"{peak_pct:+.2f}%"
-                basis_s = f"{e:.6g}"
-                m = float(getattr(trk, "last_mark_px", None) or 0.0)
-                if m > 0:
-                    spot_pct = ((m - e) / e * 100) if side == "long" else ((e - m) / e * 100)
-                    spot_s = f"{spot_pct:+.2f}%"
-                    mark_s = f"{m:.6g}"
-        except Exception:  # noqa: BLE001 — tracker read is best-effort
-            pass
-        mode = _dv_close_voice_mode(cv)
-        if mode == "off":
-            return None
-        if mode == "live":
-            if not tracker_ok:
-                logger.warning(
-                    f"[gate] dv_close_veto WOULD NOT FIRE {coin} {side}: "
-                    f"close_now {close_p:.2f} >= {threshold:.2f} but the dsl "
-                    f"tracker is unreadable — age/grace unverifiable, "
-                    f"fail-closed (live mode never fires without tracker data); "
-                    f"pid {dv_row.get('perception_id', 'unknown')}")
-                return None
-            spec = {
-                "coin": coin,
-                "side": side,
-                "close_now": close_p,
-                "threshold": threshold,
-                "age": age_s,
-                "spot": spot_s,
-                "peak": peak_s,
-                "entry": basis_s,
-                "mark": mark_s,
-                "model": dv_row.get("dv_model", "?"),
-                "perception_id": dv_row.get("perception_id", "unknown"),
-            }
-            logger.info(
-                f"[gate] dv_close_veto FIRED -> dv_close queued for {coin} "
-                f"{side}: close_now {close_p:.2f} >= {threshold:.2f}, "
-                f"position age {age_s}, spot {spot_s}, peak {peak_s}, "
-                f"entry {basis_s}, mark {mark_s}, model {spec['model']}, "
-                f"pid {dv_row.get('perception_id', 'unknown')}")
-            return spec
-        logger.info(
-            f"[gate][SHADOW] dv_close_veto WOULD HAVE CLOSED {coin} {side}: "
-            f"close_now {close_p:.2f} >= {threshold:.2f}, position age {age_s}, "
-            f"spot {spot_s}, peak {peak_s}, entry {basis_s}, mark {mark_s}, "
-            f"pid {dv_row.get('perception_id', 'unknown')}"
-        )
-        return None
-    except Exception as e:  # noqa: BLE001 — accrual must never break the loop
-        logger.debug(f"[research] dv_close_veto accrual failed for {coin}: {e}")
-
-
 # Code default for the PRIMARY slot's sampling — exactly what was sent before
 # this became configurable (temperature 0.1 ONLY; adding keys would itself
 # change behavior). The live value is hot-tunable via the agent config's
-# `llm.sampling` block (P11, moved into the `llm` block with the model name);
-# the duelist slot has its own independent default + `llm.duelist_sampling`
-# block in duel_store.py, so each slot's settings can travel with its own
-# model.
+# `llm.sampling` block (P11, moved into the `llm` block with the model name).
 PRIMARY_SAMPLING_DEFAULT: Dict[str, Any] = {"temperature": 0.1}
 
 
@@ -2361,9 +1888,10 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
     # contract (build_state + build_questions + call_systemone +
     # verdict_from_answers, whose output is parse_verdict-shaped), so
     # every gate/sizing/executor site downstream is engine-agnostic.
-    # The thin-history guard, prompt build, duelist, and everything after
-    # `parsed` are untouched.
+    # The prompt build and everything after `parsed` are engine-agnostic.
     engine_cfg = primary_engine_config()
+    primary_response_model = None
+    primary_attribution_verified = None
     if engine_cfg["engine"] == "systemone":
         ai_t0 = time.monotonic()
         so = systemone_primary_verdict(
@@ -2372,6 +1900,36 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
             wr.get("rate", 0), int(wr.get("total", 0)),
             engine_cfg,
         )
+        if so is not None:
+            # The producer normally validates before returning.  Keep a second
+            # boundary check here so a malformed producer/test double cannot
+            # raise into research or become a verified PASS downstream.
+            try:
+                if not isinstance(so, dict):
+                    raise TypeError("primary result must be an object")
+                required = {
+                    "parsed", "raw_parsed", "answers", "state", "questions",
+                    "request_json", "request_sha256", "wall_ms", "server_ms",
+                }
+                if not required.issubset(so):
+                    raise ValueError("primary result is incomplete")
+                validate_typed_answers(so["answers"], so["questions"])
+                parsed_candidate = so["parsed"]
+                required_parsed = {
+                    "verdict", "confidence", "side", "entry_px", "stop_px",
+                    "tp_px", "news_risk", "reasoning",
+                }
+                if (
+                    not isinstance(parsed_candidate, dict)
+                    or not required_parsed.issubset(parsed_candidate)
+                    or parsed_candidate.get("verdict") not in {
+                        "LONG", "SHORT", "PASS", "VETO", "CLOSE"
+                    }
+                ):
+                    raise ValueError("primary parsed result is invalid")
+            except Exception as exc:  # noqa: BLE001 — malformed primary is failure-PASS
+                logger.warning(f"[research] {coin}: invalid primary result: {exc}")
+                so = None
         primary_ms = int((time.monotonic() - ai_t0) * 1000)
         if so is None:
             # Owner call 2026-10-13: a failed systemone primary is a
@@ -2398,6 +1956,37 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
             ai_text = json.dumps(so["answers"])
             primary_server_ms = so["server_ms"]
             request_json = so["request_json"]
+            primary_response_model = so.get("response_model")
+            # The response identity, not the configured slot, determines a
+            # match/mismatch.  Missing identity stays unknown; an explicit
+            # producer refusal is never overridden by a fake or config value.
+            if isinstance(primary_response_model, str) and primary_response_model.strip():
+                reported_verified = so.get("attribution_verified")
+                if reported_verified is False:
+                    # An explicit producer refusal is never overridden by a
+                    # matching-looking fake/config value.
+                    primary_attribution_verified = False
+                elif reported_verified is True:
+                    primary_attribution_verified = (
+                        primary_response_model == engine_cfg["model"]
+                    )
+                elif reported_verified is None:
+                    # Legacy fakes may omit the flag; the response identity
+                    # itself is sufficient only when it exactly matches.
+                    primary_attribution_verified = (
+                        primary_response_model == engine_cfg["model"]
+                    )
+                else:
+                    primary_attribution_verified = None
+            else:
+                # A producer's explicit failure is still a failure when the
+                # response identity is absent; never turn it into the legacy
+                # no-response ai_down exemption.  Old fakes with no flag stay
+                # unknown rather than becoming verified.
+                reported_verified = so.get("attribution_verified")
+                primary_attribution_verified = (
+                    None if reported_verified is None else False
+                )
             _srv_s = f", {primary_server_ms}ms server" if primary_server_ms is not None else ""
             logger.info(
                 f"[research] systemone primary ({engine_cfg['model']}) completed "
@@ -2420,10 +2009,14 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
             prior_block_computed=bool(prior_block),
             prior_block_text=(prior_block or None),
         )
+        # Keep the configured model separate from the server-reported identity.
+        # None/None means attribution is unknown for legacy fakes or a response
+        # without a model field; it must never be presented as verified.
+        primary_archive["response_model"] = primary_response_model
+        primary_archive["attribution_verified"] = primary_attribution_verified
         if so is not None:
             primary_archive["request_sha256"] = so["request_sha256"]
             primary_archive["raw_parsed"] = so["raw_parsed"]
-            primary_archive["request_complete"] = True
         prompt_log.record_call(primary_archive)
         # The secondary decision model is observation-only.  Dispatch the exact
         # primary request to its own endpoint in a bounded background queue;
@@ -2464,103 +2057,24 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
             prior_block_computed=bool(prior_block),
         ))
 
-    # The model name that ANSWERED this call (config `llm.model` → env),
-    # resolved at the call site so the `Verdict:` log line, the `Trade
-    # result` row AND the duel row always show the model that actually spoke
-    # — the 2026-08-25 model-switch forensics gap (a name read later from
-    # env can disagree with the one used when the config has since been
-    # flipped). Same principle for the systemone seat: the decision model
-    # that answered is the primary_model the ledger join AND the A/B duel
-    # attribute to. Resolved once, ahead of the duelist hook, shared below.
-    primary_model = (
+    # Resolve the answering primary model once for the analysis/result snapshot.
+    # A SystemOne response is attributable to a seat only when its non-empty
+    # response identity exactly matches the configured seat.  Otherwise keep
+    # the configured name separately for the executor's fail-closed check, but
+    # do not let it select profiles, gate bars, or ledger attribution.
+    configured_primary_model = (
         engine_cfg["model"] if engine_cfg["engine"] == "systemone"
         else effective_primary_model()
     )
-
-    # A/B duelist: the SAME prompt to the second model, recorded but never
-    # used. Runs AFTER the primary verdict so a duelist outage (slow 9B server
-    # included) can never delay or break execution. `duelist_at_entry` is
-    # carried into the analysis dict → executor's entry-context snapshot →
-    # the outcome store's close row, which is the join the A/B report
-    # (duel_store.aggregate) keys on. The primary's wall AND server-reported
-    # processing times ride along so the duel row can report the queue gap.
-    duelist_row = _duelist_verdict(
-        system_prompt, user_message, coin, perception,
-        parsed["verdict"], parsed["confidence"],
-        primary_ms=primary_ms,
-        primary_server_ms=primary_server_ms,
-        held_coins=held_coins,
-        primary_model=primary_model,
-    )
-    # Decision-voice observer (2026-10-07): a DIFFERENT CLASS of LLM call —
-    # a decision model (Cloudflare Clef family) answering a typed
-    # state+questions schema via llama.cpp's /v1/systemone, probabilities in
-    # one forward pass, no text generation, no parse_verdict. Shadow-only
-    # like the duelist: recorded, never gates, never executes. Dormant when
-    # no endpoint/model is named (decision_voice.py). Runs AFTER the primary
-    # verdict, so an outage can never delay or break execution.
-    wr_dv = wr  # the same win-rate snapshot the system prompt used
-    dv_row = decision_voice_verdict(
-        coin, perception, tf1h, tf4h, tf1d,
-        funding_raw, news, open_positions,
-        wr_dv.get("rate", 0), int(wr_dv.get("total", 0)),
-        parsed["verdict"], parsed["confidence"],
-        primary_ms=primary_ms,
-    )
-    # B.50 (t_af6dfa45): the dv close voice. Shadow mode accrues the
-    # WOULD-HAVE-CLOSED line (mirrors the B.10 duelist line); LIVE mode
-    # (model-profile close_veto block mode "live") returns a fire-SPEC that rides the
-    # analysis dict to route_verdict as a synthetic dv_close.
-    _dv_close_fire = None
-    if dv_row is not None:
-        # clef-gate scope Change 3: dv close_now exit check. Skipped when
-        # the primary also said CLOSE — that split is not a
-        # would-have-closed case (the position closes anyway).
-        if parsed["verdict"] != "CLOSE":
-            _dv_close_fire = _dv_close_exit_accrual(coin, dv_row, open_positions)
-        try:
-            from hermes_trader.session_log import append as _log_event_dv
-            _log_event_dv({
-                "event": "decision_voice", "coin": coin,
-                "primary_verdict": dv_row["primary_verdict"],
-                "dv_verdict": dv_row["dv_verdict"],
-                "dv_model": dv_row["dv_model"],
-                "agree": dv_row["dv_verdict"] == dv_row["primary_verdict"],
-                "dv_confidence": dv_row["dv_confidence"],
-                "dv_ms": dv_row["dv_ms"],
-                "dv_server_ms": dv_row["dv_server_ms"],
-            })
-        except Exception:
-            pass
-
-    if duelist_row is not None:
-        # B.10 shadow accrual: duelist CLOSE on a held coin that the primary
-        # did NOT close -> log the counterfactual (log-only, never acts).
-        # Skipped when the primary also said CLOSE — that split is not a
-        # would-have-closed case (the position closes anyway).
-        if parsed["verdict"] != "CLOSE":
-            _duelist_close_exit_accrual(coin, duelist_row, open_positions)
-        try:
-            from hermes_trader.session_log import append as _log_event
-            _log_event({
-                "event": "duel", "coin": coin,
-                "primary_verdict": duelist_row["primary_verdict"],
-                "duelist_verdict": duelist_row["duelist_verdict"],
-                "primary_model": duelist_row["primary_model"],
-                "duelist_model": duelist_row["duelist_model"],
-                "agree": duelist_row["duelist_verdict"] == duelist_row["primary_verdict"],
-                "primary_ms": duelist_row["primary_ms"],
-                "duelist_ms": duelist_row["duelist_ms"],
-                "primary_server_ms": duelist_row["primary_server_ms"],
-                "duelist_server_ms": duelist_row["duelist_server_ms"],
-            })
-        except Exception:
-            pass
-
-    # The model name that ANSWERED this call — resolved ahead of the duelist
-    # hook (single resolution shared with the duel row; the 2026-08-25
-    # forensics rule applies: name the model that spoke, not what env says
-    # later after a config flip).
+    primary_model = configured_primary_model
+    if engine_cfg["engine"] == "systemone":
+        primary_model = (
+            configured_primary_model
+            if primary_attribution_verified is True
+            and isinstance(primary_response_model, str)
+            and primary_response_model == configured_primary_model
+            else None
+        )
 
     # Fired breakout hit (t_1999904f): the direction gate needs the break
     # DIRECTION + context, not just the boolean. None when no breakout fired
@@ -2619,53 +2133,6 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
         # forensics so the session log / memory distinguish a downgraded
         # CLOSE from a genuine PASS.
         "close_guard_downgraded": bool(parsed.get("close_guard_downgraded")),
-        # A/B duelist verdict (None when the duelist is disabled/failed). Must
-        # survive this whitelist: the executor snapshots it into the entry
-        # context so the close row can attribute the same trade to the second
-        # model. Carries only verdict-level data — the full reasoning lives in
-        # the duel JSONL to keep the analysis (and the memory file) lean.
-        "duelist_at_entry": (
-            {
-                "model": duelist_row["duelist_model"],
-                "verdict": duelist_row["duelist_verdict"],
-                "confidence": duelist_row["duelist_confidence"],
-                "side": duelist_row["duelist_side"],
-                # Which SEAT answered ("primary"/"fallback") — under a
-                # seat-backup the model above may not be the seat the config
-                # names, and the abstention veto resolves its ceiling per seat.
-                # WHITELIST REGRESSION POINT: a key not listed here never
-                # reaches the executor's GateContext.
-                "seat": duelist_row.get("duelist_seat"),
-            }
-            if duelist_row is not None else None
-        ),
-        # Decision-voice verdict at entry (None when disabled/failed). Same
-        # join purpose as duelist_at_entry: the executor snapshots it into
-        # the entry context so the close row attributes the same trade to
-        # the decision model. Verdict-level only — the raw per-option
-        # probabilities live in the DV JSONL.
-        "decision_voice_at_entry": (
-            {
-                "model": dv_row["dv_model"],
-                "verdict": dv_row["dv_verdict"],
-                "confidence": dv_row["dv_confidence"],
-                "side": dv_row["dv_side"],
-                # SCALARS the live gates read (clef-gate scope Change 1).
-                # WHITELIST REGRESSION POINT: a field not listed here
-                # silently never reaches the executor (2026-08 pitfall —
-                # duelist_at_entry lost its fields the same way).
-                "trap": dv_row["dv_trap"],
-                "close_now": dv_row["dv_close_now"],
-            }
-            if dv_row is not None else None
-        ),
-        # DV close-voice fire spec (B.50, t_af6dfa45): None unless the
-        # decision_voice seat's model profile close_veto block arms mode "live"
-        # AND the held-position conditions passed this scan. Consumed by
-        # route_verdict: executed as a synthetic CLOSE tagged
-        # close_source "dv" (ledger exit type dv_close).
-        # WHITELIST REGRESSION POINT: absent key = never routes.
-        "dv_close_fire": _dv_close_fire,
         "created_at": int(time.time() * 1000),
         # Carry forward so risk gates can read own-coin signal strength.
         "composite_score": float(perception.get("composite_score", 0) or 0),
@@ -2728,6 +2195,11 @@ def research(coin: str, perception: Dict[str, Any]) -> Dict[str, Any]:
     # Keeping this would duplicate logs; executor owns the signal now.
     if parsed["verdict"] in ("LONG", "SHORT"):
         pass  # Chronos handled in executor.py
+
+    if engine_cfg["engine"] == "systemone":
+        analysis["primary_model_configured"] = configured_primary_model
+        analysis["primary_response_model"] = primary_response_model
+        analysis["primary_attribution_verified"] = primary_attribution_verified
 
     memory.record_analysis(analysis)
     return analysis

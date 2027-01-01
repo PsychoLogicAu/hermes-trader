@@ -699,26 +699,6 @@ def test_unrelated_underflow_write_keeps_numeric_consumers(tmp_path, monkeypatch
     assert rg.equity_risk_cap(_ctx(), after["max_total_notional_pct"])["pass"] is False
 
 
-def test_unrelated_abstention_underflow_stays_fail_closed_after_write(
-        tmp_path, monkeypatch):
-    from hermes_trader.agents import config_store
-
-    config_path = tmp_path / "agent.json"
-    config_path.write_text(
-        '{"abstention_veto_gate":{"enabled":true,"shadow_mode":false,'
-        '"max_confidence":1e-999,"max_blocks_per_day":0}}\n'
-    )
-    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
-    ctx = _ctx(confidence=0.1)
-    ctx.duelist_verdict = "PASS"
-    ctx.duelist_confidence = 0.4
-    cfg = config_store.read_agent_config()
-    before = rg.abstention_veto_gate(ctx, cfg["abstention_veto_gate"])
-    config_store.write_agent_config(cfg)
-    after_cfg = config_store.read_agent_config()
-    after = rg.abstention_veto_gate(ctx, after_cfg["abstention_veto_gate"])
-    assert before["pass"] is False and after["pass"] is False
-    assert type(after_cfg["abstention_veto_gate"]["max_confidence"]) is float
 
 
 def test_camel_aliases_keep_underflow_lossless_and_fail_closed(monkeypatch):
@@ -1205,7 +1185,7 @@ def test_strict_eval_rejects_neutral_config_before_gate(monkeypatch, config, key
     ctx.require_config_snapshot = True
     ctx.decision_profile_snapshot = {
         "config": config,
-        "primary_profile": {}, "duelist_profile": {},
+        "primary_profile": {},
         "confidence_floor": 0.8,
     }
     ctx.decision_signal_snapshot = {}
@@ -1242,7 +1222,7 @@ def test_strict_eval_rejects_raw_neutral_aliases_before_canonicalization(
     ctx.require_config_snapshot = True
     ctx.decision_profile_snapshot = {
         "config": loaded,
-        "primary_profile": {}, "duelist_profile": {},
+        "primary_profile": {},
         "confidence_floor": 0.8,
     }
     ctx.decision_signal_snapshot = {}
@@ -1272,7 +1252,7 @@ def test_strict_eval_rejects_flattened_provenance_required_snapshot(
     ctx.require_config_snapshot = True
     ctx.decision_profile_snapshot = {
         "config": snapshot_config,
-        "primary_profile": {}, "duelist_profile": {},
+        "primary_profile": {},
         "confidence_floor": 0.8,
         "_raw_neutral_provenance_required": True,
     }
@@ -1300,7 +1280,7 @@ def test_strict_eval_rejects_divergent_local_raw_neutral(monkeypatch):
     ctx.require_config_snapshot = True
     ctx.decision_profile_snapshot = {
         "config": snapshot_config,
-        "primary_profile": {}, "duelist_profile": {},
+        "primary_profile": {},
         "confidence_floor": 0.8,
         "_raw_neutral_provenance_required": True,
     }

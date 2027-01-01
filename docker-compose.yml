@@ -17,14 +17,10 @@ services:
       # needed for profile CONTENT changes (the mount itself needs one).
       - ./config-models:/app/config-models:ro
       - ./trader-logs:/app/log:rw
-      # A/B model-duel log (duel_store.py appends; HERMES_DUEL_FILE below).
-      # Directory mount per the EBUSY rule; the file is pre-created host-side
-      # (scripts/build.sh) so append-only writes work.
-      - ./duel-logs:/app/duel-logs:rw
-      # Decision-voice observer log (decision_voice.py appends; HERMES_DV_FILE
-      # below) — same directory-mount pattern as duel-logs: the shadow
-      # accrual must survive rebuilds/recreates or the offline join has no data.
-      - ./dv-logs:/app/dv-logs:rw
+      # Log-only secondary decision-model challenger accrual. The directory
+      # mount keeps paired JSONL rows across rebuilds/recreates; scripts/build.sh
+      # pre-creates the directory and file for append-only writes.
+      - ./challenger-logs:/app/challenger-logs:rw
       # Persistent candle cache (candlestore.py, t_18e7517a): harvested bars
       # must survive rebuilds — HL retention (5m ~17d) makes history past it
       # unrecoverable, so a recreate without this mount = permanent loss.
@@ -53,12 +49,8 @@ services:
       - HERMES_AGENT_MEMORY_FILE=/data/.agent-memory.json
       - HERMES_DSL_STATE_FILE=/data/.dsl-state.json
       - HERMES_POSITIONS_SNAPSHOT_FILE=/data/.positions-snapshot.json
-      # Model-duel A/B log — on a bind mount so it survives rebuilds
-      # (default ~/.hermes-trader-duel.jsonl sits on the writable layer).
-      - HERMES_DUEL_FILE=/app/duel-logs/hermes-trader-duel.jsonl
-      # Decision-voice shadow log — same reason (clef-gate accrual join reads
-      # this after recreates).
-      - HERMES_DV_FILE=/app/dv-logs/hermes-trader-dv.jsonl
+      # Paired primary/challenger observations — persistent across recreates.
+      - HERMES_CHALLENGER_FILE=/app/challenger-logs/hermes-trader-challenger.jsonl
       # Candle store mount point (t_18e7517a). Presence of this env is the
       # mount, NOT the posture: harvest/backfill only run when the
       # candle_store.enabled block is true in .agent-config.json (config

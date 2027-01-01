@@ -929,11 +929,25 @@ def _process_coin_run(perception, ctx):
         # Model name on every verdict line — the model that ANSWERED this call
         # (carried on the analysis by research.research; resolved there from
         # the agent config's `llm.model` → env), so a config flip between
-        # calls can never make this line lie. The helper fallback covers
-        # analyses built before the key existed.
-        from hermes_trader.agents.duel_store import effective_primary_model as _epm
-        _pm = analysis.get("primary_model") or _epm()
-        logger.info(f"Verdict: {analysis['verdict']}, Confidence: {analysis['confidence']} (model: {_pm})")
+        # calls can never make this line lie.  SystemOne carries explicit
+        # response identity and verification fields; never substitute the
+        # configured slot for an unverified response.
+        if "primary_model_configured" in analysis:
+            _response = analysis.get("primary_response_model")
+            _verified = analysis.get("primary_attribution_verified")
+            _pm = _response if _verified is True else "unverified"
+            _attribution = (
+                f", response={_response!r}, configured="
+                f"{analysis.get('primary_model_configured')!r}, verified={_verified!r}"
+            )
+        else:
+            from hermes_trader.agents.duel_store import effective_primary_model as _epm
+            _pm = analysis.get("primary_model") or _epm()
+            _attribution = ""
+        logger.info(
+            f"Verdict: {analysis['verdict']}, Confidence: {analysis['confidence']} "
+            f"(model: {_pm}{_attribution})"
+        )
         # Store the full LLM reasoning verbatim — no character cap.
         # The feed shows the complete rationale.
         _r = (analysis.get('reasoning') or '').strip()

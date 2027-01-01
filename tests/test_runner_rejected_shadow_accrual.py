@@ -725,47 +725,6 @@ def test_authoritative_accrual_rejects_non_verdict_with_evaluation(monkeypatch, 
     assert "non_verdict_status_with_gate_evaluation" in result["error"]
 
 
-def test_decision_snapshot_reuses_shared_profile_file(monkeypatch):
-    ex, _, _ = _exec_baseline(monkeypatch, {})
-    profile = {
-        "model": "shared-model",
-        "entry_min_confidence": 0.65,
-        "trap_veto": {"mode": "live", "threshold": 0.4},
-    }
-    file_reads = []
-    model_reads = []
-
-    def read_profile(filename):
-        file_reads.append(filename)
-        return profile
-
-    def read_profile_for_model(model):
-        model_reads.append(model)
-        return profile
-
-    monkeypatch.setattr(ex, "read_model_profile", read_profile)
-    monkeypatch.setattr(ex, "read_model_profile_for_model", read_profile_for_model)
-    config = {
-        "decision_voice_gate": {"enabled": True},
-        "llm": {"decision_voice": {
-            "model_profile": "shared-file",
-            "trap_veto": {"mode": "shadow", "threshold": 0.5},
-        }},
-    }
-    analysis = _analysis(
-        primary_model="shared-model",
-        duelist_at_entry={"model": "shared-model"},
-    )
-    snapshot = ex._resolve_decision_snapshot(analysis, config)
-
-    assert file_reads == ["shared-file"]
-    assert model_reads == []
-    assert snapshot["primary_profile"] == profile
-    assert snapshot["duelist_profile"] == profile
-    assert snapshot["decision_voice_slot"]["trap_veto"] == {
-        "mode": "shadow", "threshold": 0.5,
-    }
-    assert "model_profile" not in snapshot["decision_voice_slot"]
 
 
 def test_structural_override_reuses_primary_profile_for_later_snapshot(monkeypatch):
@@ -827,20 +786,13 @@ def test_nested_snapshot_validator_rejects_incomplete_handoffs():
     from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
 
     base = {
-        "primary_profile": {}, "duelist_profile": {},
+        "primary_profile": {},
         "confidence_floor": 0.8,
     }
     assert _validate_decision_profile_snapshot({**base, "config": {}}) == (
         "decision_profile_snapshot_config_invalid")
     assert _validate_decision_profile_snapshot({
-        **base,
-        "config": {"decision_voice_gate": {"enabled": True}},
-        "decision_voice_slot": None,
-    }) == "decision_profile_snapshot_decision_voice_slot_invalid"
-    assert _validate_decision_profile_snapshot({
-        **base,
-        "config": {"decision_voice_gate": {"enabled": True}},
-        "decision_voice_slot": {"model": "dv"},
+        **base, "config": {"mode": "shadow"},
     }) is None
 
 
@@ -851,7 +803,7 @@ def test_nested_snapshot_validator_rejects_invalid_confidence_floor(floor):
     from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
     snapshot = {
         "config": {"mode": "shadow"}, "primary_profile": {},
-        "duelist_profile": {}, "confidence_floor": floor,
+        "confidence_floor": floor,
     }
     assert _validate_decision_profile_snapshot(snapshot) == (
         "decision_profile_snapshot_confidence_floor_invalid")
@@ -862,7 +814,7 @@ def test_nested_snapshot_validator_accepts_valid_confidence_floor(floor):
     from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
     snapshot = {
         "config": {"mode": "shadow"}, "primary_profile": {},
-        "duelist_profile": {}, "confidence_floor": floor,
+        "confidence_floor": floor,
     }
     assert _validate_decision_profile_snapshot(snapshot) is None
 
@@ -872,7 +824,6 @@ def test_nested_snapshot_validator_rejects_underflow_sentinel():
     from hermes_trader.agents.risk_gates import _validate_decision_profile_snapshot
     snapshot = {
         "config": {"mode": "shadow"}, "primary_profile": {},
-        "duelist_profile": {},
         "confidence_floor": JsonUnderflowFloat("1e-999"),
     }
     assert _validate_decision_profile_snapshot(snapshot) == (
@@ -890,7 +841,7 @@ def test_resolver_malformed_confidence_floor_cannot_bypass_nested_gate(
     monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
     monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
     analysis = {
-        "side": "long", "primary_model": "seat", "duelist_at_entry": {},
+        "side": "long", "primary_model": "seat",
     }
     snapshot = executor._resolve_decision_snapshot(
         analysis, {"mode": "shadow", "min_ai_confidence": raw},
@@ -913,7 +864,7 @@ def test_resolver_numeric_zero_confidence_floor_preserves_gate_off(monkeypatch):
     monkeypatch.setattr(market_regime, "classify_asset", lambda coin: "crypto")
     monkeypatch.setattr(hyperfeed, "market_get_funding_regime", lambda: {})
     analysis = {
-        "side": "long", "primary_model": "seat", "duelist_at_entry": {},
+        "side": "long", "primary_model": "seat",
     }
     snapshot = executor._resolve_decision_snapshot(
         analysis, {"mode": "shadow", "min_ai_confidence": 0.0},
@@ -938,7 +889,7 @@ def test_underflow_config_cannot_disable_nested_confidence_gate(
     config = config_store.read_agent_config()
     assert isinstance(config["min_ai_confidence"], config_store.JsonUnderflowFloat)
     snapshot = executor._resolve_decision_snapshot(
-        {"side": "long", "primary_model": "seat", "duelist_at_entry": {}},
+        {"side": "long", "primary_model": "seat"},
         config, cached_primary_profile={})
     assert snapshot["confidence_floor"] == 0.8
 
@@ -970,7 +921,7 @@ def test_config_write_read_underflow_cannot_disable_nested_confidence_gate(
     config_store.write_agent_config(raw)
     config = config_store.read_agent_config()
     snapshot = executor._resolve_decision_snapshot(
-        {"side": "long", "primary_model": "seat", "duelist_at_entry": {}},
+        {"side": "long", "primary_model": "seat"},
         config, cached_primary_profile={})
     assert snapshot["confidence_floor"] == 0.8
 
@@ -1026,7 +977,7 @@ def test_nested_gate_rejects_missing_signal_snapshot():
     ctx.require_config_snapshot = True
     ctx.decision_profile_snapshot = {
         "config": {"mode": "shadow"}, "primary_profile": {},
-        "duelist_profile": {}, "confidence_floor": 0.8,
+        "confidence_floor": 0.8,
     }
     with pytest.raises(ValueError, match="decision signal snapshot"):
         risk_gates.eval_all_gates(ctx, ctx.decision_profile_snapshot["config"])
@@ -1571,7 +1522,7 @@ def test_outer_probe_uses_snapshot_after_live_mutation(monkeypatch):
 
     monkeypatch.setattr(ex, "eval_all_gates", gate)
     result = ex.maybe_execute(_analysis(
-        primary_model="seat", duelist_at_entry={"model": "duelist"}))
+        primary_model="seat"))
 
     assert result["executed"] is False
     assert result["reason"] == RUNNER_REASON
@@ -1580,7 +1531,7 @@ def test_outer_probe_uses_snapshot_after_live_mutation(monkeypatch):
     assert seen["snapshot"]["primary_profile"]["gate_bars"][
         "runner_entry_gate"]["min_confidence"] == 0.61
     assert len(config_reads) == 1
-    assert len(profile_reads) == 2
+    assert len(profile_reads) == 1
     assert cooldown_reads == ["BTC"]
     assert len(floor_reads) == 1
     assert shadow_calls.count("run") == 0
@@ -1598,7 +1549,6 @@ def test_runner_pass_does_not_apply_probe_profile_snapshot(monkeypatch):
     nested_snapshot = {
         "config": {"mode": "SHADOW", "probe_only": True},
         "primary_profile": {},
-        "duelist_profile": {},
         "confidence_floor": 0.65,
     }
     monkeypatch.setattr(
@@ -2308,7 +2258,6 @@ def _run_snapshot_eval_without_state_preparation(
     ctx.decision_profile_snapshot = {
         "config": config,
         "primary_profile": ctx.decision_profile_snapshot["primary_profile"],
-        "duelist_profile": {},
         "confidence_floor": floor,
     }
     monkeypatch.setattr(
@@ -2337,22 +2286,18 @@ def test_camel_case_restrictive_confidence_bars_are_applied_in_strict_eval(
         '"runner_entry_gate":{"allow_shorts":true,"bypass_low_volume":true,'
         '"bypassLowVolumeMinConf":0.95},'
         '"chronos3_mismatch_gate":{"enabled":true,"shadow_mode":false,'
-        '"minConf":0.95,"min_composite":60,"min_abs_median_pct":0.5},'
-        '"abstention_veto_gate":{"enabled":true,"shadow_mode":false,'
-        '"escapeMinConf":0.95,"escape_min_composite":60,"max_confidence":0.55}}'
+        '"minConf":0.95,"min_composite":60,"min_abs_median_pct":0.5}}'
     )
     config = _roundtrip_confidence_config(tmp_path, monkeypatch, text)
     ctx = _snapshot_state_ctx(
         {}, primary_model=None, confidence=0.90,
         market_volume_24h_usd=0.0, chronos3_median_pct=-2.0,
-        duelist_verdict="PASS", duelist_confidence=0.20,
     )
     result = _run_snapshot_eval_without_state_preparation(
         monkeypatch, ctx, config, regime="neutral", floor=0.80)
     assert result["blocked"] is True
     assert result["results"]["liquidity"]["pass"] is False
     assert result["results"]["chronos3_mismatch"]["pass"] is False
-    assert result["results"]["abstention_veto"]["pass"] is False
 
 
 @pytest.mark.parametrize("raw", [
@@ -3450,7 +3395,7 @@ def test_post_shadow_early_return_does_not_capture_account_handoff(monkeypatch):
 
 
 def _run_nonexecutor_route_warmup(monkeypatch, verdict="VETO", *,
-                                  accrual=True, decision_voice_close=False):
+                                  accrual=True):
     """Run the real loop route/finally sequence with hermetic signal spies."""
     from test_cooldown_research_skip import (
         CFG_MOMENTUM_OFF, _FakeMemory, _new_env, _run_coin,
@@ -3500,12 +3445,6 @@ def _run_nonexecutor_route_warmup(monkeypatch, verdict="VETO", *,
                 "model_enabled": {"expert_select": True},
                 "shadow_reachable": False,
             }
-        if decision_voice_close:
-            analysis["dv_close_fire"] = {
-                "close_now": 1.0, "threshold": 0.5, "age": 100,
-                "spot": 0.0, "peak": 0.0, "entry": 100.0, "mark": 100.0,
-                "model": "seat",
-            }
         return analysis
 
     ns, _ = _new_env(_FakeMemory())
@@ -3551,15 +3490,6 @@ def test_close_route_warms_accrual_marker_before_close_once(monkeypatch):
     assert "_deferred_model_signal_warmup" not in seen["analysis"]
 
 
-@pytest.mark.parametrize("verdict", ["PASS", "VETO"])
-def test_decision_voice_early_close_warms_accrual_marker_once(
-        monkeypatch, verdict):
-    events, seen = _run_nonexecutor_route_warmup(
-        monkeypatch, verdict, decision_voice_close=True)
-
-    assert seen["marker_at_route"] is not None
-    assert events == ["worker", "close"]
-    assert "_deferred_model_signal_warmup" not in seen["analysis"]
 
 
 def test_cold_producer_market_snapshot_is_honest_error_without_io(
@@ -4209,80 +4139,6 @@ def test_maybe_execute_preserves_raw_neutral_provenance_through_probe(
     assert not forbidden_calls
 
 
-def test_maybe_execute_preserves_decision_voice_profile_provenance(
-        monkeypatch, tmp_path):
-    from hermes_trader.agents import (
-        config_store, executor as ex, risk_gates as rg, shadow_signals,
-    )
-
-    config_path = tmp_path / "agent.json"
-    profiles = tmp_path / "profiles"
-    profiles.mkdir()
-    (profiles / "seat.json").write_text(json.dumps({
-        "model": "seat", "gate_bars": {},
-    }))
-    (profiles / "dv.json").write_text(json.dumps({
-        "model": "dv", "neutral_crowded_with_shadow": True,
-        "neutralCrowdedWithShadow": None,
-    }))
-    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
-    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(profiles))
-
-    overrides = _runner_cfg({"enabled": True, "mode": "shadow"})
-    overrides["capital_rotation"] = {
-        "enabled": True, "shadow_mode": False,
-        "min_candidate_composite": 20.0, "min_hold_minutes": 0.0,
-    }
-    overrides["shadow_signals"] = {"enabled": True}
-    overrides["decision_voice_gate"] = {"enabled": True}
-    overrides["llm"] = {"decision_voice": {"model_profile": "dv"}}
-    ex, _captured, cfg = _exec_baseline(monkeypatch, overrides)
-    _quiet_signal_paths(monkeypatch, ex)
-    _block_runner(monkeypatch, ex)
-    forbidden_calls = _forbidden_spies(monkeypatch, ex)
-    monkeypatch.setattr(shadow_signals, "run_shadow_async",
-                        lambda *args, **kwargs: None)
-    monkeypatch.setattr(shadow_signals, "enforce_signals", lambda *args, **kwargs: SimpleNamespace(
-        veto=False, boost=False, veto_reason="", boost_reason=""))
-    monkeypatch.setattr(ex.memory, "loss_cooldown_remaining_min",
-                        lambda coin: 0.0)
-    cfg["neutral_crowded_with_min_conf"] = 0.5
-    config_path.write_text(json.dumps(cfg))
-    monkeypatch.setattr(ex, "read_agent_config", config_store.read_agent_config)
-
-    class PreflightReached(Exception):
-        pass
-
-    def preflight_reached(*args, **kwargs):
-        raise PreflightReached("PREFLIGHT_REACHED")
-
-    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
-    seen = {}
-
-    def gate(ctx, config, last_trade_time=None):
-        snapshot = ctx.decision_profile_snapshot
-        voice = snapshot.get("decision_voice_slot")
-        seen["voice_type"] = type(voice).__name__
-        seen["voice_raw"] = getattr(voice, "_raw_neutral", None)
-        try:
-            rg.eval_all_gates(ctx, config=config)
-        except Exception as exc:
-            seen["eval_error"] = (type(exc).__name__, str(exc))
-            raise
-        return {
-            "blocked": False, "block_reasons": [],
-            "results": _complete_gate_results(),
-        }
-
-    monkeypatch.setattr(ex, "eval_all_gates", gate)
-    result = ex.maybe_execute(_analysis(primary_model="seat"))
-
-    assert seen["voice_type"] == "_RawNeutralConfig"
-    assert seen["voice_raw"]["neutralCrowdedWithShadow"] is None
-    assert seen["eval_error"][0] == "SnapshotOnlyMarketError"
-    assert "neutralCrowdedWithShadow" in seen["eval_error"][1]
-    assert result["runner_rejected_shadow_accrual"]["status"] == "error"
-    assert not forbidden_calls
 
 
 def test_resolver_profile_only_neutral_overlay_reaches_preflight(
@@ -4308,7 +4164,7 @@ def test_resolver_profile_only_neutral_overlay_reaches_preflight(
     monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(profiles))
 
     snapshot = ex._resolve_decision_snapshot(
-        {"side": "long", "primary_model": "seat", "duelist_at_entry": {}},
+        {"side": "long", "primary_model": "seat"},
         config_store.read_agent_config(),
     )
     assert snapshot["config"]["neutral_crowded_with_min_conf"] == 0.72
@@ -4330,79 +4186,3 @@ def test_resolver_profile_only_neutral_overlay_reaches_preflight(
     ctx.decision_signal_snapshot = {}
     with pytest.raises(PreflightReached, match="PREFLIGHT_REACHED"):
         rg.eval_all_gates(ctx, config=snapshot["config"])
-
-
-def test_maybe_execute_allows_valid_cross_alias_inline_override(
-        monkeypatch, tmp_path):
-    from hermes_trader.agents import (
-        config_store, executor as ex, risk_gates as rg, shadow_signals,
-    )
-
-    config_path = tmp_path / "agent.json"
-    profiles = tmp_path / "profiles"
-    profiles.mkdir()
-    (profiles / "seat.json").write_text(json.dumps({
-        "model": "seat", "gate_bars": {},
-    }))
-    (profiles / "dv.json").write_text(json.dumps({
-        "model": "dv", "neutral_crowded_with_shadow": None,
-    }))
-    monkeypatch.setattr(config_store, "CONFIG_PATH", str(config_path))
-    monkeypatch.setattr(config_store, "MODEL_CONFIG_DIR", str(profiles))
-
-    overrides = _runner_cfg({"enabled": True, "mode": "shadow"})
-    overrides["capital_rotation"] = {
-        "enabled": True, "shadow_mode": False,
-        "min_candidate_composite": 20.0, "min_hold_minutes": 0.0,
-    }
-    overrides["shadow_signals"] = {"enabled": True}
-    overrides["decision_voice_gate"] = {"enabled": True}
-    overrides["llm"] = {"decision_voice": {
-        "model_profile": "dv", "neutralCrowdedWithShadow": True,
-    }}
-    ex, _captured, cfg = _exec_baseline(monkeypatch, overrides)
-    _quiet_signal_paths(monkeypatch, ex)
-    _block_runner(monkeypatch, ex)
-    forbidden_calls = _forbidden_spies(monkeypatch, ex)
-    monkeypatch.setattr(shadow_signals, "run_shadow_async",
-                        lambda *args, **kwargs: None)
-    monkeypatch.setattr(shadow_signals, "enforce_signals", lambda *args, **kwargs: SimpleNamespace(
-        veto=False, boost=False, veto_reason="", boost_reason=""))
-    monkeypatch.setattr(ex.memory, "loss_cooldown_remaining_min",
-                        lambda coin: 0.0)
-    cfg["neutral_crowded_with_min_conf"] = 0.5
-    config_path.write_text(json.dumps(cfg))
-    monkeypatch.setattr(ex, "read_agent_config", config_store.read_agent_config)
-
-    class PreflightReached(Exception):
-        pass
-
-    def preflight_reached(*args, **kwargs):
-        raise PreflightReached("PREFLIGHT_REACHED")
-
-    monkeypatch.setattr(rg, "_preflight_snapshot_market", preflight_reached)
-    seen = {}
-
-    def gate(ctx, config, last_trade_time=None):
-        voice = ctx.decision_profile_snapshot.get("decision_voice_slot")
-        seen["voice"] = dict(voice)
-        seen["voice_raw"] = getattr(voice, "_raw_neutral", None)
-        try:
-            rg.eval_all_gates(ctx, config=config)
-        except Exception as exc:
-            seen["eval_error"] = (type(exc).__name__, str(exc))
-            raise
-        return {
-            "blocked": False, "block_reasons": [],
-            "results": _complete_gate_results(),
-        }
-
-    monkeypatch.setattr(ex, "eval_all_gates", gate)
-    result = ex.maybe_execute(_analysis(primary_model="seat"))
-
-    assert seen["voice"]["neutralCrowdedWithShadow"] is True
-    assert "neutral_crowded_with_shadow" not in seen["voice"]
-    assert seen["voice_raw"] == {"neutralCrowdedWithShadow": True}
-    assert seen["eval_error"][0] == "PreflightReached"
-    assert result["runner_rejected_shadow_accrual"]["status"] == "error"
-    assert not forbidden_calls

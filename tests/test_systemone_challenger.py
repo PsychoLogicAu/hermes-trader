@@ -157,7 +157,9 @@ def test_research_pairs_exact_request_and_keeps_primary_authoritative(monkeypatc
     assert row["comparison"]["raw_verdict_agreement"] is False
     assert row["challenger"]["ok"] is True
     assert "challenger" not in analysis
-    assert analysis.get("decision_voice_at_entry") is None
+    assert "decision_voice_at_entry" not in analysis
+    assert "duelist_at_entry" not in analysis
+    assert "dv_close_fire" not in analysis
     primary_archive = next(r for r in archives if r.get("role") == "primary")
     assert primary_archive["request_sha256"] == row["request_sha256"]
     assert json.loads(row["request_json"])["state"]["coin"] == "BTC"
@@ -261,3 +263,174 @@ def test_dispatch_is_nonblocking_and_drains(monkeypatch):
     ) is True
     assert time.monotonic() - started < 0.1
     assert challenger.drain(timeout_s=2) is True
+
+
+def test_challenger_timeout_nonfinite_and_unbounded_fall_back(tmp_path, monkeypatch):
+    models = tmp_path / "models"
+    models.mkdir()
+    _write_config({"challenger": {"model_profile": "challenger"}})
+    for raw in (float("inf"), float("-inf"), float("nan"), "1e999",
+                10**18, 0, -1, 301, True, False):
+        (models / "challenger.json").write_text(json.dumps({
+            "model": "mobius-1-flash-FP8",
+            "base_url": "http://challenger.test:8097",
+            "timeout_s": raw,
+        }))
+        cfg = challenger.challenger_config()
+        assert cfg is not None, raw
+        assert cfg["timeout_s"] == challenger._DEFAULT_TIMEOUT_S, raw
+
+
+def test_dispatch_task_construction_failure_is_fail_safe(monkeypatch):
+    def broken_task(**kwargs):
+        raise RuntimeError("task construction failed")
+
+    monkeypatch.setattr(challenger, "_make_task", broken_task)
+    assert challenger.dispatch(
+        coin="BTC", perception=_perception(), primary={}, primary_archive={},
+    ) is False
+
+
+def test_dispatch_thread_start_failure_is_fail_safe(monkeypatch):
+    class BadThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(challenger, "_workers_started", False)
+    monkeypatch.setattr(challenger.threading, "Thread", BadThread)
+    monkeypatch.setattr(challenger, "_make_task", lambda **kwargs: {"task": True})
+    assert challenger.dispatch(
+        coin="BTC", perception=_perception(), primary={}, primary_archive={},
+    ) is False
+
+
+def test_dispatch_queue_full_is_fail_safe(monkeypatch):
+    class FullQueue:
+        def put_nowait(self, task):
+            raise challenger.queue.Full
+
+    monkeypatch.setattr(challenger, "_make_task", lambda **kwargs: {"task": True})
+    monkeypatch.setattr(challenger, "_ensure_workers", lambda: True)
+    monkeypatch.setattr(challenger, "_queue", FullQueue())
+    assert challenger.dispatch(
+        coin="BTC", perception=_perception(), primary={}, primary_archive={},
+    ) is False
+
+
+def test_challenger_parse_failure_marks_ok_false(monkeypatch):
+    _write_config({
+        "challenger": {
+            "model": "mobius-1-flash-FP8", "base_url": "http://challenger.test:8097",
+        },
+    })
+    primary = {
+        "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
+        "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
+        "parsed": {"verdict": "LONG", "confidence": 0.7},
+        "state": {"coin": "BTC"}, "questions": {"direction": {}},
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
+    }
+    task = challenger._make_task(
+        coin="BTC", perception=_perception(), primary=primary,
+        primary_archive={"ts": 123, "mode": "SHADOW"},
+    )
+    assert task is not None
+    monkeypatch.setattr(
+        challenger, "_call_systemone",
+        lambda *args, **kwargs: (CHALLENGER_ANSWERS, 10, 5),
+    )
+
+    def fail_parse(*args, **kwargs):
+        raise ValueError("bad typed answer")
+
+    monkeypatch.setattr(challenger.systemone, "verdict_from_answers", fail_parse)
+    archives = []
+    monkeypatch.setattr(challenger.prompt_log, "record_call", archives.append)
+    challenger._execute(task)
+    row = list(challenger.iter_rows())[-1]
+    assert row["challenger"]["ok"] is False
+    assert archives[-1]["challenger_ok"] is False
+    assert row["challenger"]["parsed"] is None
+    assert "parse:" in row["challenger"]["error"]
+
+
+@pytest.mark.parametrize("candidate", [{"verdict": "BOGUS"}, ["not", "a", "dict"]])
+def test_challenger_invalid_parse_is_durable_no_observation(monkeypatch, candidate):
+    _write_config({
+        "challenger": {
+            "model": "mobius-1-flash-FP8", "base_url": "http://challenger.test:8097",
+        },
+    })
+    primary = {
+        "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
+        "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
+        "parsed": {"verdict": "LONG", "confidence": 0.7},
+        "state": {"coin": "BTC"}, "questions": {"direction": {}},
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
+    }
+    task = challenger._make_task(
+        coin="BTC", perception=_perception(), primary=primary,
+        primary_archive={"ts": 123, "mode": "SHADOW"},
+    )
+    assert task is not None
+    monkeypatch.setattr(
+        challenger, "_call_systemone",
+        lambda *args, **kwargs: (CHALLENGER_ANSWERS, 10, 5),
+    )
+    monkeypatch.setattr(
+        challenger.systemone, "verdict_from_answers",
+        lambda *args, **kwargs: candidate,
+    )
+    archives = []
+    monkeypatch.setattr(challenger.prompt_log, "record_call", archives.append)
+
+    challenger._execute(task)
+    row = list(challenger.iter_rows())[-1]
+    assert row["challenger"]["ok"] is False
+    assert row["challenger"]["parsed"] is None
+    assert row["comparison"]["challenger_verdict"] is None
+    assert row["comparison"]["raw_verdict_agreement"] is None
+    assert archives[-1]["challenger_ok"] is False
+    assert archives[-1]["parsed"] == {}
+    assert "parse:" in row["challenger"]["error"]
+
+
+def test_confirmed_challenger_model_mismatch_is_no_observation(monkeypatch):
+    _write_config({
+        "challenger": {
+            "model": "mobius-1-flash-FP8", "base_url": "http://challenger.test:8097",
+        },
+    })
+    primary = {
+        "model": "bison-1-iq4xs", "answers": PRIMARY_ANSWERS,
+        "raw_parsed": {"verdict": "LONG", "confidence": 0.7},
+        "parsed": {"verdict": "LONG", "confidence": 0.7},
+        "state": {"coin": "BTC"}, "questions": {"direction": {}},
+        "request_json": json.dumps({"state": {"coin": "BTC"}, "questions": {"direction": {}}}),
+        "request_sha256": "abc", "wall_ms": 42, "server_ms": 30,
+    }
+    task = challenger._make_task(
+        coin="BTC", perception=_perception(), primary=primary,
+        primary_archive={"ts": 123, "mode": "SHADOW"},
+    )
+    assert task is not None
+    monkeypatch.setattr(
+        challenger, "_call_systemone",
+        lambda *args, **kwargs: (CHALLENGER_ANSWERS, 10, 5, "other-model"),
+    )
+
+    def forbidden_parse(*args, **kwargs):
+        raise AssertionError("wrong-model answers must not be parsed")
+
+    monkeypatch.setattr(challenger.systemone, "verdict_from_answers", forbidden_parse)
+    challenger._execute(task)
+    row = list(challenger.iter_rows())[-1]
+    assert row["challenger"]["ok"] is False
+    assert row["challenger"]["error"] == "attribution_mismatch"
+    assert row["challenger"]["parsed"] is None
+    assert row["comparison"]["challenger_verdict"] is None

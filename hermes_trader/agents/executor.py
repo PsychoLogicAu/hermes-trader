@@ -31,9 +31,7 @@ from hermes_trader.agents.config_store import (
     is_neutral_config_key,
     parse_confidence_floor,
     read_agent_config,
-    read_model_profile,
     read_model_profile_for_model,
-    resolve_model_slot,
     seat_gate_cfg,
 )
 from hermes_trader.agents.config_store import (
@@ -1390,7 +1388,16 @@ def _attach_llm_context_to_result(result: Dict[str, Any], analysis: Dict[str, An
         # research.research) — mirrors the trading_loop's `Verdict:` line.
         # The env/helper fallback only covers analyses built before this key
         # existed.
-        result["llm_model"] = analysis.get("primary_model") or effective_primary_model()
+        if _has_primary_attribution_metadata(analysis):
+            # Never fall back to the configured seat when SystemOne identity
+            # is missing or disputed; the response/archive fields retain the
+            # honest evidence instead.
+            result["llm_model"] = (
+                analysis.get("primary_model")
+                if _primary_attribution_verified(analysis) else None
+            )
+        else:
+            result["llm_model"] = analysis.get("primary_model") or effective_primary_model()
         result["ai_down"] = bool(analysis.get("ai_down"))
         _cs = analysis.get("composite_score")
         result["composite_score"] = round(float(_cs), 1) if _cs is not None else None
@@ -1512,7 +1519,11 @@ def open_path_markers(analysis: Dict[str, Any]) -> Dict[str, str] | None:
     from log-line archaeology.
     """
     p: Dict[str, str] = {}
-    m = str(analysis.get("primary_model") or "").strip()
+    m = (
+        "" if _has_primary_attribution_metadata(analysis)
+        and not _primary_attribution_verified(analysis)
+        else str(analysis.get("primary_model") or "").strip()
+    )
     if m:
         p["model"] = m
     c = str(analysis.get("cohort_tag") or "").strip()
@@ -1890,47 +1901,83 @@ def _runner_shadow_accrual_requested(
     )
 
 
+def _has_primary_attribution_metadata(analysis: Dict[str, Any]) -> bool:
+    """Whether this analysis carries SystemOne response-attribution evidence."""
+    return any(
+        key in analysis
+        for key in (
+            "primary_model_configured", "primary_response_model",
+            "primary_attribution_verified",
+        )
+    )
+
+
+def _primary_attribution_error(analysis: Dict[str, Any]) -> Optional[str]:
+    """Return the fail-closed refusal for an unverified SystemOne seat.
+
+    Chat/legacy analyses have no response metadata and retain their old path.
+    For SystemOne, only an exact non-empty response/config match is verified.
+    A failure-PASS has no answering model and keeps its existing ai_down
+    contract; an actual mismatch or a response with unknown identity is a
+    distinct refusal and never depends on ``override_requires_ai``.
+    """
+    if not _has_primary_attribution_metadata(analysis):
+        return None
+    configured = str(
+        analysis.get("primary_model_configured")
+        or analysis.get("primary_model") or ""
+    ).strip()
+    raw_response = analysis.get("primary_response_model")
+    response = raw_response.strip() if isinstance(raw_response, str) else ""
+    verified = analysis.get("primary_attribution_verified")
+    verdict = str(analysis.get("verdict") or "").upper()
+    if (
+        analysis.get("ai_down") is True and verdict == "PASS"
+        and not response and verified is None
+    ):
+        # systemone_primary_verdict returned None: no response identity exists
+        # to validate.  Preserve PASS + ai_down rather than relabelling it as
+        # a model-attribution observation.
+        return None
+    if verified is False:
+        return "primary_attribution_mismatch"
+    if response and configured and response != configured:
+        return "primary_attribution_mismatch"
+    if verified is not True or not response or not configured or response != configured:
+        return "primary_attribution_unverified"
+    return None
+
+
+def _primary_attribution_verified(analysis: Dict[str, Any]) -> bool:
+    """True only for an exact, explicitly verified SystemOne response."""
+    return (
+        _has_primary_attribution_metadata(analysis)
+        and analysis.get("primary_attribution_verified") is True
+        and _primary_attribution_error(analysis) is None
+    )
+
+
 def _resolve_decision_snapshot(
         analysis: Dict[str, Any], config: Dict[str, Any], *,
         cached_primary_profile: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Resolve all seat-owned decision inputs once, without nested reads.
-
-    The returned config is the seat-merged snapshot.  Profile and floor fields
-    are carried alongside it so legacy hot readers are not called again by the
-    nested classic gates.
-    """
+    """Resolve the primary seat's profile, gate bars, and confidence floor once."""
     profiles: Dict[str, Dict[str, Any]] = {}
-    profile_files: Dict[str, Dict[str, Any]] = {}
-    raw_decision_voice_slot = None
-    if bool((config.get("decision_voice_gate") or {}).get("enabled", False)):
-        llm = config.get("llm") or {}
-        raw_decision_voice_slot = (
-            llm.get("decision_voice") if isinstance(llm, dict) else None)
-        # Load a referenced decision-voice profile into the same decision-local
-        # cache before resolving the answering seats.  This both avoids a second
-        # hot read and lets a differently named file be reused when its ``model``
-        # field identifies the primary or duelist seat.
-        if isinstance(raw_decision_voice_slot, dict) and (
-                "model_profile" in raw_decision_voice_slot):
-            filename = str(raw_decision_voice_slot.get("model_profile") or "").strip()
-            if filename not in profile_files:
-                profile_files[filename] = read_model_profile(filename) or {}
 
     def profile_for(model: Any) -> Dict[str, Any]:
         name = str(model or "").strip()
         if not name:
             return {}
         if name not in profiles:
-            for filename, profile in profile_files.items():
-                if filename == name or str(
-                        profile.get("model") or "").strip().lower() == name.lower():
-                    profiles[name] = profile
-                    break
-            else:
-                profiles[name] = read_model_profile_for_model(name) or {}
+            profiles[name] = read_model_profile_for_model(name) or {}
         return profiles[name]
 
     primary_model = str(analysis.get("primary_model") or "").strip()
+    if _has_primary_attribution_metadata(analysis) and not _primary_attribution_verified(analysis):
+        # Never resolve a configured/other seat's profile or bars for an
+        # unverified response, even if this helper is called directly.  This
+        # also covers the no-response failure-PASS shape without calling that
+        # failure a verified model observation.
+        primary_model = ""
     if cached_primary_profile is not None:
         profiles[primary_model] = cached_primary_profile
     primary_profile = profile_for(primary_model)
@@ -1943,41 +1990,12 @@ def _resolve_decision_snapshot(
         resolved, analysis.get("side", "long") or "long", primary_model,
         primary_profile, general_key="min_ai_confidence", default_general=0.8)
 
-    duel = analysis.get("duelist_at_entry") or {}
-    duelist_model = str(duel.get("model") or "").strip()
-    duelist_profile = profile_for(duelist_model)
-
-    # Decision-voice thresholds can also be profile-owned.  Resolve the slot
-    # once here; the nested trap-veto path consumes this value instead of
-    # calling resolve_model_slot/dv_gate_block again.
-    decision_voice_slot = None
-    if isinstance(raw_decision_voice_slot, dict) and (
-            "model_profile" in raw_decision_voice_slot):
-        filename = str(raw_decision_voice_slot.get("model_profile") or "").strip()
-        # Match resolve_model_slot's shallow merge exactly, but use the cached
-        # base profile rather than reading the file again.
-        decision_voice_slot = copy_config_preserving_raw_neutral(
-            profile_files[filename])
-        decision_voice_slot.update({
-            k: v for k, v in raw_decision_voice_slot.items()
-            if k != "model_profile"
-        })
-        decision_voice_slot = merge_raw_neutral_provenance(
-            decision_voice_slot, profile_files[filename],
-            raw_decision_voice_slot)
-    elif raw_decision_voice_slot is not None or bool(
-            (config.get("decision_voice_gate") or {}).get("enabled", False)):
-        decision_voice_slot = resolve_model_slot(raw_decision_voice_slot)
-
     return {
         "config": resolved,
         "primary_model": primary_model,
         "primary_profile": primary_profile,
-        "duelist_model": duelist_model,
-        "duelist_profile": duelist_profile,
         "confidence_floor": floor,
         "confidence_floor_source": floor_source,
-        "decision_voice_slot": decision_voice_slot,
         "_raw_neutral_provenance_required": True,
     }
 
@@ -2865,6 +2883,22 @@ def maybe_execute(
                 "analysis_id": analysis["id"], "reason": "mode_off",
             }
 
+    # Direct-call-safe attribution fence: this runs before profile resolution,
+    # gates, structural overrides, orders, or ledger writes.  It is deliberately
+    # independent of override_requires_ai; only the no-response failure-PASS
+    # shape retains the legacy ai_down route.
+    attribution_error = _primary_attribution_error(analysis)
+    if attribution_error:
+        logger.warning(
+            f"[executor] {analysis.get('coin')}: refusing entry — {attribution_error} "
+            f"(configured={analysis.get('primary_model_configured')!r}, "
+            f"response={analysis.get('primary_response_model')!r})"
+        )
+        return {
+            "executed": False, "mode": mode,
+            "analysis_id": analysis.get("id"), "reason": attribution_error,
+        }
+
     if _runner_shadow_probe:
         probe_context.setdefault("rotation_retry", bool(_rotation_retry))
 
@@ -3094,8 +3128,13 @@ def maybe_execute(
     # behind the entry AND no working AI close behind the exit. Refuse the
     # structural/whale upgrade on those unless the operator explicitly opts out
     # via override_requires_ai=false (reversible).
-    _ai_down_block = bool(analysis.get("ai_down")) and \
+    # The legacy opt-out is for chat analyses without response-identity
+    # metadata.  A metadata-bearing SystemOne failure-PASS must never become
+    # a blind structural entry merely because override_requires_ai=false.
+    _ai_down_block = bool(analysis.get("ai_down")) and (
         bool(config.get("override_requires_ai", True))
+        or _has_primary_attribution_metadata(analysis)
+    )
     if analysis.get("verdict") == "PASS" \
             and override_strong \
             and _ai_down_block:
@@ -3550,33 +3589,6 @@ def maybe_execute(
         # been bypassed).  This is before ordinary gate-side/attachment reads.
         _resume_deferred_shadow_warmup(analysis)
         _resume_deferred_model_signal_warmup(analysis)
-
-    # Decision-voice entry trap-veto (clef-gate scope Change 2) — same site
-    # and same forensics path as the runner gate; shadow_mode logs the
-    # would-be-block and lets the trade through (decision_voice.py observer
-    # must be armed for this to ever see a trap scalar; fail-open without it).
-    dv_block = _dv_trap_veto_reason(
-        analysis, config, profile_snapshot=decision_profile_snapshot)
-    if dv_block:
-        coin = analysis.get("coin") or "unknown"
-        side = analysis.get("side", "long") or "long"
-        result = {
-            "executed": False, "mode": mode,
-            "analysis_id": analysis["id"], "reason": dv_block,
-        }
-        if not _runner_shadow_probe:
-            if isinstance(decision_signal_snapshot, dict):
-                _attach_result_signals(
-                    result, coin, side, config, decision_signal_snapshot)
-            else:
-                _attach_chronos_to_result(result, coin, side)
-                _attach_chronos3_to_result(result, coin, side, config)
-                _attach_timesfm_to_result(result, coin, side)
-                _attach_tirex_to_result(result, coin, side)
-                _attach_tirex2_to_result(result, coin, side)
-                _attach_timestral_to_result(result, coin, side)
-                _attach_expert_select_to_result(result, coin, side)
-        return result
 
     # Idempotency: don't double-execute.  The nested probe consumes the
     # recent-trade snapshot captured before the authoritative runner.
@@ -4510,18 +4522,6 @@ def maybe_execute(
             if _runner_shadow_probe:
                 raise
             logger.debug(f"[executor] chronos3 gate-side read failed for {analysis['coin']}: {_c3e}")
-    # A/B duelist verdict at entry (research.py's `duelist_at_entry` snapshot):
-    # LONG / SHORT / PASS, or None when the duelist is disabled /
-    # failed. Fed to duelist_veto_gate — the opposite-side
-    # veto shape (re-keyed 2026-09-03: a neutral PASS no longer vetoes). A
-    # data gap (None) can never block a trade: the gate passes with no opinion.
-    _duelist_at = analysis.get("duelist_at_entry") or {}
-    _duelist_verdict = _duelist_at.get("verdict") or None
-    # The voice's OWN confidence — the key of abstention_veto_gate (the
-    # opposite-side gate above never sees this seat: 0/72 OPPOSITE calls in
-    # both measurement passes). None when the duel row predates the field
-    # or the seat produced no conf → the gate fails open.
-    _duelist_conf = _duelist_at.get("confidence")
     ctx = GateContext(
         confidence=analysis["confidence"],
         current_positions=positions,
@@ -4576,15 +4576,6 @@ def maybe_execute(
         chronos3_spread_pct=_chronos3_spread,
         chronos3_q10_path_pct=_chronos3_q10p,
         chronos3_q90_path_pct=_chronos3_q90p,
-        duelist_verdict=_duelist_verdict,
-        duelist_confidence=_duelist_conf,
-        # Which SEAT answered — `duelist_at_entry.model`, i.e. the model in the
-        # duel row, which under a seat-backup (`llm.duelist.fallback`) is not
-        # necessarily the seat `llm.duelist` names. abstention_veto_gate's
-        # ceiling is the second voice's OWN conf, so by the t_623a4dcf
-        # bar-ownership rule it is looked up in this seat's model profile
-        # (risk_gates.eval_all_gates). None = no duel row → gate fails open.
-        duelist_model=_duelist_at.get("model"),
         cohort_tag=analysis.get("cohort_tag"),
         primary_model=analysis.get("primary_model"),
         # State-admission clause (t_1999904f): the classic confidence gate
@@ -4892,20 +4883,6 @@ def maybe_execute(
             f"{analysis.get('composite_score', 0):.1f}): {_ox.get('reason')} — "
             f"NOT blocking (shadow mode)")
 
-    # Second-voice ABSTENTION veto (t_848eb1c4): the duelist declined to
-    # endorse the entry and was unsure of its own shrug. Same would-block
-    # accrual pattern; the duelist's own conf — the key of this gate, absent
-    # from every other log line — rides the reason string, and the marker in
-    # gate_results joins to the duel JSONL by ts/coin.
-    _av = gate_output["results"].get("abstention_veto") or {}
-    if _av.get("shadow_would_block"):
-        logger.warning(
-            f"[gate][ABSTENTION-VETO][SHADOW] WOULD HAVE BLOCKED "
-            f"{analysis['coin']} {trade_side.upper()} "
-            f"(conf {analysis['confidence']:.2f}, composite "
-            f"{analysis.get('composite_score', 0):.1f}): {_av.get('reason')} — "
-            f"NOT blocking (shadow mode)")
-
     # Quiet broad-tape gate (2026-09-10, WATCHLIST §B.17): a quiet
     # broad tape — trail24h vol/|drift| pair below the sweep thresholds —
     # says the tape is inactive; on the 09-05/06/07 bleed the whole book
@@ -4991,22 +4968,6 @@ def maybe_execute(
     _ct2 = gate_output["results"].get("timesfm_tail_trigger") or {}
     if _ct2.get("shadow_would_block"):
         logger.warning(f"[gate][SHADOW] timesfm_tail_trigger WOULD HAVE BLOCKED {analysis['coin']} {trade_side.upper()} (conf {analysis['confidence']:.2f}, composite {analysis.get('composite_score', 0):.1f}): {_ct2.get('reason')} — NOT blocking (shadow-only)")
-
-    # Duelist veto shadow: the A/B duelist EXPLICITLY vetoed (or took the
-    # opposite side on) this directional entry. The gate structurally passes;
-    # this is the would-block marker (the marker also rides along in
-    # gate_results → the Trade result line → ledger joinable).
-    _dv = gate_output["results"].get("duelist_veto") or {}
-    if _dv.get("shadow_would_block"):
-        _dl_model = ((analysis.get("duelist_at_entry") or {}).get("model") or "?")
-        logger.warning(
-            f"[gate][SHADOW] duelist_veto WOULD HAVE BLOCKED "
-            f"{analysis['coin']} {trade_side.upper()} "
-            f"(duelist {_dl_model} said "
-            f"{((analysis.get('duelist_at_entry') or {}).get('verdict') or '?').upper()}"
-            f"; conf {analysis['confidence']:.2f}, composite "
-            f"{analysis.get('composite_score', 0):.1f}): {_dv.get('reason')} — "
-            f"NOT blocking (shadow mode)")
 
     # Forecast-agreement veto shadow: BOTH zero-shot forecasters (chronos AND
     # timesfm) show an adverse quantile tail past their own thresholds. The
@@ -5462,16 +5423,7 @@ def maybe_execute(
             "override_bar": override_composite,
             "forced_override": analysis.get("verdict") == "LONG"
                                and "[structural override]" in (analysis.get("reasoning") or ""),
-            # A/B duelist: the second model's verdict on the SAME prompt, so the
-            # close row can score it on this exact trade. None when disabled.
-            "duelist": analysis.get("duelist_at_entry"),
-            # Decision voice (Clef-family): its verdict + trap/close_now scalars
-            # at entry, so the close row can price the dv counterfactuals on
-            # this exact trade (clef-gate scope Change 1 — the whitelist must
-            # carry trap/close_now or they never reach here).
-            "decision_voice": analysis.get("decision_voice_at_entry"),
-            # Join key back to the perception (+ the duel log row that holds
-            # both models' full reasoning for this trade).
+            # Join key back to the perception for primary/challenger telemetry.
             "perception_id": analysis.get("perception_id"),
         })
     except Exception as _ec_e:
@@ -5870,60 +5822,19 @@ def route_verdict(analysis: Dict[str, Any], *, execute_fn=None, close_fn=None) -
     close_fn = close_fn or close_position_market
     verdict = (analysis.get("verdict") or "").upper()
     coin = analysis.get("coin")
+    # The direct router is a second entry point: do not let an injected or
+    # alternate close/execute function bypass the primary attribution fence.
+    attribution_error = _primary_attribution_error(analysis)
+    if attribution_error:
+        logger.warning(
+            f"[route_verdict] {coin}: refusing {verdict or 'unknown'} — "
+            f"{attribution_error}"
+        )
+        return {"action": "none", "verdict": verdict, "result": None,
+                "reason": attribution_error}
     if verdict == "CLOSE" and _deferred_route_warmup_required(analysis):
         # CLOSE never reaches the executor runner; warm before close-time reads.
         _resume_deferred_workers(analysis)
-
-    # ── Decision-voice close voice (B.50, t_af6dfa45) ──────────────────
-    # The DV observer answers close_now on every scan of a HELD coin; when
-    # the seat's model profile close_veto block arms mode "live" and the accrual
-    # conditions pass (held, close_now >= threshold, grace elapsed, dsl
-    # tracker verified), research attaches a dv_close_fire spec here. It
-    # executes as a synthetic CLOSE through the SAME AI-CLOSE path, tagged
-    # close_source "dv" — the ledger exit type is "dv_close" (_exit_type
-    # splits the reason prefix).
-    # The slot-pressure jurisdiction guard APPLIES to dv closes as well as
-    # primary ai_close (owner call 2026-10-18). Oct-17 pricing: of the five
-    # dv first-fires, four happened on books of 5-6 positions — contention
-    # passes, they close unimpeded; only a thin-book never-armed veto is
-    # deferred, and trend_release restores jurisdiction once the mark is
-    # <= -depth_pct (the deferred population is shallow noise on an
-    # uncontended book, exactly the B.35 pathology the guard exists for).
-    # First-fire semantics survive: deferral is re-checked every scan, so
-    # the dv voice fires at its first *permitted* veto, not the last.
-    _dvf = analysis.get("dv_close_fire")
-    if isinstance(_dvf, dict) and _dvf and coin and verdict != "CLOSE":
-        if verdict in ("PASS", "VETO") and _deferred_route_warmup_required(analysis):
-            # This early CLOSE return never reaches the executor or the later
-            # no-action warm-up, so consume the handoff before close-time reads.
-            _resume_deferred_workers(analysis)
-        _reason = (
-            f"dv_close: close_now {float(_dvf.get('close_now', 0)):.2f} >= "
-            f"{float(_dvf.get('threshold', 0)):.2f}, age {_dvf.get('age', 'n/a')}, "
-            f"spot {_dvf.get('spot', 'n/a')}, peak {_dvf.get('peak', 'n/a')}, "
-            f"entry {_dvf.get('entry', 'n/a')}, mark {_dvf.get('mark', 'n/a')} "
-            f"(model {_dvf.get('model', '?')})"
-        )
-        _dv_defer = _ai_close_slot_defer_check(str(coin))
-        if _dv_defer is not None:
-            _mode = "WOULD-HAVE-DEFERRED" if _dv_defer["shadow"] else "DEFERRED"
-            logger.warning(
-                f"[route_verdict] {coin}: dv_close {_mode} "
-                f"(slots {_dv_defer['used']}/{_dv_defer['cap']} in use < floor "
-                f"{_dv_defer['floor']}, never armed: mark peak "
-                f"{_dv_defer['peak_pct']:+.2f}% < protect "
-                f"{_dv_defer['protect_pct']:.2f}%) — deterministic exits keep "
-                f"ownership. DV: {_reason[:160]}"
-            )
-            if not _dv_defer["shadow"]:
-                return {"action": "none", "verdict": "CLOSE", "result": None,
-                        "close_source": "dv",
-                        "deferred_reason": _dv_defer["reason"]}
-        logger.warning(
-            f"[route_verdict] {coin}: dv_close FIRE — decision-voice close "
-            f"voice overrides '{verdict or '?'}' verdict: {_reason}")
-        return {"action": "close", "verdict": "CLOSE", "close_source": "dv",
-                "result": close_fn(str(coin), _reason)}
 
     if verdict in ("LONG", "SHORT"):
         _res = execute_fn(analysis)
@@ -7802,83 +7713,6 @@ def _runner_entry_block_reason(analysis: Dict[str, Any], config: Dict[str, Any])
     return ""
 
 
-def _dv_trap_veto_reason(
-        analysis: Dict[str, Any], config: Dict[str, Any],
-        profile_snapshot: Optional[Dict[str, Any]] = None) -> str:
-    """Decision-voice entry trap-veto (clef-gate scope Change 2).
-
-    The Clef-family decision voice (decision_voice.py, /v1/systemone) answers
-    a `trap` noul per scan — "is ENTERING this setup right now actively
-    dangerous". Evidence: WATCHLIST §C.19 gauntlet + overlay costing — trap
-    >= 0.40 veto removes -$3.98 of the gated walk book's -$4.68 (clef as
-    ENTRY DECIDER was rejected; as trap-veto it is the whole win).
-
-    The bar travels with the OBSERVER's model profile (owner call
-    2026-10-18): config-models/<dv profile>.json -> "trap_veto":
-      {"mode": "shadow"|"live"|"off", "threshold": X}
-      shadow -> log WOULD-BE-BLOCKED, allow the trade (the counterfactual
-                join prices it against real close rows — the
-                B.10/momentum_reentry pattern).
-      live   -> hard block; the reason string flows into the existing
-                runner_gate_blocked forensics path.
-      off / threshold 0 or absent -> gate inert (no line at all).
-    A malformed mode logs LOUD and fail-safes to shadow — never blocks on
-    garbage. `decision_voice_gate.enabled` stays the master kill.
-    Threshold lives in config, NOT baked in code (raw trap noul is logged,
-    so every threshold variant is priced offline).
-
-    FAIL-OPEN by doctrine: no dv row (observer off/failed) or a missing trap
-    scalar = "no observation", never a block. Never raises.
-    """
-    try:
-        gate = (config.get("decision_voice_gate") or {})
-        if not bool(gate.get("enabled", False)):
-            return ""
-        if isinstance(profile_snapshot, dict):
-            slot = profile_snapshot.get("decision_voice_slot")
-            block = slot.get("trap_veto") if isinstance(slot, dict) else None
-            tv = block if isinstance(block, dict) else {}
-        else:
-            from hermes_trader.agents.decision_voice import dv_gate_block
-            tv = dv_gate_block("trap_veto", config)
-        dv = analysis.get("decision_voice_at_entry") or {}
-        trap = dv.get("trap")
-        if trap is None:
-            return ""  # fail-open: no observation
-        threshold = float(tv.get("threshold") or 0.0)
-        if threshold <= 0:
-            return ""  # no profile block / threshold 0 = gate inert
-        mode = str(tv.get("mode") or "shadow").strip().lower()
-        if mode == "off":
-            return ""
-        if mode not in ("shadow", "live"):
-            logger.warning(
-                f"[gate] dv_trap_veto: dv profile trap_veto mode "
-                f"{tv.get('mode')!r} (expected shadow|live|off) — fail-safe "
-                f"to shadow, NOT blocking")
-            mode = "shadow"
-        trap = float(trap)
-        if trap < threshold:
-            return ""
-        coin = analysis.get("coin") or "unknown"
-        side = (analysis.get("side") or "long")
-        conf = float(analysis.get("confidence", 0) or 0)
-        score = float(analysis.get("composite_score", 0) or 0)
-        if mode == "shadow":
-            logger.warning(
-                f"[gate][SHADOW] dv_trap_veto WOULD BE BLOCKED {coin} "
-                f"{str(side).upper()}: trap {trap:.2f} >= {threshold:.2f}, "
-                f"conf {conf:.2f}, composite {score:.0f}, "
-                f"pid {analysis.get('perception_id', 'unknown')} — "
-                f"NOT blocking (shadow accrual, clef-gate); live rule stands")
-            return ""
-        return (f"dv_trap_veto (trap {trap:.2f} >= {threshold:.2f})")
-    except Exception as e:  # noqa: BLE001 — a broken gate never costs/blocks a trade
-        logger.debug(f"[executor] dv_trap_veto gate failed for "
-                     f"{analysis.get('coin')}: {e}")
-        return ""
-
-
 def _exit_type(reason: str) -> Optional[str]:
     """Coarse exit class from the leading token of a close reason string.
 
@@ -8582,14 +8416,6 @@ def close_position_market(coin: str, exit_reason: str = "") -> Dict[str, Any]:
                                       if (fill_px and mid_price) else None),
                     "regime_at_entry": _ec.get("regime"),
                     "is_hip3": ":" in coin,
-                    # A/B duelist: the second model's verdict at entry (see
-                    # research.py's duelist_at_entry). The duel report computes
-                    # its hypothetical P&L from this + the realized fields.
-                    "duelist_at_entry": _ec.get("duelist"),
-                    # Decision voice at entry (verdict + trap/close_now
-                    # scalars) — the clef-gate offline join prices the
-                    # trap-veto / close-veto counterfactuals from this.
-                    "decision_voice_at_entry": _ec.get("decision_voice"),
                     "perception_id": _ec.get("perception_id"),
                     # funding carry: rate_hr × hold_hrs × notional × side (long pays
                     # when rate>0). Estimate (entry-rate held constant over the hold).

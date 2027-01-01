@@ -64,7 +64,7 @@ def _analysis(verdict="VETO", **over):
         "verdict": verdict, "confidence": 0.82, "side": None,
         "entry_px": 1.0, "stop_px": 0.9, "tp_px": 1.1,
         "reasoning": "trap shape", "news_context": "", "news_risk": "none",
-        "ai_down": False, "duelist_at_entry": None,
+        "ai_down": False,
         "created_at": 0, "composite_score": 50.0,
         "momentum_burst_fired": True, "slow_burn_fired": True,
         "slow_burn_count": 3, "breakout_fired": True,

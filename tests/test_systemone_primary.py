@@ -198,11 +198,14 @@ def _arm_systemone(monkeypatch, answers, held=False):
     _write_cfg({"engine": "systemone", "model": "d2-lux", "base_url": "http://so.test:8080"})
     seen = {}
 
-    def fake_call(base_url, api_key, model, state, questions, timeout_s=30.0):
+    def fake_call(base_url, api_key, model, state, questions, timeout_s=30.0,
+                  metadata=None):
         seen["base_url"] = base_url
         seen["model"] = model
         seen["questions"] = questions
         seen["state"] = state
+        if metadata is not None:
+            metadata["model"] = model
         return answers, 42, 30
     monkeypatch.setattr(dv, "call_systemone", fake_call)
     if held:
@@ -241,59 +244,8 @@ def test_research_systemone_long(monkeypatch):
     assert prim[0]["parsed"]["verdict"] == "LONG"
 
 
-def test_research_systemone_duel_row_names_answering_seat(monkeypatch):
-    # t_440e0bb7 (2026-10-24): with the systemone seat answering the primary
-    # leg, the duel row (and the [duel] line built from it) must name the
-    # SEAT model, not the legacy chat slot's model — the same 2026-08-25
-    # "name the model that spoke" rule the Verdict/Trade-result lines follow.
-    answers = _answers({"long": 0.8, "short": 0.05, "none": 0.15},
-                       {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2})
-    _arm_systemone(monkeypatch, answers)
-    import hermes_trader.agents.config_store as cs
-    with open(cs.CONFIG_PATH) as f:
-        cfg = json.load(f)
-    cfg["llm"]["primary"] = {"model": "chat-model"}
-    cfg["llm"]["duelist"] = {"model": "spark-4b"}
-    with open(cs.CONFIG_PATH, "w") as f:
-        json.dump(cfg, f)
-    _patch_research_deps(monkeypatch)
-    duel_rows = []
-    # The seat-aware entry point (t_848eb1c4) — answered_by None means "the
-    # named seat answered", so the row's duelist_model still comes from the
-    # llm.duelist slot, which is exactly what this test pins.
-    monkeypatch.setattr(
-        research, "call_duelist_with_fallback",
-        lambda *a, **k: ('x\n{"verdict":"PASS","confidence":0.4}', 55,
-                         {"seat": "primary", "answered_by": None,
-                          "primary_fail": None}))
-    monkeypatch.setattr(research, "record_duel", lambda row: duel_rows.append(row))
-    a = research.research("BTC", _perception())
-    assert a["verdict"] == "LONG"
-    assert len(duel_rows) == 1
-    assert duel_rows[0]["primary_model"] == "d2-lux"
-    assert duel_rows[0]["duelist_model"] == "spark-4b"
 
 
-def test_research_chat_path_duel_row_labels_chat_slot(monkeypatch):
-    # Parity: with the chat engine (no primary_engine slot) the duel row
-    # keeps labelling the chat slot's model — byte-for-byte old behaviour.
-    import hermes_trader.agents.config_store as cs
-    with open(cs.CONFIG_PATH, "w") as f:
-        json.dump({"mode": "SHADOW", "llm": {
-            "primary": {"model": "chat-model"},
-            "duelist": {"model": "spark-4b"},
-        }}, f)
-    _patch_research_deps(monkeypatch, 'x\n{"verdict":"PASS","confidence":0.2}')
-    duel_rows = []
-    monkeypatch.setattr(
-        research, "call_duelist_with_fallback",
-        lambda *a, **k: ('x\n{"verdict":"PASS","confidence":0.4}', 55,
-                         {"seat": "primary", "answered_by": None,
-                          "primary_fail": None}))
-    monkeypatch.setattr(research, "record_duel", lambda row: duel_rows.append(row))
-    research.research("BTC", _perception())
-    assert len(duel_rows) == 1
-    assert duel_rows[0]["primary_model"] == "chat-model"
 
 
 def test_research_systemone_prior_block_observability(monkeypatch):
@@ -636,3 +588,87 @@ def test_conf_multiplier_keeps_raw_conv_in_reasoning(monkeypatch):
     _patch_research_deps(monkeypatch)
     a = research.research("BTC", _perception())
     assert "conv0.75" in a["reasoning"]
+
+
+def test_research_propagates_response_model_and_verification(monkeypatch):
+    _write_cfg({"engine": "systemone", "model": "d2-lux",
+                "base_url": "http://so.test:8080"})
+    answers = _answers(
+        {"long": 0.8, "short": 0.05, "none": 0.15},
+        {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+    )
+
+    def fake_call(base_url, api_key, model, state, questions,
+                  timeout_s=30.0, metadata=None):
+        metadata["model"] = "server-other"
+        return answers, 42, 30
+
+    monkeypatch.setattr(dv, "call_systemone", fake_call)
+    _patch_research_deps(monkeypatch)
+    monkeypatch.setattr(research.systemone_challenger, "dispatch",
+                        lambda **kwargs: False)
+    rows = _capture_archive(monkeypatch)
+    analysis = research.research("BTC", _perception())
+
+    assert analysis["primary_model"] is None
+    assert analysis["primary_model_configured"] == "d2-lux"
+    assert analysis["primary_response_model"] == "server-other"
+    assert analysis["primary_attribution_verified"] is False
+    primary = next(r for r in rows if r.get("role") == "primary")
+    assert primary["response_model"] == "server-other"
+    assert primary["attribution_verified"] is False
+    assert primary["request_complete"] is True
+    assert primary["response_complete"] is True
+
+
+def test_research_missing_response_identity_is_not_verified(monkeypatch):
+    _write_cfg({"engine": "systemone", "model": "d2-lux",
+                "base_url": "http://so.test:8080"})
+    answers = _answers(
+        {"long": 0.8, "short": 0.05, "none": 0.15},
+        {0: 0.0, 1: 0.0, 2: 0.2, 3: 0.6, 4: 0.2},
+    )
+    # Old producer fakes still work, but their absent metadata is unknown,
+    # not a verified configured identity.
+    monkeypatch.setattr(dv, "call_systemone", lambda *a, **k: (answers, 42, 30))
+    _patch_research_deps(monkeypatch)
+    rows = _capture_archive(monkeypatch)
+    analysis = research.research("BTC", _perception())
+
+    assert analysis["primary_model"] is None
+    assert analysis["primary_model_configured"] == "d2-lux"
+    assert analysis["primary_response_model"] is None
+    assert analysis["primary_attribution_verified"] is None
+    primary = next(r for r in rows if r.get("role") == "primary")
+    assert primary["response_model"] is None
+    assert primary["attribution_verified"] is None
+
+
+@pytest.mark.parametrize("malformed_answers", [[], {}])
+def test_research_rejects_malformed_systemone_envelopes_without_fabricated_attribution(
+    monkeypatch, malformed_answers,
+):
+    _write_cfg({"engine": "systemone", "model": "d2-lux",
+                "base_url": "http://so.test:8080"})
+
+    def fake_call(base_url, api_key, model, state, questions,
+                  timeout_s=30.0, metadata=None):
+        metadata["model"] = "d2-lux"
+        return malformed_answers, 12, 7
+
+    monkeypatch.setattr(dv, "call_systemone", fake_call)
+    _patch_research_deps(monkeypatch)
+    rows = _capture_archive(monkeypatch)
+    analysis = research.research("BTC", _perception())
+
+    assert analysis["verdict"] == "PASS"
+    assert analysis["confidence"] == 0.0
+    assert analysis["ai_down"] is True
+    assert analysis["primary_model"] is None
+    assert analysis["primary_model_configured"] == "d2-lux"
+    assert analysis["primary_response_model"] is None
+    assert analysis["primary_attribution_verified"] is None
+    primary = next(r for r in rows if r.get("role") == "primary")
+    assert primary["parsed"]["ai_down"] is True
+    assert primary["response_model"] is None
+    assert primary["attribution_verified"] is None

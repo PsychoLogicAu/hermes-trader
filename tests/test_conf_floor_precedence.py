@@ -309,8 +309,7 @@ def test_confidence_underflow_survives_config_write_read(tmp_path, monkeypatch):
         '{"min_ai_confidence":1e-999,"aligned_min_conf":-1e-999,'
         '"gate_bars":{"min_ai_confidence":1e-999,'
         '"runner_entry_gate":{"min_short_confidence":1e-999}},'
-        '"primary_profile":{"entry_min_confidence":1e-999},'
-        '"abstention_veto_gate":{"max_confidence":1e-999}}',
+        '"primary_profile":{"entry_min_confidence":1e-999}}',
         parse_float=config_store.parse_json_float,
     )
     config_store.write_agent_config(raw)
@@ -325,9 +324,6 @@ def test_confidence_underflow_survives_config_write_read(tmp_path, monkeypatch):
     assert lexeme(loaded["gate_bars"]["min_ai_confidence"]) == "1e-999"
     assert lexeme(loaded["gate_bars"]["runner_entry_gate"]["min_short_confidence"]) == "1e-999"
     assert lexeme(loaded["primary_profile"]["entry_min_confidence"]) == "1e-999"
-    # The abstention maximum is intentionally outside the lossless floor set.
-    assert type(loaded["abstention_veto_gate"]["max_confidence"]) is float
-    assert loaded["abstention_veto_gate"]["max_confidence"] == 0.0
     assert config_store.effective_conf_floor(loaded, "long", "") == (0.8, "general")
 
 

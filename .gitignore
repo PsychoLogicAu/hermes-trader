@@ -127,11 +127,12 @@ trader-logs/
 # current state from 2026-09-09 11:30 UTC onwards; nothing bridges the gap)
 archive/
 
-# Duel A/B log (bind-mounted, runtime JSONL)
+# Legacy duel/DV runtime logs remain on disk but are no longer mounted/written.
 duel-logs/
-
-# Desktop-voice / dv runtime logs
 dv-logs/
+
+# Log-only primary/challenger paired observations (bind-mounted, runtime JSONL)
+challenger-logs/
 
 # Shadow-stack agent state (memory/DSL/positions; /data bind, EBUSY rule)
 

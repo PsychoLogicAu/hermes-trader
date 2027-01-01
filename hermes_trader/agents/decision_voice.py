@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -497,6 +498,74 @@ def primary_engine_config() -> Dict[str, Any]:
         return dict(_LLM_ENGINE)
 
 
+def _metadata_supported(call, args, kwargs, metadata, seen=None) -> bool:
+    """Inspect a callable, including forwarding wrappers, without invoking it.
+
+    A plain ``**kwargs`` wrapper is not enough evidence: existing tests wrap
+    old fakes whose own signatures reject ``metadata``.  Look through closure
+    cells and ``__wrapped__`` first, then require an explicit metadata
+    parameter on the underlying callable.  This avoids both an incompatible
+    keyword and a retry that could duplicate a network request.
+    """
+    if seen is None:
+        seen = set()
+    if id(call) in seen:
+        return False
+    seen.add(id(call))
+    try:
+        signature = inspect.signature(call)
+    except (TypeError, ValueError):
+        signature = None
+
+    targets = []
+    wrapped = getattr(call, "__wrapped__", None)
+    if callable(wrapped) and wrapped is not call:
+        targets.append(wrapped)
+    closure = getattr(call, "__closure__", None)
+    code = getattr(call, "__code__", None)
+    if closure and code:
+        for cell in closure:
+            try:
+                value = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(value) and value is not call:
+                targets.append(value)
+    if targets:
+        # If a wrapper forwards to more than one callable, require every
+        # possible underlying signature to accept metadata; otherwise an old
+        # fake could still receive the new keyword and raise.
+        return all(
+            _metadata_supported(target, args, kwargs, metadata, seen.copy())
+            for target in targets
+        )
+    if signature is None or "metadata" not in signature.parameters:
+        return False
+    try:
+        signature.bind(*args, **kwargs, metadata=metadata)
+    except TypeError:
+        return False
+    return True
+
+
+def _call_systemone_with_metadata(
+    base_url: str,
+    api_key: str,
+    model: str,
+    state: Dict[str, Any],
+    questions: Dict[str, Dict[str, Any]],
+    timeout_s: float,
+    metadata: Dict[str, Any],
+) -> tuple:
+    """Call the current ``call_systemone`` once, adapting old test fakes."""
+    call = call_systemone
+    args = (base_url, api_key, model, state, questions)
+    kwargs: Dict[str, Any] = {"timeout_s": timeout_s}
+    if _metadata_supported(call, args, kwargs, metadata):
+        kwargs["metadata"] = metadata
+    return call(*args, **kwargs)
+
+
 def systemone_primary_verdict(
     coin: str,
     perception: Dict[str, Any],
@@ -516,8 +585,9 @@ def systemone_primary_verdict(
     verdict_from_answers (whose output is parse_verdict-shaped, so every
     downstream gate/sizing/executor site is engine-agnostic).
 
-    Returns {"parsed", "answers", "request_json", "wall_ms", "server_ms"}
-    on success, None on ANY call failure — the CALLER owns the fallback
+    Returns {"parsed", "answers", "request_json", "wall_ms", "server_ms",
+    "response_model", "attribution_verified"} on success, None on ANY call
+    failure — the CALLER owns the fallback
     policy (owner call 2026-10-13: failure-PASS + ai_down, NO LLM
     fallback, so the 27B stays unloaded). NEVER raises: call_systemone
     already swallows every transport fault and returns (None, ms, None).
@@ -562,13 +632,24 @@ def systemone_primary_verdict(
         )
     questions = build_questions(held, news_live=_news_live(news), doctrine=doctrine,
                                 recovery_guard=recovery_guard)
-    answers, wall_ms, server_ms = call_systemone(
+    metadata: Dict[str, Any] = {}
+    answers, wall_ms, server_ms = _call_systemone_with_metadata(
         cfg["base_url"], cfg["api_key"], cfg["model"], state, questions,
-        timeout_s=cfg["timeout_s"],
+        timeout_s=cfg["timeout_s"], metadata=metadata,
     )
     if answers is None:
         return None
-    raw_parsed = verdict_from_answers(answers, coin, perception)
+    response_model = metadata.get("model")
+    attribution_verified = (
+        response_model == cfg["model"]
+        if isinstance(response_model, str) and response_model.strip()
+        else None
+    )
+    try:
+        raw_parsed = parse_typed_answers(answers, coin, perception, questions)
+    except Exception as exc:  # noqa: BLE001 — malformed primary response is no observation
+        logger.warning(f"[research] {coin}: invalid SystemOne primary response: {exc}")
+        return None
     raw_parsed.pop("_answers", None)  # raw probs go to the archives, not analysis
     # Primary-only calibration and trap veto happen AFTER the raw comparison
     # snapshot.  The challenger must be compared with the model's actual typed
@@ -655,6 +736,8 @@ def systemone_primary_verdict(
     request_json = json.dumps({"state": state, "questions": questions})
     return {
         "model": cfg["model"],
+        "response_model": response_model,
+        "attribution_verified": attribution_verified,
         "parsed": parsed,
         "raw_parsed": raw_parsed,
         "answers": answers,
@@ -1291,6 +1374,7 @@ def call_systemone(
     state: Dict[str, Any],
     questions: Dict[str, Dict[str, Any]],
     timeout_s: float = DEFAULT_TIMEOUT_S,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> tuple:
     """POST <base>/v1/systemone. Returns (answers, wall_ms, server_ms) or
     (None, wall_ms, None) on ANY failure — NEVER raises (the primary's verdict
@@ -1300,13 +1384,19 @@ def call_systemone(
     Response contract (llama.cpp server-decision / TypeSafe): {"model",
     "answers": {qid: {...}}, "usage": {input_tokens, output_tokens: 0}}.
     choice -> {choice, confidence, probabilities}; score -> {score,
-    confidence, legend, probabilities}; noul -> {noul: P(true)}."""
+    confidence, legend, probabilities}; noul -> {noul: P(true)}. When
+    ``metadata`` is supplied it receives the response's ``model`` identity;
+    the default return shape remains ``(answers, wall_ms, server_ms)``."""
     t0 = time.monotonic()
     try:
         loop = asyncio.new_event_loop()
         try:
+            call_kwargs = {"metadata": metadata} if metadata is not None else {}
             answers, server_ms = loop.run_until_complete(
-                _async_dv_call(base_url, api_key, model, state, questions, timeout_s)
+                _async_dv_call(
+                    base_url, api_key, model, state, questions, timeout_s,
+                    **call_kwargs,
+                )
             )
         finally:
             loop.close()
@@ -1324,6 +1414,7 @@ async def _async_dv_call(
     state: Dict[str, Any],
     questions: Dict[str, Dict[str, Any]],
     timeout_s: float,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> tuple:
     url = base_url.rstrip("/") + "/v1/systemone"
     body = {"model": model, "state": state, "questions": questions}
@@ -1338,6 +1429,10 @@ async def _async_dv_call(
             )
             return None, None
         data = resp.json()
+        if metadata is not None:
+            # The response model is authoritative attribution; do not infer it
+            # from the configured slot when an endpoint has been swapped.
+            metadata["model"] = data.get("model")
         answers = data.get("answers")
         if not isinstance(answers, dict) or not answers:
             logger.warning("[dv] systemone returned 200 but no answers object")
@@ -1441,6 +1536,66 @@ def verdict_from_answers(
     return out
 
 
+def validate_typed_answers(answers: Any, questions: Optional[Dict[str, Any]] = None) -> None:
+    """Validate the response envelope before mapping it to a verdict.
+
+    The legacy mapper deliberately treats an absent/empty direction probability
+    map as an abstention.  Keep that behavior for a complete typed answer, but
+    do not let an empty top-level response, an incomplete answer object, or a
+    missing requested question become a fabricated observation.  Present numeric
+    fields must be finite JSON numbers in [0, 1]; an empty probability map remains
+    valid and therefore still degrades to PASS.
+    """
+    if not isinstance(answers, dict) or not answers:
+        raise ValueError("answers must be a non-empty object")
+    question_map = questions if isinstance(questions, dict) else {}
+    for question_id in question_map:
+        if question_id not in answers:
+            raise ValueError(f"missing answer for question {question_id!r}")
+    if questions is not None and "close_now" in answers and "close_now" not in question_map:
+        raise ValueError("close_now answer was not requested")
+
+    def number(value: Any, label: str) -> None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} must be a number")
+        if not math.isfinite(float(value)) or not 0.0 <= float(value) <= 1.0:
+            raise ValueError(f"{label} must be finite and in [0, 1]")
+
+    for question_id, answer in answers.items():
+        if not isinstance(answer, dict):
+            raise ValueError(f"answer {question_id!r} must be an object")
+        if "probabilities" not in answer and "noul" not in answer:
+            raise ValueError(f"answer {question_id!r} is incomplete")
+        if "probabilities" in answer:
+            probabilities = answer["probabilities"]
+            if not isinstance(probabilities, dict):
+                raise ValueError(f"answer {question_id!r} probabilities must be an object")
+            for option, probability in probabilities.items():
+                number(probability, f"answer {question_id!r} probability {option!r}")
+        if "noul" in answer:
+            number(answer["noul"], f"answer {question_id!r} noul")
+
+
+def parse_typed_answers(
+    answers: Any,
+    coin: str,
+    perception: Dict[str, Any],
+    questions: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Parse a validated typed response; raise ValueError on bad envelopes."""
+    validate_typed_answers(answers, questions)
+    parsed = verdict_from_answers(answers, coin, perception)
+    if not isinstance(parsed, dict) or parsed.get("verdict") not in {
+        "LONG", "SHORT", "PASS", "VETO", "CLOSE"
+    }:
+        raise ValueError("typed answer mapper returned an invalid verdict")
+    parsed = dict(parsed)
+    # Callers need the exact response blob for archives; never trust a fake or
+    # legacy mapper to supply this private key correctly.
+    parsed["_answers"] = answers
+    return parsed
+
+
 # ── the research hook ──────────────────────────────────────────────────────
 
 def decision_voice_verdict(
@@ -1485,7 +1640,7 @@ def decision_voice_verdict(
         )
         if answers is None:
             return None
-        parsed = verdict_from_answers(answers, coin, perception)
+        parsed = parse_typed_answers(answers, coin, perception, questions)
         answers = parsed.pop("_answers")
 
         # Observer conf calibration (see _dv_config): same scalar semantics as
