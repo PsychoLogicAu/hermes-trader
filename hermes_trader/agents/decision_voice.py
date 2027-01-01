@@ -244,8 +244,10 @@ def _dv_config() -> Optional[Dict[str, Any]]:
 
 def dv_gate_block(name: str,
                   config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Resolve a MODEL-SCOPED gate block for the decision-voice OBSERVER
-    seat from the `llm.decision_voice` slot (profile = base, inline slot
+    """Historical decision-voice observer gate helper, retired from live
+    routing and unwired by current research/executor/risk_gates. Resolve a
+    model-scoped gate block for the old observer seat from the
+    `llm.decision_voice` slot (profile = base, inline slot
     keys override), returning the named block — "trap_veto" / "close_veto"
     — as a dict; absent or malformed = {}. Owner call 2026-10-18: the
     gates' thresholds/modes travel with the model that produced the noul
@@ -1613,8 +1615,10 @@ def decision_voice_verdict(
     primary_confidence: float,
     primary_ms: int = 0,
 ) -> Optional[Dict[str, Any]]:
-    """Run the decision voice for one research call. Returns the row dict
-    (for the analysis snapshot + session log), or None when disabled/failed.
+    """Historical decision-voice observer hook, retired from live routing and
+    unwired by current research/executor/risk_gates. Run the observer for one
+    offline research call; returns the row dict (for the analysis snapshot +
+    session log), or None when disabled/failed.
 
     Best-effort end to end, exactly like _duelist_verdict: any fault logs a
     warning and returns None — a failed observer is 'no observation', never

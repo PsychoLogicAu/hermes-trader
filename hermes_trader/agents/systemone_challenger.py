@@ -435,12 +435,27 @@ def dispatch(*, coin: str, perception: Dict[str, Any],
 def run_now(*, coin: str, perception: Dict[str, Any],
             primary: Dict[str, Any], primary_archive: Dict[str, Any]
             ) -> Optional[Dict[str, Any]]:
-    """Synchronous entry point for offline tests/tools; production uses dispatch."""
-    task = _make_task(
-        coin=coin, perception=perception, primary=primary,
-        primary_archive=primary_archive,
-    )
-    return _execute(task) if task is not None else None
+    """Synchronous entry point for offline tests/tools; production uses dispatch.
+
+    Task construction and execution stay inside the fail-safe observation
+    boundary: an observation fault must never escape into a research caller.
+    """
+    try:
+        task = _make_task(
+            coin=coin, perception=perception, primary=primary,
+            primary_archive=primary_archive,
+        )
+        if task is None:
+            return None
+        return _execute(task)
+    except Exception as exc:  # noqa: BLE001 — observation must never break caller
+        try:
+            logger.warning(
+                f"[challenger] {coin}: synchronous observation failed: {exc!r}"
+            )
+        except Exception:
+            pass
+        return None
 
 
 def drain(timeout_s: float = 10.0) -> bool:

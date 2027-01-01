@@ -320,6 +320,28 @@ def test_dispatch_queue_full_is_fail_safe(monkeypatch):
     ) is False
 
 
+def test_run_now_task_construction_failure_is_fail_safe(monkeypatch):
+    def broken_task(**kwargs):
+        raise RuntimeError("task construction failed")
+
+    monkeypatch.setattr(challenger, "_make_task", broken_task)
+    assert challenger.run_now(
+        coin="BTC", perception=_perception(), primary={}, primary_archive={},
+    ) is None
+
+
+def test_run_now_execution_failure_is_fail_safe(monkeypatch):
+    monkeypatch.setattr(challenger, "_make_task", lambda **kwargs: {"task": True})
+
+    def broken_execute(task):
+        raise RuntimeError("execution failed")
+
+    monkeypatch.setattr(challenger, "_execute", broken_execute)
+    assert challenger.run_now(
+        coin="BTC", perception=_perception(), primary={}, primary_archive={},
+    ) is None
+
+
 def test_challenger_parse_failure_marks_ok_false(monkeypatch):
     _write_config({
         "challenger": {

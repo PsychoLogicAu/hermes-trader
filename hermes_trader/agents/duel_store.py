@@ -550,8 +550,9 @@ def duelist_enabled() -> bool:
 # ── Store ──────────────────────────────────────────────────────────────────
 
 def record_duel(entry: Dict[str, Any]) -> None:
-    """Append one paired-call row. Best-effort: an A/B artifact must never
-    interrupt trading, so disk errors are swallowed (session_log pattern)."""
+    """Historical duel-store artifact, retired from live routing and unwired
+    by research/executor/risk_gates. Append one paired-call row best-effort so
+    an offline A/B artifact never interrupts a caller (session_log pattern)."""
     row = {"ts": int(time.time() * 1000), **entry}
     try:
         with _log_lock:
@@ -628,8 +629,9 @@ def call_duelist(
     sampling: Optional[Dict[str, Any]] = None,
     chat_kwargs: Optional[Dict[str, Any]] = None,
 ) -> tuple:
-    """POST the SAME prompt to the duelist endpoint. Returns ``(text,
-    server_ms)`` — the raw text plus the model server's self-reported
+    """Historical duelist endpoint helper, retired from live routing and
+    unwired by research/executor/risk_gates. POST the same prompt; returns
+    ``(text, server_ms)`` — the raw text plus the model server's self-reported
     processing time (None when the backend doesn't send ``timings``) —
     with ``("", None)`` on ANY failure. NEVER raises: a duelist outage must
     not cost the primary's verdict. Same shape as research._async_do_call
@@ -882,8 +884,10 @@ def call_duelist_with_fallback(
     user_message: str,
     timeout_s: float = 120.0,
 ) -> tuple:
-    """Put the prompt to the named duelist seat; if it yields no answer, try the
-    seat-backup. Returns ``(text, server_ms, meta)`` and NEVER raises.
+    """Historical duelist seat-backup helper, retired from live routing and
+    unwired by research/executor/risk_gates. Put the prompt to the named duelist
+    seat; if it yields no answer, try the seat-backup. Returns ``(text,
+    server_ms, meta)`` and NEVER raises.
 
     ``meta`` is the attribution the duel row and the veto need:
       ``seat``            "primary" | "fallback" | None (both failed)
